@@ -90,23 +90,23 @@ class MenuAutomator:
             time.sleep(0.05)
         return True
 
+    def _winner_cyan_ratio(self, frame: np.ndarray) -> float:
+        """Доля ярко-голубых пикселей надписи 'Победитель!' в центральной зоне экрана окончания боя."""
+        mid_winner = _crop_norm(frame, 0.20, 0.35, 0.80, 0.46)
+        if mid_winner.size == 0:
+            return 0.0
+        b = mid_winner[:, :, 0].astype(np.int16)
+        g = mid_winner[:, :, 1].astype(np.int16)
+        r = mid_winner[:, :, 2].astype(np.int16)
+        return float(((b > 180) & (g > 165) & (r < 145)).mean())
+
     def _detect_battle_won(self, frame: np.ndarray) -> bool:
         """
         Определяет победу/поражение СТРОГО по официальному экрану окончания боя:
-        - при нашей победе в центре (x: 0.25..0.75, y: 0.36..0.45) всегда есть ярко-голубая надпись 'Победитель!';
+        - при нашей победе в центре (x: 0.20..0.80, y: 0.35..0.46) всегда есть ярко-голубая надпись 'Победитель!';
         - при поражении (включая 0:3) там белая надпись 'ПРОТИВ', а 'Победитель!' находится сверху у врага.
-        Не используем _last_towers как приоритет, потому что при сносе Короля (3 короны) бой обрывается
-        за 1 кадр до обнуления ally_king, и _last_towers мог ошибочно засчитать 0:3 как WIN!
         """
-        mid_winner = _crop_norm(frame, 0.20, 0.37, 0.80, 0.44)
-        if mid_winner.size > 0:
-            b = mid_winner[:, :, 0].astype(np.int16)
-            g = mid_winner[:, :, 1].astype(np.int16)
-            r = mid_winner[:, :, 2].astype(np.int16)
-            cyan_ratio = float(((b > 180) & (g > 165) & (r < 145)).mean())
-            if cyan_ratio > 0.015:
-                return True
-        return False
+        return self._winner_cyan_ratio(frame) > 0.012
 
     def find_post_battle_ok(self, frame: np.ndarray) -> tuple[float, float] | None:
         """Ищет голубую кнопку OK: после боя (по центру/справа) или внизу на Пути славы."""
@@ -277,10 +277,17 @@ class MenuAutomator:
             if self._pending_battle_result and ok_pt[1] < 0.94:
                 self._pending_battle_result = False
                 self.battles_finished += 1
-                # Ждём 0.5с завершения анимации вылета голубой надписи 'Победитель!' и берём свежий кадр
-                time.sleep(0.5)
-                fresh_frame, _ = bridge.get_frame(copy=True)
-                won = self._detect_battle_won(fresh_frame)
+                # Берём максимум cyan_ratio по нескольким кадрам (0.0с, 0.3с, 0.6с, 0.9с),
+                # чтобы не промахиваться из-за задержки анимации надписи 'Победитель!'
+                best_cyan = self._winner_cyan_ratio(frame)
+                for _ in range(3):
+                    if best_cyan > 0.012:
+                        break
+                    time.sleep(0.3)
+                    fresh_frame, _ = bridge.get_frame(copy=True)
+                    if fresh_frame is not None:
+                        best_cyan = max(best_cyan, self._winner_cyan_ratio(fresh_frame))
+                won = best_cyan > 0.012
                 if won:
                     self.wins += 1
                 else:
