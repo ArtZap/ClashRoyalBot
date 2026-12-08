@@ -328,10 +328,13 @@ class MoveEvaluator:
             for m in self._active:
                 age = now - m.t_play
                 if m.is_spell:
-                    if not (0.5 <= age <= 3.2):
+                    max_age = 3.5 if m.card in {"poison", "graveyard", "tornado", "freeze"} else 2.1
+                    if not (0.6 <= age <= max_age) or m.spell_hits == 0:
                         continue
+                    sp_info = card_info(m.card)
+                    sp_rad = max(2.0, min(3.2, (sp_info.spell_radius or 2.5) + 0.3))
                     d = _dist(de.x, de.y, m.tx, m.ty)
-                    if d <= 3.5 and d < best_d:
+                    if d <= sp_rad and d < best_d:
                         best_d = d
                         best_m = m
                 else:
@@ -380,7 +383,8 @@ class MoveEvaluator:
             if m.is_spell:
                 if not m.spell_checked and age >= 0.7:
                     m.spell_checked = True
-                    m.spell_hits = sum(1 for u in enemies if _dist(u.x, u.y, m.tx, m.ty) <= 3.3)
+                    sp_rad = max(2.0, min(3.2, (card_info(m.card).spell_radius or 2.5) + 0.3))
+                    m.spell_hits = sum(1 for u in enemies if _dist(u.x, u.y, m.tx, m.ty) <= sp_rad)
             else:
                 matched = self._match_ally_unit(m, allies)
                 if matched is not None:

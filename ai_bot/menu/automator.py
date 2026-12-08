@@ -67,6 +67,7 @@ class MenuAutomator:
         self.battles_finished = 0
         self.wins = 0
         self.losses = 0
+        self.draws = 0
         self._last_step_ts = 0.0
         self._unknown_streak = 0
         self._pending_battle_result = False
@@ -102,7 +103,7 @@ class MenuAutomator:
 
     def _count_crowns_in_band(self, frame: np.ndarray, y1: float, y2: float) -> int:
         """Считает количество горящих золотых корон (0..3) в 3 слотах пьедестала."""
-        slots = ((0.28, 0.42), (0.43, 0.57), (0.58, 0.72))
+        slots = ((0.11, 0.34), (0.37, 0.61), (0.63, 0.87))
         count = 0
         for x1, x2 in slots:
             patch = _crop_norm(frame, x1, y1, x2, y2)
@@ -112,26 +113,21 @@ class MenuAutomator:
             g = patch[:, :, 1].astype(np.int16)
             r = patch[:, :, 2].astype(np.int16)
             gold_ratio = float(((r > 195) & (g > 150) & (b < 105) & ((r - b) > 95)).mean())
-            if gold_ratio > 0.06:
+            if gold_ratio > 0.04:
                 count += 1
         return count
 
     def _detect_battle_result(self, frame: np.ndarray) -> tuple[int, int, float]:
         """Возвращает (ally_crowns, enemy_crowns, winner_cyan_ratio) с экрана окончания боя."""
-        enemy_crowns = self._count_crowns_in_band(frame, 0.23, 0.34)
-        ally_crowns = self._count_crowns_in_band(frame, 0.55, 0.67)
+        enemy_crowns = self._count_crowns_in_band(frame, 0.12, 0.24)
+        ally_crowns = self._count_crowns_in_band(frame, 0.44, 0.56)
         cyan = self._winner_cyan_ratio(frame)
         return ally_crowns, enemy_crowns, cyan
 
     def _detect_battle_won(self, frame: np.ndarray) -> bool:
-        """
-        Определяет победу/поражение по коронам на пьедестале (если > у врага — победа),
-        с фолбэком на голубую надпись 'Победитель!' при равенстве.
-        """
-        ally_c, enemy_c, cyan = self._detect_battle_result(frame)
-        if ally_c != enemy_c:
-            return ally_c > enemy_c
-        return cyan > 0.012
+        """Определяет победу по коронам на пьедестале."""
+        ally_c, enemy_c, _ = self._detect_battle_result(frame)
+        return ally_c > enemy_c
 
     def find_post_battle_ok(self, frame: np.ndarray) -> tuple[float, float] | None:
         """Ищет голубую кнопку OK: после боя (по центру/справа) или внизу на Пути славы."""
@@ -302,11 +298,9 @@ class MenuAutomator:
             if self._pending_battle_result and ok_pt[1] < 0.94:
                 self._pending_battle_result = False
                 self.battles_finished += 1
-                # Ждём появления корон/надписи на пьедестале (до 0.9с) и берём лучший кадр
+                # Ждём появления корон на пьедестале (до 0.9с) и берём максимум по слотам
                 ally_c, enemy_c, best_cyan = self._detect_battle_result(frame)
                 for _ in range(3):
-                    if ally_c != enemy_c or best_cyan > 0.012:
-                        break
                     time.sleep(0.3)
                     fresh_frame, _ = bridge.get_frame(copy=True)
                     if fresh_frame is not None:
@@ -314,19 +308,27 @@ class MenuAutomator:
                         ally_c = max(ally_c, ac)
                         enemy_c = max(enemy_c, ec)
                         best_cyan = max(best_cyan, cy)
-                won = (ally_c > enemy_c) if (ally_c != enemy_c) else (best_cyan > 0.012)
-                if won:
+                    if ally_c > 0 or enemy_c > 0:
+                        break
+                if ally_c > enemy_c:
                     self.wins += 1
-                else:
+                    res_tag = "WIN"
+                    won_flag: bool | None = True
+                elif ally_c < enemy_c:
                     self.losses += 1
-                res_tag = "WIN" if won else "LOSS"
+                    res_tag = "LOSS"
+                    won_flag = False
+                else:
+                    self.draws += 1
+                    res_tag = "DRAW"
+                    won_flag = None
                 self.status_message = (
-                    f"Бой #{self.battles_finished} ({res_tag} {ally_c}:{enemy_c}) | W:{self.wins} L:{self.losses}"
+                    f"Бой #{self.battles_finished} ({res_tag} {ally_c}:{enemy_c}) | W:{self.wins} L:{self.losses} D:{self.draws}"
                 )
-                print(f"[MENU] {self.status_message} (cyan={best_cyan:.3f}) -> жму OK {ok_pt}")
-                if self.on_battle_finished is not None:
+                print(f"[MENU] {self.status_message} -> жму OK {ok_pt}")
+                if self.on_battle_finished is not None and won_flag is not None:
                     try:
-                        self.on_battle_finished(won)
+                        self.on_battle_finished(won_flag)
                     except Exception as exc:
                         print(f"[ONLINE LEARN] Ошибка запуска дообучения: {exc}")
             else:
