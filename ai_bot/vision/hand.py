@@ -65,7 +65,7 @@ class HandRecognizer:
                 crops.append(cv2.resize(crop, self.crop_size))
         return crops
 
-    def recognize(self, frame: np.ndarray, cal: TabletCalibration, min_score: float = 0.48) -> list[str]:
+    def recognize(self, frame: np.ndarray, cal: TabletCalibration, min_score: float = 0.36) -> list[str]:
         crops = self.extract_slot_crops(frame, cal)
         if self._matrix is None:
             return [f"slot_{i}" for i in range(len(crops))]
@@ -75,11 +75,20 @@ class HandRecognizer:
         best_idx = scores.argmax(axis=1)
         best_scores = scores[np.arange(len(crops)), best_idx]
         result: list[str] = []
-        for crop, idx, sc in zip(crops, best_idx, best_scores):
+        for row_i, (crop, idx, sc) in enumerate(zip(crops, best_idx, best_scores)):
             # Пустой тёмно-синий слот во время анимации прилёта карты имеет низкий контраст (std < 22)
             gray_std = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std())
-            if gray_std < 22.0 or float(sc) < min_score:
+            sc_f = float(sc)
+            if gray_std < 22.0 or sc_f < min_score:
                 result.append("unknown")
+            elif sc_f < 0.45 and scores.shape[1] >= 2:
+                # Для карт из общей базы (card_templates_all) в сером виде скор ~0.36..0.45:
+                # принимаем, если есть уверенный отрыв от второго кандидата
+                part = np.partition(scores[row_i], -2)
+                if sc_f - float(part[-2]) >= 0.04:
+                    result.append(self._names[int(idx)])
+                else:
+                    result.append("unknown")
             else:
                 result.append(self._names[int(idx)])
         return result
