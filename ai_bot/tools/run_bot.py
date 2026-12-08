@@ -1,0 +1,531 @@
+"""Двухпоточный боевой цикл бота: плавный 30 FPS дашборд + асинхронный CV и нейросеть."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+
+import cv2
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ai_bot.bridge.calibration import TabletCalibration  # noqa: E402
+from ai_bot.bridge.tablet import TabletBridge  # noqa: E402
+from ai_bot.menu.automator import MenuAutomator  # noqa: E402
+from ai_bot.policy.neural import NeuralPolicy  # noqa: E402
+from ai_bot.policy.rule_based import RuleBasedPolicy  # noqa: E402
+from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
+from ai_bot.policy.universal import POLICY_VERSION as UNIVERSAL_VERSION, UniversalPolicy  # noqa: E402
+from ai_bot.state.schema import Action, CanonicalState, OpponentEstimate, TowerState, UnitEntity  # noqa: E402
+from ai_bot.state.tracker import OpponentTracker  # noqa: E402
+from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
+from ai_bot.tools.hud import render_dashboard  # noqa: E402
+from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
+from ai_bot.training.online_learner import OnlineBattleLearner  # noqa: E402
+from ai_bot.vision.detector import ArenaDetector  # noqa: E402
+from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
+from ai_bot.vision.hand import HandRecognizer  # noqa: E402
+from ai_bot.vision.towers import TowerEstimator  # noqa: E402
+
+BATTLE_INDICATOR_CLASSES = {
+    "king-tower",
+    "queen-tower",
+    "cannoneer-tower",
+    "dagger-duchess-tower",
+    "tower-bar",
+    "king-tower-bar",
+    "dagger-duchess-tower-bar",
+}
+
+
+# Время появления карты на арене (серверная задержка + индивидуальный deploy time в секундах)
+CARD_DEPLOY_SEC: dict[str, float] = {
+    "golem": 3.2,
+    "x-bow": 3.5,
+    "mortar": 3.5,
+    "pekka": 1.8,
+    "royal-giant": 1.6,
+    "mega-knight": 1.6,
+    "goblin-cage": 1.5,
+    "giant": 1.5,
+    "fireball": 1.2,
+    "arrows": 1.1,
+    "rocket": 2.2,
+    "zap": 0.6,
+}
+DEFAULT_DEPLOY_SEC = 1.35
+
+
+def is_in_battle(units, elixir: float, hand: list[str]) -> bool:
+    """Бой активен только если в руке видны >= 2 известные карты И есть эликсир (>= 0.3)."""
+    known_cards = sum(1 for c in hand if c != "unknown")
+    return known_cards >= 2 and elixir >= 0.3
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Запуск ИИ-бота Clash Royale на планшете.")
+    parser.add_argument("--dry-run", action="store_true", help="Только показывать решения, не кликать по планшету")
+    parser.add_argument("--no-gui", action="store_true", help="Без окна OpenCV (только логи в консоль)")
+    parser.add_argument("--policy", choices=["rule", "neural", "tactical", "universal"], default="universal", help="Политика: universal (любая колода), tactical, neural (PPO) или rule")
+    parser.add_argument(
+        "--checkpoint",
+        default=str(ROOT / "ai_bot" / "models" / "policy_ppo.pt"),
+        help="Путь к весам нейросети (.pt) для --policy neural",
+    )
+    parser.add_argument("--cooldown", type=float, default=0.9, help="Мин. пауза (сек) между постановками карт")
+    parser.add_argument("--play-mode", choices=["tap", "drag"], default="tap")
+    parser.add_argument("--imgsz", type=int, default=640, help="Размер входа YOLO (640 точнее, 512 быстрее)")
+    parser.add_argument("--conf", type=float, default=0.38)
+    parser.add_argument("--auto-menu", action="store_true", help="Авто-ОК после боя, сбор наград, прокачка 8 карт колоды и старт нового боя")
+    parser.add_argument("--record", action="store_true", help="Писать лог состояний и действий в JSONL")
+    parser.add_argument(
+        "--calibration",
+        default=str(ROOT / "ai_bot" / "configs" / "tablet_calibration.json"),
+    )
+    parser.add_argument(
+        "--templates",
+        default=str(ROOT / "ai_bot" / "configs" / "card_templates"),
+    )
+    parser.add_argument(
+        "--weights",
+        nargs="+",
+        default=[
+            str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
+            str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
+        ],
+    )
+    args = parser.parse_args()
+
+    cal = TabletCalibration.load(args.calibration)
+    detector = ArenaDetector(args.weights, conf=args.conf, imgsz=args.imgsz)
+    hand_rec = HandRecognizer(args.templates)
+    tracker = OpponentTracker()
+    vel_tracker = UnitVelocityTracker()
+    tower_est = TowerEstimator()
+    if args.policy == "neural":
+        print(f"Загрузка нейросети: {args.checkpoint}")
+        policy = NeuralPolicy(args.checkpoint)
+    elif args.policy == "universal":
+        print(f"Активирована универсальная политика {UNIVERSAL_VERSION} (любая колода + OpponentTracker)")
+        policy = UniversalPolicy()
+    elif args.policy == "tactical":
+        print("Активирована гибридная самообучающаяся политика SmartTacticalPolicy + OnlineNeural")
+        policy = SmartTacticalPolicy()
+    else:
+        policy = RuleBasedPolicy()
+
+    move_eval = MoveEvaluator()
+    online_learner = OnlineBattleLearner(
+        base_checkpoint=args.checkpoint,
+        save_checkpoint=ROOT / "ai_bot" / "models" / "policy_online.pt",
+        live_neural_policy=policy if args.policy == "neural" else None,
+    )
+    if isinstance(policy, SmartTacticalPolicy):
+        policy.online_learner = online_learner
+        policy.move_evaluator = move_eval
+    print(f"[ONLINE LEARN] Активно фоновое самообучение + походовая оценка ходов -> {online_learner.save_checkpoint.name} (боёв: {online_learner.battles_learned})")
+
+    log_file = None
+    if args.record:
+        log_dir = ROOT / "ai_bot" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"match_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+        log_file = log_path.open("a", encoding="utf-8")
+        print(f"Логирование в {log_path}")
+        from ai_bot.policy import tactical as _tac
+        p_ver = UNIVERSAL_VERSION if args.policy == "universal" else (_tac.POLICY_VERSION if args.policy == "tactical" else args.checkpoint)
+        log_file.write(
+            json.dumps(
+                {
+                    "meta": {
+                        "policy": args.policy,
+                        "policy_version": p_ver,
+                        "tactical_params": getattr(policy, "params", None),
+                        "adapt_enabled": _tac.ADAPT_PARAMS_ENABLED,
+                        "learned_bonus_scale": _tac.LEARNED_BONUS_SCALE,
+                        "online_override": _tac.ONLINE_OVERRIDE_ENABLED,
+                    }
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+    shared_lock = threading.Lock()
+    shared = {
+        "raw_boxes": [],
+        "state": None,
+        "action": Action(slot=None),
+        "action_ts": 0.0,
+        "history": deque(maxlen=15),
+        "in_battle": False,
+        "infer_ms": 0.0,
+        "dry_run": args.dry_run,
+        "paused": False,
+        "show_grid": False,
+        "auto_menu": args.auto_menu,
+        "value_est": None,
+        "action_conf": None,
+    }
+    stop_event = threading.Event()
+    restart_requested = False
+
+    def _should_abort_menu() -> bool:
+        if stop_event.is_set():
+            return True
+        with shared_lock:
+            return bool(shared["paused"] or shared["dry_run"])
+
+    def _on_battle_finished(won: bool) -> None:
+        scores = move_eval.flush_battle(time.perf_counter())
+        online_learner.finish_battle_async(won, move_scores=scores)
+        if hasattr(policy, "adapt_after_battle"):
+            policy.adapt_after_battle(won, menu_auto._last_towers)
+
+    menu_auto = MenuAutomator(
+        should_abort=_should_abort_menu,
+        on_battle_finished=_on_battle_finished,
+    )
+
+    def ai_worker(bridge: TabletBridge) -> None:
+        last_action_ts = 0.0
+        was_in_battle = False
+        battle_start_ts = 0.0
+        last_seen_battle_ts = 0.0
+        pending_plays: list[tuple[float, UnitEntity]] = []  # (expires_at, virtual_unit)
+        while not stop_event.is_set():
+            with shared_lock:
+                is_paused_now = shared["paused"]
+            if is_paused_now:
+                # В паузе не гоняем YOLO на 100% GPU — бережём охлаждение ноутбука
+                time.sleep(0.35)
+                continue
+
+            frame, ts = bridge.get_frame(copy=True)
+            # Если мы явно в лобби или на экране OK — не тратим GPU на 2xYOLO
+            is_end_or_lobby = (menu_auto is not None) and (
+                menu_auto.is_post_battle_ok(frame) or menu_auto.is_lobby(frame)
+            )
+            if is_end_or_lobby:
+                units, raw_boxes = [], []
+                infer_ms = 0.0
+            else:
+                t0 = time.perf_counter()
+                units, raw_boxes = detector.detect(frame, cal, return_raw_boxes=True)
+                infer_ms = (time.perf_counter() - t0) * 1000.0
+
+            elixir = read_ally_elixir(frame, cal)
+            hand = hand_rec.recognize(frame, cal)
+            if is_end_or_lobby:
+                raw_battle = False
+                in_battle = False
+            else:
+                raw_battle = is_in_battle(units, elixir, hand)
+                if raw_battle:
+                    last_seen_battle_ts = ts
+                # Гистерезис 2.5с: не сбрасываем бой из-за случайного кадра без башни
+                in_battle = raw_battle or (was_in_battle and (ts - last_seen_battle_ts < 2.5))
+
+            if in_battle and not was_in_battle:
+                tracker.reset()
+                vel_tracker.reset()
+                tower_est.reset()
+                move_eval.reset_battle()
+                online_learner.reset_battle()
+                pending_plays.clear()
+                battle_start_ts = ts
+                print("[STATE] Обнаружен активный бой — трекеры сброшены.")
+            was_in_battle = in_battle
+
+            if in_battle:
+                vel_tracker.update(ts, units)
+
+            elapsed_battle = (ts - battle_start_ts) if in_battle else 0.0
+            time_left_sec = max(0.0, 180.0 - elapsed_battle)
+            if elapsed_battle < 120.0:
+                elixir_rate = 1
+            elif elapsed_battle < 240.0:
+                elixir_rate = 2
+            else:
+                elixir_rate = 3
+
+            # Добавляем ещё не появившихся (в анимации деплоя) своих юнитов в состояние,
+            # чтобы нейросеть знала о задержке появления и не дублировала постановку
+            now_perf = time.perf_counter()
+            pending_plays[:] = [(exp, u) for exp, u in pending_plays if exp > now_perf]
+            all_units = list(units) + [u for _, u in pending_plays]
+
+            towers = tower_est.update(frame, units, raw_boxes) if in_battle else TowerState()
+            if in_battle and elapsed_battle > 10.0 and menu_auto is not None:
+                menu_auto.mark_battle_active(towers)
+            opp = tracker.update(ts, units, elixir_rate=elixir_rate) if in_battle else OpponentEstimate()
+
+            state = CanonicalState(
+                timestamp=ts,
+                time_left_sec=time_left_sec,
+                elixir_rate=elixir_rate,
+                ally_elixir=elixir,
+                hand=hand,
+                towers=towers,
+                units=all_units,
+                opponent=opp,
+            )
+
+            with shared_lock:
+                is_dry = shared["dry_run"]
+                is_paused = shared["paused"]
+                is_auto_menu = shared["auto_menu"]
+
+            if in_battle and not is_paused:
+                move_eval.update(state)
+
+            action = Action(slot=None)
+            cur_move_id: int | None = None
+            now = time.perf_counter()
+            if not in_battle and not is_paused and not is_dry:
+                menu_auto.step_outside_battle(bridge, frame, do_rewards_and_upgrade=is_auto_menu)
+            elif in_battle and not is_paused and (now - last_action_ts >= args.cooldown):
+                action = policy.select_action(state)
+                if action.slot is not None:
+                    card_name = state.hand[action.slot]
+                    role = getattr(policy, "last_role", "general")
+                    cur_move_id = move_eval.register_move(state, action, card_name, role=role)
+                    mm, ss = divmod(int(elapsed_battle), 60)
+                    tag = "DRY" if is_dry else "ACT"
+                    entry = f"[{mm:02d}:{ss:02d}] {card_name} -> ({action.tile_x:.1f}, {action.tile_y:.1f})"
+                    print(f"[{tag}] {entry} | elx={elixir:.1f} | opp~={opp.elixir:.1f}")
+                    if not is_dry:
+                        bridge.play_card(
+                            slot=action.slot,
+                            tile_x=action.tile_x,
+                            tile_y=action.tile_y,
+                            mode=args.play_mode,
+                        )
+                        deploy_sec = CARD_DEPLOY_SEC.get(card_name.lower(), DEFAULT_DEPLOY_SEC)
+                        pending_plays.append(
+                            (
+                                time.perf_counter() + deploy_sec,
+                                UnitEntity(
+                                    class_id=-1,
+                                    name=card_name,
+                                    team="ally",
+                                    x=action.tile_x,
+                                    y=action.tile_y,
+                                    hp_ratio=1.0,
+                                ),
+                            )
+                        )
+                    last_action_ts = time.perf_counter()
+                    with shared_lock:
+                        shared["history"].append(entry)
+
+            if in_battle and not is_paused:
+                online_learner.record_step(state, action, move_id=cur_move_id)
+
+            if log_file is not None and in_battle:
+                raw_act = getattr(policy, "last_raw_action", action)
+                log_file.write(
+                    json.dumps(
+                        {
+                            "state": asdict(state),
+                            "action": asdict(action),
+                            "raw_action": asdict(raw_act),
+                            "guard_modified": bool(getattr(policy, "last_sanitized_changed", False)),
+                            "value_est": getattr(policy, "last_value", None),
+                            "confidence": getattr(policy, "last_confidence", None),
+                            "infer_ms": round(infer_ms, 1),
+                            "pending_count": len(pending_plays),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            val_est = getattr(policy, "last_value", None)
+            act_conf = getattr(policy, "last_confidence", None)
+
+            with shared_lock:
+                shared["raw_boxes"] = raw_boxes
+                shared["state"] = state
+                if action.slot is not None:
+                    shared["action"] = action
+                    shared["action_ts"] = time.perf_counter()
+                elif time.perf_counter() - shared["action_ts"] > 1.5:
+                    shared["action"] = Action(slot=None)
+                shared["in_battle"] = in_battle
+                shared["infer_ms"] = infer_ms
+                shared["value_est"] = val_est
+                shared["action_conf"] = act_conf
+
+            # Охлаждение GPU: в бою 2.5-3 FPS более чем достаточно (при cooldown=0.9с),
+            # а вне боя достаточно 1.5 FPS — снижает температуру MX450 на 20-25°C!
+            time.sleep(0.18 if in_battle else 0.50)
+
+    try:
+        with TabletBridge(max_size=1000, max_fps=30, calibration_path=args.calibration) as bridge:
+            print(f"Бот подключён к {bridge.device.serial} | policy={args.policy} | режим={'DRY-RUN' if args.dry_run else 'LIVE'}")
+            print("Горячие клавиши в окне: [P] пауза, [D] dry/live, [G] сетка 18x32, [Q] выход.")
+
+            worker = threading.Thread(target=ai_worker, args=(bridge,), daemon=True)
+            worker.start()
+
+            if args.no_gui:
+                while not stop_event.is_set():
+                    time.sleep(0.2)
+            else:
+                win_name = "Clash Royale AI Dashboard"
+                cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+                ui_click = {"action": None}
+                frame_dims = {"w": 600, "h": 1000}
+                live_snap_path = ROOT / "ai_bot" / "logs" / "live_dashboard.jpg"
+                live_snap_tmp = ROOT / "ai_bot" / "logs" / "live_dashboard.tmp.jpg"
+                cmd_file = ROOT / "ai_bot" / "logs" / "bot_cmd.txt"
+                live_snap_path.parent.mkdir(parents=True, exist_ok=True)
+                last_snap_ts = 0.0
+                last_cmd_ts = 0.0
+
+                def _on_mouse(event, mx, my, flags, param) -> None:
+                    if event != cv2.EVENT_LBUTTONDOWN:
+                        return
+                    gw, gh = frame_dims["w"], frame_dims["h"]
+                    px = mx - gw
+                    if px < 0:
+                        return
+                    if gh - 88 <= my <= gh - 58 and 14 <= px <= 366:
+                        ui_click["action"] = "toggle_menu"
+                        return
+                    if not (gh - 48 <= my <= gh - 10):
+                        return
+                    if 14 <= px <= 98:
+                        ui_click["action"] = "pause"
+                    elif 104 <= px <= 188:
+                        ui_click["action"] = "dry"
+                    elif 194 <= px <= 290:
+                        ui_click["action"] = "restart"
+                    elif 296 <= px <= 366:
+                        ui_click["action"] = "quit"
+
+                cv2.setMouseCallback(win_name, _on_mouse)
+                while not stop_event.is_set():
+                    frame, _ = bridge.get_frame(copy=True)
+                    frame_dims["h"], frame_dims["w"] = frame.shape[:2]
+                    with shared_lock:
+                        raw_boxes = list(shared["raw_boxes"])
+                        state = shared["state"]
+                        action = shared["action"]
+                        history = list(shared["history"])
+                        in_battle = shared["in_battle"]
+                        infer_ms = shared["infer_ms"]
+                        is_dry = shared["dry_run"]
+                        is_paused = shared["paused"]
+                        show_grid = shared["show_grid"]
+                        is_auto_menu = shared["auto_menu"]
+                        val_est = shared["value_est"]
+                        act_conf = shared["action_conf"]
+
+                    dash = render_dashboard(
+                        frame=frame,
+                        cal=cal,
+                        raw_boxes=raw_boxes,
+                        state=state,
+                        action=action,
+                        action_history=history,
+                        in_battle=in_battle,
+                        dry_run=is_dry,
+                        paused=is_paused,
+                        show_grid=show_grid,
+                        policy_name=args.policy,
+                        infer_ms=infer_ms,
+                        stream_fps=bridge.fps,
+                        value_est=val_est,
+                        action_conf=act_conf,
+                        status_note=(menu_auto.status_message if not in_battle else ""),
+                        auto_menu=is_auto_menu,
+                        session_wl=(menu_auto.wins, menu_auto.losses),
+                    )
+                    cv2.imshow(win_name, dash)
+                    now_ui = time.perf_counter()
+                    # Сохраняем актуальный снимок дашборда раз в 1.5с для внешнего мониторинга
+                    if now_ui - last_snap_ts >= 1.5:
+                        cv2.imwrite(str(live_snap_tmp), dash, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                        live_snap_tmp.replace(live_snap_path)
+                        last_snap_ts = now_ui
+
+                    # Читаем внешние команды управления из bot_cmd.txt (restart/pause/resume/dry/live/quit)
+                    ext_cmd = None
+                    if now_ui - last_cmd_ts >= 0.25:
+                        last_cmd_ts = now_ui
+                        if cmd_file.exists():
+                            try:
+                                ext_cmd = cmd_file.read_text(encoding="utf-8").strip().lower()
+                                cmd_file.unlink(missing_ok=True)
+                            except OSError:
+                                ext_cmd = None
+
+                    key = cv2.waitKey(16) & 0xFF
+                    click_act = ui_click["action"]
+                    ui_click["action"] = None
+                    if key == ord("q") or click_act == "quit" or ext_cmd == "quit":
+                        stop_event.set()
+                        break
+                    elif key == ord("p") or click_act == "pause" or ext_cmd in ("pause", "resume"):
+                        with shared_lock:
+                            if ext_cmd == "pause":
+                                shared["paused"] = True
+                            elif ext_cmd == "resume":
+                                shared["paused"] = False
+                            else:
+                                shared["paused"] = not shared["paused"]
+                            print(f"[UI] Пауза: {shared['paused']}")
+                    elif key == ord("d") or click_act == "dry" or ext_cmd in ("dry", "live"):
+                        with shared_lock:
+                            if ext_cmd == "dry":
+                                shared["dry_run"] = True
+                            elif ext_cmd == "live":
+                                shared["dry_run"] = False
+                            else:
+                                shared["dry_run"] = not shared["dry_run"]
+                            print(f"[UI] Режим: {'DRY-RUN' if shared['dry_run'] else 'LIVE'}")
+                    elif key == ord("m") or click_act == "toggle_menu" or ext_cmd in ("auto_menu_on", "auto_menu_off"):
+                        with shared_lock:
+                            if ext_cmd == "auto_menu_on":
+                                shared["auto_menu"] = True
+                            elif ext_cmd == "auto_menu_off":
+                                shared["auto_menu"] = False
+                            else:
+                                shared["auto_menu"] = not shared["auto_menu"]
+                            print(f"[UI] Auto-Menu: {'ON (бой + меню/прокачка)' if shared['auto_menu'] else 'OFF (только автобой)'}")
+                    elif key == ord("g"):
+                        with shared_lock:
+                            shared["show_grid"] = not shared["show_grid"]
+                    elif key == ord("r") or click_act == "restart" or ext_cmd == "restart":
+                        print("[UI] Перезапуск приложения с обновлённым кодом и весами...")
+                        restart_requested = True
+                        stop_event.set()
+                        break
+            worker.join(timeout=2.0)
+    except KeyboardInterrupt:
+        stop_event.set()
+        print("\nОстановлено пользователем.")
+    finally:
+        stop_event.set()
+        if not args.no_gui:
+            cv2.destroyAllWindows()
+        if log_file is not None:
+            log_file.close()
+
+    if restart_requested:
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+if __name__ == "__main__":
+    main()

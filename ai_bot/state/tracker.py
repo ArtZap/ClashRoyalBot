@@ -1,0 +1,357 @@
+"""Детерминированный трекер скрытого состояния соперника (эликсир и цикл карт)."""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+from pathlib import Path
+import re
+
+from ai_bot.state.schema import OpponentEstimate, UnitEntity
+
+# Базовая стоимость карт в эликсире (будем расширять по мере нужды)
+CARD_ELIXIR_COST: dict[str, int] = {
+    "skeleton": 1,
+    "skeletons": 1,
+    "ice-spirit": 1,
+    "electro-spirit": 1,
+    "fire-spirit": 1,
+    "heal-spirit": 1,
+    "goblins": 2,
+    "spear-goblins": 2,
+    "bats": 2,
+    "zap": 2,
+    "the-log": 2,
+    "giant-snowball": 2,
+    "ice-golem": 2,
+    "bomber": 2,
+    "barbarian-barrel": 2,
+    "wall-breakers": 2,
+    "knight": 3,
+    "archers": 3,
+    "minions": 3,
+    "arrows": 3,
+    "cannon": 3,
+    "tombstone": 3,
+    "goblin-barrel": 3,
+    "goblin-gang": 3,
+    "princess": 3,
+    "dart-goblin": 3,
+    "miner": 3,
+    "bandit": 3,
+    "skeleton-army": 3,
+    "guards": 3,
+    "firecracker": 3,
+    "tornado": 3,
+    "hog-rider": 4,
+    "musketeer": 4,
+    "fireball": 4,
+    "valkyrie": 4,
+    "mini-pekka": 4,
+    "baby-dragon": 4,
+    "tesla": 4,
+    "goblin-cage": 4,
+    "bomb-tower": 4,
+    "dark-prince": 4,
+    "battle-ram": 4,
+    "poison": 4,
+    "freeze": 4,
+    "giant": 5,
+    "witch": 5,
+    "wizard": 5,
+    "balloon": 5,
+    "prince": 5,
+    "inferno-tower": 5,
+    "minion-horde": 5,
+    "bowler": 5,
+    "executioner": 5,
+    "royal-hogs": 5,
+    "barbarians": 5,
+    "royal-giant": 6,
+    "elite-barbarians": 6,
+    "sparky": 6,
+    "rocket": 6,
+    "lightning": 6,
+    "x-bow": 6,
+    "pekka": 7,
+    "mega-knight": 7,
+    "lava-hound": 7,
+    "electro-giant": 7,
+    "golem": 8,
+    "three-musketeers": 9,
+    "mega-minion": 3,
+    "goblin-hut": 4,
+    "skeleton-dragons": 4,
+    "flying-machine": 4,
+    "cannon-cart": 5,
+    "royal-delivery": 3,
+    "earthquake": 3,
+    "rage": 2,
+    "clone": 3,
+    "mirror": 3,
+    "graveyard": 5,
+    "goblin-drill": 4,
+    "electro-wizard": 4,
+    "ice-wizard": 3,
+    "magic-archer": 4,
+    "lumberjack": 4,
+    "night-witch": 4,
+    "mother-witch": 4,
+    "inferno-dragon": 4,
+    "ram-rider": 5,
+    "royal-ghost": 3,
+    "fisherman": 3,
+    "phoenix": 4,
+    "monk": 5,
+    "archer-queen": 5,
+    "golden-knight": 4,
+    "skeleton-king": 4,
+    "mighty-miner": 4,
+    "little-prince": 3,
+}
+
+# Дополняем таблицу всеми 124 картами из локального справочника (если доступен)
+_PROFILE_JSON = Path(__file__).resolve().parents[2] / "player_9R2YQ88UY_full.json"
+if _PROFILE_JSON.exists():
+    try:
+        for _c in json.loads(_PROFILE_JSON.read_text(encoding="utf-8")).get("cards", []):
+            _slug = re.sub(r"[^a-z0-9]+", "-", _c["name"].lower().replace(".", "")).strip("-")
+            if _c.get("elixirCost") is not None:
+                CARD_ELIXIR_COST.setdefault(_slug, int(_c["elixirCost"]))
+    except Exception:
+        pass
+
+# Сопоставление имён юнитов KataCR (часто в ед. ч.) с именами карт в CARD_ELIXIR_COST
+UNIT_TO_CARD: dict[str, str] = {
+    "goblin": "goblins",
+    "spear-goblin": "spear-goblins",
+    "archer": "archers",
+    "minion": "minions",
+    "skeleton": "skeleton",
+    "bat": "bats",
+    "barbarian": "barbarians",
+    "elite-barbarian": "elite-barbarians",
+    "guard": "guards",
+    "wall-breaker": "wall-breakers",
+    "royal-hog": "royal-hogs",
+    "goblin-brawler": "goblin-cage",
+    "rascal-boy": "knight",
+    "rascal-girl": "archers",
+    "recruits": "barbarians",
+    "royal-recruit": "barbarians",
+    "ice-golemite": "ice-golem",
+    "golemite": "golem",
+    "lava-pup": "lava-hound",
+    "skeleton-dragon": "skeleton-dragons",
+}
+
+# Мгновенные заклинания (для первой фиксации требуем 2 кадра и conf >= 0.72, чтобы не было фантомов)
+INSTANT_SPELLS: set[str] = {
+    "arrows",
+    "fireball",
+    "zap",
+    "the-log",
+    "giant-snowball",
+    "goblin-barrel",
+    "barbarian-barrel",
+}
+# Длинные/эффектные заклинания, которые YOLO часто путает с вспышками и разрушением зданий
+LONG_SPELLS: set[str] = {"rocket", "tornado", "lightning", "poison", "freeze", "rage", "graveyard"}
+
+# Спавнеры и карты с предсмертным спавном -> юниты, которых они порождают бесплатно
+SPAWNER_TOKENS: dict[str, set[str]] = {
+    "tombstone": {"skeleton", "skeletons", "graveyard"},
+    "witch": {"skeleton", "skeletons"},
+    "skeleton-king": {"skeleton", "skeletons"},
+    "skeleton-barrel": {"skeleton", "skeletons"},
+    "graveyard": {"skeleton", "skeletons"},
+    "night-witch": {"bats"},
+    "goblin-hut": {"spear-goblins"},
+    "goblin-giant": {"spear-goblins"},
+    "goblin-cage": {"goblin-brawler", "goblins"},
+    "barbarian-hut": {"barbarians", "elite-barbarians"},
+    "battle-ram": {"barbarians", "elite-barbarians", "barbarian-barrel"},
+    "barbarian-barrel": {"barbarians"},
+    "furnace": {"fire-spirit"},
+}
+
+# Карты, которые враг физически может поставить на нашей половине поля (y >= 17)
+ANYWHERE_CARDS: set[str] = INSTANT_SPELLS | LONG_SPELLS | {"miner", "goblin-barrel", "graveyard", "goblin-drill"}
+
+# Базовая регенерация эликсира в Clash Royale: 1 эликсир каждые 2.8 с (при 1x)
+BASE_ELIXIR_PER_SEC = 1.0 / 2.8
+
+
+class OpponentTracker:
+    """Оценивает эликсир и цикл соперника по подтверждённым вражеским юнитам (макс. 8 карт)."""
+
+    def __init__(
+        self,
+        initial_elixir: float = 5.0,
+        respawn_gap_sec: float = 2.5,
+        min_conf: float = 0.65,
+        confirm_frames: int = 4,
+    ) -> None:
+        self.elixir: float = initial_elixir
+        self._last_ts: float | None = None
+        self._respawn_gap_sec = respawn_gap_sec
+        self._min_conf = min_conf
+        self._confirm_frames = confirm_frames
+        self._last_alive_ts: dict[str, float] = {}
+        self._pending_hits: dict[str, int] = {}
+        self._pending_miss: dict[str, int] = {}
+        self._seen_order: list[str] = []
+        self._cycle: deque[str] = deque(maxlen=8)
+
+    def reset(self, initial_elixir: float = 5.0) -> None:
+        self.elixir = initial_elixir
+        self._last_ts = None
+        self._last_alive_ts.clear()
+        self._pending_hits.clear()
+        self._pending_miss.clear()
+        self._seen_order.clear()
+        self._cycle.clear()
+
+    @staticmethod
+    def _normalize_card(raw_name: str) -> str:
+        name = raw_name.lower().replace("_", "-").replace(" ", "-")
+        if name.endswith("-evolution"):
+            name = name[: -len("-evolution")]
+        return UNIT_TO_CARD.get(name, name)
+
+    def update(
+        self,
+        timestamp: float,
+        units: list[UnitEntity],
+        elixir_rate: int = 1,
+    ) -> OpponentEstimate:
+        if self._last_ts is not None and timestamp > self._last_ts:
+            dt = min(timestamp - self._last_ts, 2.0)
+            self.elixir = min(10.0, self.elixir + dt * BASE_ELIXIR_PER_SEC * elixir_rate)
+        self._last_ts = timestamp
+
+        # Определяем, какие спавнеры врага сейчас активны (или были на поле последние 10 сек)
+        suppressed_tokens: set[str] = set()
+        for spawner, tokens in SPAWNER_TOKENS.items():
+            if timestamp - self._last_alive_ts.get(spawner, -1e9) <= 10.0:
+                suppressed_tokens |= tokens
+
+        # Запоминаем координаты наших юнитов (чтобы не засчитывать своего юнита за врага при 1-кадровой путанице team)
+        ally_pos: dict[str, list[tuple[float, float]]] = {}
+        for u in units:
+            if u.team == "ally":
+                cname = self._normalize_card(u.name)
+                ally_pos.setdefault(cname, []).append((u.x, u.y))
+
+        # Ищем уверенные вражеские карты (строгие пороги против фантомов YOLO)
+        enemy_cards_now: set[str] = set()
+        for u in units:
+            if u.team != "enemy":
+                continue
+            name = self._normalize_card(u.name)
+            # Частая путаница YOLO: пушка -> cannon-cart, обычный варвар -> elite-barbarians
+            if name == "cannon-cart" and u.confidence < 0.92 and "cannon" in self._seen_order:
+                name = "cannon"
+            elif name == "elite-barbarians" and u.confidence < 0.80 and (
+                "battle-ram" in self._seen_order or "barbarians" in self._seen_order
+            ):
+                name = "barbarians"
+
+            if name not in CARD_ELIXIR_COST:
+                continue
+            # Игнорируем бесплатных юнитов, порождённых активным спавнером (Надгробие/Ведьма/Таран/Клетка/Хижины)
+            if name in suppressed_tokens and name not in self._seen_order:
+                continue
+            # Обычные вражеские юниты не могут впервые появиться глубоко на нашей половине поля (y > 18.5) —
+            # это почти всегда путаница со своим юнитом
+            if name not in self._seen_order and name not in ANYWHERE_CARDS and u.y > 18.5:
+                continue
+            # Если точно такой же наш юнит стоит прямо в этой же точке (< 2.5 тайла), не открываем новую карту врага
+            if name not in self._seen_order and name in ally_pos:
+                if any(((u.x - ax) ** 2 + (u.y - ay) ** 2) ** 0.5 < 2.5 for ax, ay in ally_pos[name]):
+                    continue
+
+            if name in LONG_SPELLS:
+                req_conf = 0.85
+            elif name in {"fireball", "arrows"}:
+                req_conf = 0.72 if name not in self._seen_order else 0.62
+            elif name in INSTANT_SPELLS:
+                req_conf = 0.78 if name not in self._seen_order else 0.65
+            else:
+                req_conf = self._min_conf
+
+            # Особая физическая проверка для graveyard (YOLO часто путает с ним arrows и разрушение tombstone):
+            # реальное Кладбище ВСЕГДА кидается на нашу половину (y >= 17.5) и рядом с ним есть вражеские скелеты!
+            if name == "graveyard":
+                if u.y < 17.5:
+                    continue
+                has_skel_near = any(
+                    o.team == "enemy"
+                    and "skeleton" in o.name.lower()
+                    and ((o.x - u.x) ** 2 + (o.y - u.y) ** 2) ** 0.5 <= 4.5
+                    for o in units
+                )
+                if not has_skel_near:
+                    continue
+
+            if u.confidence >= req_conf:
+                enemy_cards_now.add(name)
+
+        # Мягкий сброс: терпим 1 пропущенный кадр YOLO, сбрасываем при 2 пропусках подряд
+        for card in list(self._pending_hits.keys()):
+            if card not in enemy_cards_now:
+                self._pending_miss[card] = self._pending_miss.get(card, 0) + 1
+                if self._pending_miss[card] >= 2:
+                    self._pending_hits.pop(card, None)
+                    self._pending_miss.pop(card, None)
+            else:
+                self._pending_miss[card] = 0
+
+        for card in enemy_cards_now:
+            is_known = card in self._seen_order
+            # Уже известную карту (кроме длинных заклинаний) фиксируем за 1 кадр;
+            # fireball/arrows — за 2 кадра; остальные мгновенные заклинания — за 3 кадра;
+            # graveyard — за 8 кадров (~1.8с, длится 10с); новые обычные карты — за 4 кадра.
+            self._pending_hits[card] = self._pending_hits.get(card, 0) + 1
+            if is_known and card not in LONG_SPELLS:
+                needed = 1
+            elif card == "graveyard":
+                needed = 8
+            elif card in {"fireball", "arrows"}:
+                needed = 2
+            elif card in INSTANT_SPELLS:
+                needed = 3
+            else:
+                needed = self._confirm_frames
+            if self._pending_hits[card] < needed:
+                continue
+
+            if not is_known and len(self._seen_order) >= 8:
+                continue
+
+            last_alive = self._last_alive_ts.get(card, -1e9)
+            # Новый розыгрыш = карты не было на поле минимум respawn_gap_sec
+            if timestamp - last_alive > self._respawn_gap_sec:
+                cost = CARD_ELIXIR_COST[card]
+                self.elixir = max(0.0, self.elixir - cost)
+                if not is_known:
+                    self._seen_order.append(card)
+                if card in self._cycle:
+                    self._cycle.remove(card)
+                self._cycle.append(card)
+            self._last_alive_ts[card] = timestamp
+
+        # Точный цикл Clash Royale: 4 последние сыгранные карты — в откате (вне руки),
+        # остальные раскрытые (и ещё нераскрытые '?') — вероятная текущая рука соперника.
+        cycle_list = list(self._cycle)
+        out_of_hand = set(cycle_list[-4:]) if len(cycle_list) >= 4 else set(cycle_list)
+        in_hand_known = [c for c in cycle_list if c not in out_of_hand]
+        # Дополняем до 4 слотов символом '?' для ещё не раскрытых карт колоды
+        unknown_slots = max(0, 4 - len(in_hand_known))
+        predicted_hand = (in_hand_known + ["?"] * unknown_slots)[:4]
+
+        return OpponentEstimate(
+            elixir=round(self.elixir, 2),
+            known_hand=predicted_hand,
+            seen_cards=list(self._seen_order),
+        )

@@ -1,0 +1,160 @@
+"""Оценка HP 6 башен (0.0 .. 1.0) по детекциям башен и полосок tower-bar на кадре."""
+
+from __future__ import annotations
+
+from collections import deque
+
+import numpy as np
+
+from ai_bot.state.schema import TowerState, UnitEntity
+
+PRINCESS_TOWERS = {"queen-tower", "cannoneer-tower", "dagger-duchess-tower"}
+
+
+def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: str) -> float | None:
+    """Измеряет заполнение полоски HP (0.0..1.0) внутри бокса tower-bar."""
+    x1, y1, x2, y2 = box
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[1] < 12 or crop.shape[0] < 4:
+        return None
+
+    # Внутренняя часть полоски (отрезаем иконку короны слева ~26% и рамки сверху/снизу)
+    ch, cw = crop.shape[:2]
+    strip = crop[int(ch * 0.25) : int(ch * 0.78), int(cw * 0.26) : int(cw * 0.96)]
+    if strip.size == 0 or strip.shape[1] < 6:
+        return None
+
+    b = strip[:, :, 0].astype(np.int16)
+    g = strip[:, :, 1].astype(np.int16)
+    r = strip[:, :, 2].astype(np.int16)
+
+    if team == "ally":
+        # Сине-голубая полоска HP
+        color_mask = (b > 140) & (b - r > 30)
+    else:
+        # Красно-малиновая полоска HP врага
+        color_mask = (r > 145) & (r - g > 30)
+
+    dark_mask = (r < 110) & (g < 105) & (b < 105)
+    col_filled = color_mask.mean(axis=0) > 0.22
+    col_dark = dark_mask.mean(axis=0) > 0.22
+
+    # Если полоска перекрыта юнитом/взрывом (мало и цвета, и тёмного фона полоски) — игнорируем кадр!
+    if float((col_filled | col_dark).mean()) < 0.40:
+        return None
+
+    if not np.any(col_filled):
+        return 0.02
+    rightmost = int(np.where(col_filled)[0][-1]) + 1
+    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.02, 1.0))
+
+
+def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
+    """
+    Читает полоску HP вражеского Короля напрямую из фиксированного ROI (x: 0.44..0.58, y: 0.028..0.040),
+    когда YOLO не поймал king-tower-bar (часто при низком HP < 25%).
+    Вызывается только когда король уже активирован (сломана хотя бы одна принцесса врага).
+    """
+    h, w = frame.shape[:2]
+    strip = frame[int(h * 0.028) : int(h * 0.040), int(w * 0.44) : int(w * 0.58)]
+    if strip.size == 0 or strip.shape[1] < 10:
+        return None
+    b = strip[:, :, 0].astype(np.int16)
+    g = strip[:, :, 1].astype(np.int16)
+    r = strip[:, :, 2].astype(np.int16)
+
+    red_col = ((r > 150) & (r - g > 40)).mean(axis=0) > 0.25
+    dark_col = ((r < 105) & (g < 95) & (b < 95)).mean(axis=0) > 0.25
+    if float((red_col | dark_col).mean()) < 0.48:
+        return None
+    return float(np.clip(red_col.mean(), 0.02, 1.0))
+
+
+class TowerEstimator:
+    """Устойчиво отслеживает HP всех 6 башен (медианный фильтр против перекрытий + быстрое обнуление руин)."""
+
+    def __init__(self, missing_frames_to_destroy: int = 16) -> None:
+        self.missing_limit = missing_frames_to_destroy
+        self.reset()
+
+    def reset(self) -> None:
+        self.hp = {
+            "ally_king": 1.0,
+            "ally_left": 1.0,
+            "ally_right": 1.0,
+            "enemy_king": 1.0,
+            "enemy_left": 1.0,
+            "enemy_right": 1.0,
+        }
+        self._ever_seen = {k: False for k in self.hp}
+        self._missing = {k: 0 for k in self.hp}
+        self._hist: dict[str, deque[float]] = {k: deque(maxlen=7) for k in self.hp}
+
+    def _push_hp(self, key: str, fill: float | None) -> None:
+        if fill is None:
+            return
+        self._hist[key].append(fill)
+        if len(self._hist[key]) >= 3:
+            # Берём 70-й перцентиль окна: защищает от 1-2 кадровых провалов, когда юнит/цифра перекрывает полоску,
+            # и при этом быстро отражает реальное падение HP
+            med = float(np.percentile(list(self._hist[key]), 70))
+            self.hp[key] = round(float(np.clip(med, 0.0, 1.0)), 3)
+
+    def update(
+        self,
+        frame: np.ndarray,
+        units: list[UnitEntity],
+        raw_boxes: list[tuple[int, int, int, int, str, str, float]],
+    ) -> TowerState:
+        seen_tower_body: set[str] = set()
+        seen_enemy_king_bar = False
+
+        for u, box in zip(units, raw_boxes):
+            name = u.name.lower()
+            side = "left" if u.x < 9.0 else "right"
+
+            if name in PRINCESS_TOWERS:
+                key = f"{u.team}_{side}"
+                seen_tower_body.add(key)
+                self._ever_seen[key] = True
+                self._missing[key] = 0
+            elif name == "king-tower":
+                key = f"{u.team}_king"
+                seen_tower_body.add(key)
+                self._ever_seen[key] = True
+                self._missing[key] = 0
+            elif name in ("tower-bar", "dagger-duchess-tower-bar"):
+                key = f"{u.team}_{side}"
+                seen_tower_body.add(key)
+                self._ever_seen[key] = True
+                self._missing[key] = 0
+                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team))
+            elif name == "king-tower-bar":
+                key = f"{u.team}_king"
+                seen_tower_body.add(key)
+                self._ever_seen[key] = True
+                self._missing[key] = 0
+                if u.team == "enemy":
+                    seen_enemy_king_bar = True
+                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team))
+
+        # Башню принцессы считаем разрушенной, если на поле видны другие башни (>= 2),
+        # а этой принцессы нет >= 16 кадров (~3.2 сек) — работает даже если бот перезапустился посреди боя!
+        if len(seen_tower_body) >= 2:
+            for key in ("ally_left", "ally_right", "enemy_left", "enemy_right"):
+                if key not in seen_tower_body:
+                    self._missing[key] += 1
+                    if self._missing[key] >= self.missing_limit:
+                        self.hp[key] = 0.0
+                        self._hist[key].clear()
+
+        # Фолбэк для вражеского Короля: запускаем ТОЛЬКО если уже сломана хотя бы 1 принцесса врага
+        # (у неактивированного короля полоски HP вообще нет, иначе фон крыши читался как 69%!)
+        enemy_king_active = self.hp["enemy_left"] <= 0.0 or self.hp["enemy_right"] <= 0.0
+        if not seen_enemy_king_bar and enemy_king_active and "enemy_king" in seen_tower_body:
+            self._push_hp("enemy_king", _measure_enemy_king_bar_fallback(frame))
+
+        return TowerState(**self.hp)

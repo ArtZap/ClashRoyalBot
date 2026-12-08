@@ -1,0 +1,298 @@
+"""Низколатентный мост к Android-планшету через scrcpy-server v1.24 + adbutils 2.x + PyAV."""
+
+from __future__ import annotations
+
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+from adbutils import AdbConnection, AdbDevice, AdbError, Network, adb
+from av.codec import CodecContext
+from av.error import InvalidDataError
+
+from ai_bot.bridge.calibration import TabletCalibration
+
+TYPE_INJECT_TOUCH_EVENT = 2
+ACTION_DOWN = 0
+ACTION_UP = 1
+ACTION_MOVE = 2
+
+SERVER_JAR = Path(__file__).resolve().parent / "assets" / "scrcpy-server-v1.24.jar"
+REMOTE_JAR = "/data/local/tmp/scrcpy-server-v1.24.jar"
+
+
+class TabletBridge:
+    """Потоковый захват экрана планшета и быстрая инъекция касаний через scrcpy."""
+
+    def __init__(
+        self,
+        serial: str | None = None,
+        max_size: int = 1000,
+        max_fps: int = 30,
+        bitrate: int = 6_000_000,
+        stay_awake: bool = True,
+        calibration_path: str | Path | None = None,
+    ) -> None:
+        self.serial = serial
+        self.max_size = max_size
+        self.max_fps = max_fps
+        self.bitrate = bitrate
+        self.stay_awake = stay_awake
+
+        self.device: AdbDevice = self._connect_device(serial)
+        self.calibration: TabletCalibration | None = (
+            TabletCalibration.load(calibration_path)
+            if calibration_path and Path(calibration_path).exists()
+            else None
+        )
+
+        self._lock = threading.Lock()
+        self._control_lock = threading.Lock()
+        self._last_frame: np.ndarray | None = None
+        self._last_frame_ts: float = 0.0
+        self._frame_times: deque[float] = deque(maxlen=60)
+        self._frame_event = threading.Event()
+
+        self._resolution: tuple[int, int] = (0, 0)
+        self._device_name: str = ""
+        self._server_stream: AdbConnection | None = None
+        self._video_socket: socket.socket | None = None
+        self._control_socket: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._alive = False
+
+    @staticmethod
+    def _connect_device(serial: str | None) -> AdbDevice:
+        devices = adb.device_list()
+        if not devices:
+            raise RuntimeError("Android-устройство не найдено (проверь USB и adb devices).")
+        if serial is None:
+            return devices[0]
+        for dev in devices:
+            if dev.serial == serial:
+                return dev
+        raise RuntimeError(f"Устройство {serial} не найдено среди {[d.serial for d in devices]}.")
+
+    def _deploy_and_connect(self, timeout_sec: float = 5.0) -> None:
+        if not SERVER_JAR.exists():
+            raise FileNotFoundError(f"Не найден {SERVER_JAR}")
+
+        self.device.sync.push(str(SERVER_JAR), REMOTE_JAR)
+        cmd = " ".join(
+            [
+                f"CLASSPATH={REMOTE_JAR}",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                "1.24",
+                "log_level=info",
+                f"bit_rate={self.bitrate}",
+                f"max_size={self.max_size}",
+                f"max_fps={self.max_fps}",
+                "lock_video_orientation=-1",
+                "tunnel_forward=true",
+                "control=true",
+                "display_id=0",
+                "show_touches=false",
+                f"stay_awake={str(self.stay_awake).lower()}",
+                "clipboard_autosync=false",
+                "send_frame_meta=false",
+            ]
+        )
+        self._server_stream = self.device.shell(cmd, stream=True)
+        # Ждём инициализацию сервера
+        deadline = time.perf_counter() + timeout_sec
+        video_sock: socket.socket | None = None
+        while time.perf_counter() < deadline:
+            try:
+                video_sock = self.device.create_connection(Network.LOCAL_ABSTRACT, "scrcpy")
+                break
+            except AdbError:
+                time.sleep(0.1)
+        if video_sock is None:
+            raise ConnectionError("Не удалось подключиться к scrcpy-server на планшете.")
+
+        self._video_socket = video_sock
+        dummy = self._recv_exact(self._video_socket, 1)
+        if dummy != b"\x00":
+            raise ConnectionError(f"Неожиданный dummy byte от scrcpy-server: {dummy!r}")
+
+        self._control_socket = self.device.create_connection(Network.LOCAL_ABSTRACT, "scrcpy")
+        self._device_name = self._recv_exact(self._video_socket, 64).decode("utf-8", errors="ignore").rstrip("\x00")
+        w, h = struct.unpack(">HH", self._recv_exact(self._video_socket, 4))
+        self._resolution = (w, h)
+        self._video_socket.settimeout(0.2)
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("Сокет scrcpy закрыт раньше времени.")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _stream_loop(self) -> None:
+        codec = CodecContext.create("h264", "r")
+        while self._alive and self._video_socket is not None:
+            try:
+                raw_h264 = self._video_socket.recv(0x10000)
+                if not raw_h264:
+                    break
+                for packet in codec.parse(raw_h264):
+                    try:
+                        frames = codec.decode(packet)
+                    except InvalidDataError:
+                        continue
+                    for frame in frames:
+                        bgr = frame.to_ndarray(format="bgr24")
+                        now = time.perf_counter()
+                        with self._lock:
+                            self._last_frame = bgr
+                            self._last_frame_ts = now
+                            self._resolution = (bgr.shape[1], bgr.shape[0])
+                            self._frame_times.append(now)
+                        self._frame_event.set()
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._alive:
+                    raise
+                break
+
+    def start(self, wait_first_frame_sec: float = 10.0) -> None:
+        if self._alive:
+            return
+        self._deploy_and_connect()
+        self._alive = True
+        self._thread = threading.Thread(target=self._stream_loop, daemon=True)
+        self._thread.start()
+        if not self._frame_event.wait(timeout=wait_first_frame_sec):
+            self.stop()
+            raise TimeoutError(
+                "Не получен первый кадр от scrcpy (возможно, экран планшета выключен/заблокирован)."
+            )
+
+    def stop(self) -> None:
+        self._alive = False
+        for sock in (self._control_socket, self._video_socket):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._control_socket = None
+        self._video_socket = None
+        if self._server_stream is not None:
+            try:
+                self._server_stream.close()
+            except Exception:
+                pass
+            self._server_stream = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def __enter__(self) -> TabletBridge:
+        self.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.stop()
+
+    @property
+    def resolution(self) -> tuple[int, int]:
+        """Текущее разрешение стрима (width, height)."""
+        with self._lock:
+            return self._resolution
+
+    @property
+    def fps(self) -> float:
+        with self._lock:
+            if len(self._frame_times) < 2:
+                return 0.0
+            dt = self._frame_times[-1] - self._frame_times[0]
+            return (len(self._frame_times) - 1) / dt if dt > 0 else 0.0
+
+    def get_frame(self, copy: bool = True) -> tuple[np.ndarray, float]:
+        """Возвращает последний кадр (BGR uint8) и timestamp perf_counter."""
+        with self._lock:
+            if self._last_frame is None:
+                raise RuntimeError("Кадры ещё не получены.")
+            frame = self._last_frame.copy() if copy else self._last_frame
+            ts = self._last_frame_ts
+        return frame, ts
+
+    def _send_touch(self, x: int, y: int, action: int, touch_id: int = -2) -> None:
+        if self._control_socket is None:
+            raise RuntimeError("Control socket не подключён.")
+        w, h = self.resolution
+        x = max(0, min(w - 1, int(x)))
+        y = max(0, min(h - 1, int(y)))
+        # touch_id=-2 (POINTER_ID_GENERIC_FINGER), buttons=0 (палец, без залипания кнопки мыши)
+        payload = struct.pack(
+            ">BBqiiHHHi",
+            TYPE_INJECT_TOUCH_EVENT,
+            action,
+            touch_id,
+            x,
+            y,
+            w,
+            h,
+            0xFFFF if action != ACTION_UP else 0,
+            0,
+        )
+        with self._control_lock:
+            self._control_socket.sendall(payload)
+
+    def tap_pixel(self, x: int, y: int, hold_sec: float = 0.02) -> None:
+        """Быстрый тап по координатам стрима через scrcpy control socket."""
+        self._send_touch(x, y, ACTION_DOWN)
+        if hold_sec > 0:
+            time.sleep(hold_sec)
+        self._send_touch(x, y, ACTION_UP)
+
+    def drag_pixel(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        steps: int = 8,
+        duration_sec: float = 0.08,
+    ) -> None:
+        """Плавный свайп/перетаскивание карты."""
+        self._send_touch(x1, y1, ACTION_DOWN)
+        step_sleep = duration_sec / max(1, steps)
+        for i in range(1, steps + 1):
+            t = i / steps
+            cx = int(round(x1 + (x2 - x1) * t))
+            cy = int(round(y1 + (y2 - y1) * t))
+            time.sleep(step_sleep)
+            self._send_touch(cx, cy, ACTION_MOVE)
+        self._send_touch(x2, y2, ACTION_UP)
+
+    def play_card(
+        self,
+        slot: int,
+        tile_x: float,
+        tile_y: float,
+        mode: str = "tap",
+    ) -> None:
+        """Выставляет карту из слота 0..3 на клетку (tile_x, tile_y) сетки 18x32."""
+        if self.calibration is None:
+            raise RuntimeError("Калибровка не загружена. Сначала запусти tools/calibrate.py.")
+        width, height = self.resolution
+        sx, sy = self.calibration.slot_to_pixels(slot, width, height)
+        tx, ty = self.calibration.tile_to_pixels(tile_x, tile_y, width, height)
+        if mode == "drag":
+            self.drag_pixel(sx, sy, tx, ty, steps=10, duration_sec=0.14)
+        else:
+            self.tap_pixel(sx, sy, hold_sec=0.04)
+            time.sleep(0.09)
+            self.tap_pixel(tx, ty, hold_sec=0.04)

@@ -1,0 +1,245 @@
+"""Чистый быстрый инференс детекторов KataCR (YOLOv8 + belong) на PyTorch/CUDA (MX450)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+import torchvision
+
+from ai_bot.bridge.calibration import TabletCalibration
+from ai_bot.state.schema import UnitEntity
+
+KATACR_ROOT = Path(__file__).resolve().parents[2] / "external" / "KataCR"
+
+# Служебные/декоративные классы KataCR, которые не несут боевой информации и засоряют трекер/нейросеть
+# (башни и tower-bar/king-tower-bar оставляем — их читает TowerEstimator)
+DROP_NON_COMBAT_CLASSES: set[str] = {
+    "elixir",
+    "emote",
+    "emblem",
+    "text",
+    "bar",
+    "bar-level",
+    "clock",
+    "padding_belong",
+}
+
+
+def _ensure_katacr_on_path() -> None:
+    if str(KATACR_ROOT) not in sys.path:
+        sys.path.insert(0, str(KATACR_ROOT))
+
+
+def _letterbox(
+    img: np.ndarray, new_shape: int = 640, stride: int = 32
+) -> tuple[np.ndarray, float, tuple[int, int]]:
+    """Масштабирование с сохранением пропорций и отступами (стандарт YOLOv8)."""
+    h, w = img.shape[:2]
+    r = min(new_shape / h, new_shape / w)
+    nw, nh = int(round(w * r)), int(round(h * r))
+    dw, dh = (new_shape - nw) % stride, (new_shape - nh) % stride
+    dw /= 2
+    dh /= 2
+    if (w, h) != (nw, nh):
+        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+    left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+    img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+    return img, r, (left, top)
+
+
+def _xywh2xyxy(x: torch.Tensor) -> torch.Tensor:
+    y = x.clone()
+    dw = x[..., 2] / 2
+    dh = x[..., 3] / 2
+    y[..., 0] = x[..., 0] - dw
+    y[..., 1] = x[..., 1] - dh
+    y[..., 2] = x[..., 0] + dw
+    y[..., 3] = x[..., 1] + dh
+    return y
+
+
+def _verify_team_by_hp_badge(
+    frame: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    name: str,
+    ty: float,
+    model_team: str,
+) -> str:
+    """
+    Уточняет принадлежность юнита (ally/enemy):
+    - для башен и их полосок строго по половине арены (y < 16 = enemy, y >= 16 = ally);
+    - для юнитов по строгому малиново-красному / ярко-синему бейджу HP (не путается с песком Арены 2).
+    """
+    lname = name.lower()
+    if "tower" in lname:
+        return "enemy" if ty < 16.0 else "ally"
+
+    h, w = frame.shape[:2]
+    rx1 = max(0, x1 - 4)
+    rx2 = min(w, x2 + 4)
+    ry1 = max(0, y1 - 24)
+    ry2 = min(h, y1 + max(8, (y2 - y1) // 3))
+    roi = frame[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return model_team
+
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+
+    # Строгий малиново-красный (g < 85 полностью исключает оранжевый песок Костяной ямы)
+    red_px = int(((r > 165) & (g < 85) & (r - g > 95) & (r - b > 55)).sum())
+    # Строгий ярко-синий (r < 95)
+    blue_px = int(((b > 160) & (r < 95) & (b - r > 80)).sum())
+
+    if red_px >= 8 and red_px > blue_px * 1.6:
+        return "enemy"
+    if blue_px >= 8 and blue_px > red_px * 1.6:
+        return "ally"
+    return model_team
+
+
+class ArenaDetector:
+    """Детектирует юнитов и башни на арене, возвращая UnitEntity в координатах 18x32."""
+
+    def __init__(
+        self,
+        weight_paths: list[str | Path],
+        conf: float = 0.50,
+        iou_threshold: float = 0.55,
+        imgsz: int = 640,
+        device: str | None = None,
+        half: bool = False,
+    ) -> None:
+        _ensure_katacr_on_path()
+        from katacr.constants.label_list import idx2unit, unit2idx
+
+        self.unit2idx = unit2idx
+        self.idx2unit = idx2unit
+        self.conf = conf
+        self.iou_threshold = iou_threshold
+        self.imgsz = imgsz
+        self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+        self.half = half and (self.device.type == "cuda")
+
+        existing = [Path(p) for p in weight_paths if Path(p).exists()]
+        if not existing:
+            raise FileNotFoundError(f"Не найдены файлы весов детектора: {weight_paths}")
+
+        self.models: list[tuple[torch.nn.Module, dict[int, str]]] = []
+        for path in existing:
+            ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
+            model = (ckpt.get("ema") or ckpt["model"]).float().eval()
+            names = dict(model.names)
+            model.to(self.device)
+            if self.half:
+                model.half()
+            self.models.append((model, names))
+
+    @torch.inference_mode()
+    def detect(
+        self,
+        frame: np.ndarray,
+        cal: TabletCalibration,
+        return_raw_boxes: bool = False,
+    ) -> tuple[list[UnitEntity], list[tuple[int, int, int, int, str, str, float]]]:
+        """Прогоняет область арены через детекторы и переводит боксы в сетку 18x32."""
+        h, w = frame.shape[:2]
+        ax1, ay1, ax2, ay2 = cal.arena.to_pixels(w, h)
+        pad_x = int(round(w * 0.04))
+        pad_top = int(round(h * 0.06))
+        pad_bot = int(round(h * 0.03))
+        cx1, cy1 = max(0, ax1 - pad_x), max(0, ay1 - pad_top)
+        cx2, cy2 = min(w, ax2 + pad_x), min(h, ay2 + pad_bot)
+
+        crop = frame[cy1:cy2, cx1:cx2]
+        lb_img, ratio, (pad_l, pad_t) = _letterbox(crop, new_shape=self.imgsz)
+        rgb = cv2.cvtColor(lb_img, cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        tensor = tensor.half() if self.half else tensor.float()
+        tensor /= 255.0
+
+        all_preds: list[torch.Tensor] = []
+        for model, names in self.models:
+            out = model(tensor)
+            pred = out[0] if isinstance(out, (tuple, list)) else out
+            # pred: (1, 4 + nc, N) -> (N, 4 + nc), где последний канал = belong (enemy > 0.5)
+            p = pred[0].float().transpose(0, 1)
+            nc = p.shape[1] - 4
+            boxes_xywh, cls_scores, bel_scores = p.split((4, nc - 1, 1), dim=1)
+            confs, cls_ids = cls_scores.max(dim=1, keepdim=True)
+            mask = confs.squeeze(1) > self.conf
+            if not torch.any(mask):
+                continue
+
+            boxes_xyxy = _xywh2xyxy(boxes_xywh[mask])
+            confs = confs[mask]
+            cls_ids = cls_ids[mask]
+            bels = (bel_scores[mask] > 0.5).float()
+
+            # Маппим локальный индекс класса модели в глобальный unit2idx
+            global_ids = torch.empty_like(cls_ids, dtype=torch.float32)
+            for i, cid in enumerate(cls_ids.squeeze(1).tolist()):
+                cname = names.get(int(cid), "")
+                global_ids[i, 0] = float(self.unit2idx.get(cname, int(cid)))
+
+            all_preds.append(torch.cat((boxes_xyxy, confs, global_ids, bels), dim=1))
+
+        if not all_preds:
+            return [], []
+
+        merged = torch.cat(all_preds, dim=0)
+        keep = torchvision.ops.nms(merged[:, :4], merged[:, 4], iou_threshold=self.iou_threshold)
+        dets = merged[keep].cpu().numpy()
+
+        units: list[UnitEntity] = []
+        raw_boxes: list[tuple[int, int, int, int, str, str, float]] = []
+
+        for bx1, by1, bx2, by2, conf, cls_idx, bel in dets:
+            # Обратное преобразование из letterbox -> crop -> полный кадр
+            fx1 = int(round((bx1 - pad_l) / ratio + cx1))
+            fy1 = int(round((by1 - pad_t) / ratio + cy1))
+            fx2 = int(round((bx2 - pad_l) / ratio + cx1))
+            fy2 = int(round((by2 - pad_t) / ratio + cy1))
+
+            foot_x = 0.5 * (fx1 + fx2)
+            foot_y = fy1 + 0.78 * (fy2 - fy1)
+            tx, ty = cal.pixels_to_tile(foot_x, foot_y, w, h)
+
+            # Отбрасываем ложные срабатывания за пределами игровой сетки (камни/декор по краям)
+            if not (-0.1 <= tx <= 18.1 and -0.5 <= ty <= 32.5):
+                continue
+
+            cls_id = int(round(cls_idx))
+            name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
+            lname = name.lower()
+            if lname in DROP_NON_COMBAT_CLASSES:
+                continue
+            # Нормализуем эволюционные суффиксы (valkyrie-evolution -> valkyrie и т.п.)
+            if lname.endswith("-evolution"):
+                name = lname[: -len("-evolution")]
+            model_team = "enemy" if int(round(bel)) == 1 else "ally"
+            team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
+
+            units.append(
+                UnitEntity(
+                    class_id=cls_id,
+                    name=name,
+                    team=team,
+                    x=round(float(tx), 2),
+                    y=round(float(ty), 2),
+                    confidence=round(float(conf), 3),
+                )
+            )
+            if return_raw_boxes:
+                raw_boxes.append((fx1, fy1, fx2, fy2, name, team, float(conf)))
+
+        return units, raw_boxes

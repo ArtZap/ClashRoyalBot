@@ -1,0 +1,28 @@
+# Окружения и кэши
+.venv/
+ai_bot/.venv/
+.cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Сторонние репозитории и тяжёлые артефакты
+external/
+ai_bot/logs/
+ai_bot/backups/
+ai_bot/models/*.pt
+ai_bot/models/move_stats.json
+ai_bot/models/colab_run/
+ai_bot/training/kaggle_push*/
+ai_bot/training/kaggle_wheels/
+
+# Личные данные, профили и временные скрины
+player_*.json
+CLAUDE_HANDOFF.md
+STRATEGY.md
+plan_and_decks.md
+update_profile.py
+ai_bot/configs/*_preview.png
+ai_bot/configs/current_screen.png
+ai_bot/configs/sample_*.png
+*.log
