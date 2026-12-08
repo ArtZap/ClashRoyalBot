@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import random
+import shutil
+from collections import deque
 import threading
 import time
 from dataclasses import dataclass
@@ -56,9 +59,16 @@ class OnlineBattleLearner:
         lr: float = 1e-4,
         gamma: float = 0.96,
         live_neural_policy=None,
+        deck_hash: str | None = None,
+        kl_coef: float = 0.05,
+        replay_size: int = 6,
     ) -> None:
         self.base_checkpoint = Path(base_checkpoint)
-        self.save_checkpoint = Path(save_checkpoint)
+        self.legacy_checkpoint = Path(save_checkpoint)
+        self.deck_hash = deck_hash
+        self.save_checkpoint = self._deck_path(deck_hash) if deck_hash else Path(save_checkpoint)
+        self.kl_coef = kl_coef
+        self._replay: deque = deque(maxlen=replay_size)
         self.lr = lr
         self.gamma = gamma
         self.live_neural_policy = live_neural_policy
@@ -84,6 +94,51 @@ class OnlineBattleLearner:
             self.total_steps_learned = int(ckpt.get("online_steps", 0))
         self._hidden = hidden
         self._opt = torch.optim.Adam(self._model.parameters(), lr=self.lr, eps=1e-5)
+
+        # Замороженная база-универсал: якорь (KL), чтобы подстройка под колоду не ломала общие навыки
+        self._base_model = None
+        if self.base_checkpoint.exists():
+            bc = torch.load(str(self.base_checkpoint), map_location=self._device, weights_only=False)
+            self._base_model = ClashActorCritic(hidden=int(bc.get("hidden", 64))).to(self._device)
+            self._base_model.load_state_dict(bc["model_state_dict"])
+            self._base_model.eval()
+            for prm in self._base_model.parameters():
+                prm.requires_grad_(False)
+
+    def _deck_path(self, deck_hash: str) -> Path:
+        return self.legacy_checkpoint.with_name(f"policy_online_{deck_hash}.pt")
+
+    def switch_deck(self, deck_hash: str) -> None:
+        """Переключает дообучаемую копию на другую колоду: своя есть — грузим, нет — стартуем от базы-универсала."""
+        with self._lock:
+            if deck_hash == self.deck_hash:
+                return
+            path = self._deck_path(deck_hash)
+            marker = self.legacy_checkpoint.with_name(".online_legacy_claimed")
+            if not path.exists() and self.legacy_checkpoint.exists() and not marker.exists():
+                # Первая распознанная колода наследует уже накопленное дообучение (policy_online.pt)
+                shutil.copy2(self.legacy_checkpoint, path)
+                marker.write_text(deck_hash)
+            src = path if path.exists() else self.base_checkpoint
+            ckpt = torch.load(str(src), map_location=self._device, weights_only=False)
+            self._model.load_state_dict(ckpt["model_state_dict"])
+            self.battles_learned = int(ckpt.get("online_battles", 0)) if src == path else 0
+            self.total_steps_learned = int(ckpt.get("online_steps", 0)) if src == path else 0
+            self._opt = torch.optim.Adam(self._model.parameters(), lr=self.lr, eps=1e-5)
+            self._replay.clear()
+            self.deck_hash = deck_hash
+            self.save_checkpoint = path
+            self._push_live()
+        print(f"[ONLINE LEARN] Колода {deck_hash}: веса из {src.name} (боёв дообучения: {self.battles_learned})")
+
+    def _push_live(self) -> None:
+        if self.live_neural_policy is None:
+            return
+        try:
+            dev = self.live_neural_policy.device
+            self.live_neural_policy.model.load_state_dict({k: v.to(dev) for k, v in self._model.state_dict().items()})
+        except Exception:
+            pass
 
     def reset_battle(self) -> None:
         with self._lock:
@@ -119,13 +174,15 @@ class OnlineBattleLearner:
             if len(self._steps) < 600:
                 self._steps.append(BattleStep(sp, gv, mk, aid, a_hp, e_hp, move_id=move_id))
 
-    def finish_battle_async(self, won: bool, move_scores: dict[int, float] | None = None) -> None:
+    def finish_battle_async(self, won: bool, move_scores: dict[int, float] | None = None, deck_hash: str | None = None) -> None:
         """Запускает фоновое дообучение по только что завершённому бою (с точными оценками ходов)."""
         with self._lock:
             traj = list(self._steps)
             self._steps.clear()
         if len(traj) < 8:
             return
+        if deck_hash and deck_hash != self.deck_hash:
+            self.switch_deck(deck_hash)
         th = threading.Thread(target=self._train_on_trajectory, args=(traj, won, move_scores or {}), daemon=True)
         th.start()
 
@@ -152,11 +209,24 @@ class OnlineBattleLearner:
             g = rewards[i] + self.gamma * g
             returns[i] = g
 
-        sp_t = torch.from_numpy(np.stack([s.spatial for s in traj], axis=0)).to(self._device)
-        gv_t = torch.from_numpy(np.stack([s.global_vec for s in traj], axis=0)).to(self._device)
-        mk_t = torch.from_numpy(np.stack([s.mask for s in traj], axis=0)).to(self._device)
-        act_t = torch.tensor([s.action_id for s in traj], dtype=torch.long, device=self._device)
-        ret_t = torch.from_numpy(returns).to(self._device)
+        # Буфер прошлых боёв этой колоды: один бой не перетягивает модель целиком
+        batch_traj = list(traj)
+        batch_ret = [returns]
+        for old_traj, old_ret in random.sample(list(self._replay), k=min(2, len(self._replay))):
+            batch_traj += old_traj
+            batch_ret.append(old_ret)
+        self._replay.append((traj, returns))
+
+        sp_t = torch.from_numpy(np.stack([s.spatial for s in batch_traj], axis=0)).to(self._device)
+        gv_t = torch.from_numpy(np.stack([s.global_vec for s in batch_traj], axis=0)).to(self._device)
+        mk_t = torch.from_numpy(np.stack([s.mask for s in batch_traj], axis=0)).to(self._device)
+        act_t = torch.tensor([s.action_id for s in batch_traj], dtype=torch.long, device=self._device)
+        ret_t = torch.from_numpy(np.concatenate(batch_ret)).to(self._device)
+        base_logp = None
+        if self._base_model is not None and self.kl_coef > 0:
+            with torch.no_grad():
+                b_logits, _ = self._base_model(sp_t, gv_t, mk_t)
+                base_logp = F.log_softmax(b_logits, dim=-1)
 
         with self._lock:
             self._model.train()
@@ -172,6 +242,11 @@ class OnlineBattleLearner:
                 pg_loss = -(chosen_logp * adv * play_weight).mean()
                 vf_loss = F.mse_loss(values, ret_t)
                 loss = pg_loss + 0.5 * vf_loss
+                if base_logp is not None:
+                    # KL(base || current) только по разрешённым действиям (замаскированные = -inf)
+                    p_base = base_logp.exp()
+                    kl = torch.where(mk_t, p_base * (base_logp - log_probs), torch.zeros_like(log_probs)).sum(-1).mean()
+                    loss = loss + self.kl_coef * kl
 
                 self._opt.zero_grad()
                 loss.backward()

@@ -16,6 +16,7 @@ SNAPSHOT_PATH = Path(__file__).resolve().parents[1] / "configs" / "card_db.json"
 
 # Имена симулятора / KataCR / старые варианты -> slug карты, как в шаблонах руки (configs/card_templates_all)
 ALIASES: dict[str, str] = {
+    "log": "the-log",
     "archer": "archers",
     "skeleton": "skeletons",
     "goblin": "goblins",

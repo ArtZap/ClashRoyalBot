@@ -31,6 +31,7 @@ from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
 from ai_bot.tools.hud import render_dashboard  # noqa: E402
 from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
 from ai_bot.training.online_learner import OnlineBattleLearner  # noqa: E402
+from ai_bot.policy.deck_memory import DeckMemory  # noqa: E402
 from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
 from ai_bot.vision.hand import HandRecognizer  # noqa: E402
@@ -124,10 +125,15 @@ def main() -> None:
         policy = RuleBasedPolicy()
 
     move_eval = MoveEvaluator()
+    deck_mem = DeckMemory(ROOT / "ai_bot" / "models" / "deck_stats.json")
+    if isinstance(policy, NeuralPolicy):
+        policy.deck_memory = deck_mem
+    # База-универсал (args.checkpoint) не меняется; для каждой колоды — своя дообучаемая копия
     online_learner = OnlineBattleLearner(
         base_checkpoint=args.checkpoint,
         save_checkpoint=ROOT / "ai_bot" / "models" / "policy_online.pt",
         live_neural_policy=policy if args.policy == "neural" else None,
+        deck_hash=deck_mem.current_hash,
     )
     if isinstance(policy, SmartTacticalPolicy):
         policy.online_learner = online_learner
@@ -187,7 +193,8 @@ def main() -> None:
 
     def _on_battle_finished(won: bool) -> None:
         scores = move_eval.flush_battle(time.perf_counter())
-        online_learner.finish_battle_async(won, move_scores=scores)
+        deck_h = deck_mem.finish_battle(won)
+        online_learner.finish_battle_async(won, move_scores=scores, deck_hash=deck_h)
         if hasattr(policy, "adapt_after_battle"):
             policy.adapt_after_battle(won, menu_auto._last_towers)
 
@@ -294,9 +301,13 @@ def main() -> None:
             if not in_battle and not is_paused and not is_dry:
                 menu_auto.step_outside_battle(bridge, frame, do_rewards_and_upgrade=is_auto_menu)
             elif in_battle and not is_paused and (now - last_action_ts >= args.cooldown):
+                deck_mem.observe_hand(state.hand)
+                if deck_mem.current_hash and deck_mem.current_hash != online_learner.deck_hash:
+                    online_learner.switch_deck(deck_mem.current_hash)
                 action = policy.select_action(state)
                 if action.slot is not None:
                     card_name = state.hand[action.slot]
+                    deck_mem.record_play(card_name)
                     role = getattr(policy, "last_role", "general")
                     cur_move_id = move_eval.register_move(state, action, card_name, role=role)
                     mm, ss = divmod(int(elapsed_battle), 60)

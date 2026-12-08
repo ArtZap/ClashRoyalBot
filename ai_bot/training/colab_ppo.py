@@ -347,7 +347,7 @@ def main() -> None:
     wr_u, w, l, d = evaluate_vs_policy(model, device, UniversalPolicy, episodes=args.eval_episodes)
     best_wr = wr_u
     print(f"[EVAL step=0] vs UniversalPolicy: {wr_u:.1f}% ({w}W/{l}L/{d}D)")
-    torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "wr_vs_universal": best_wr, "step": 0}, str(best_path))
+    torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": best_wr, "step": 0}, str(best_path))
 
     # 2. Critic Warmup: обучаем СТРОГО только value_head (actor + pool_mlp заморожены!)
     if args.warmup_steps > 0:
@@ -444,10 +444,10 @@ def main() -> None:
                 f"vs Universal={wr_u:.1f}% ({w}W/{l}L/{d}D) | kl={np.mean(kl_vals):.4f} (beta={kl_beta:.3f}) | "
                 f"v_loss={np.mean(v_losses):.3f}"
             )
-            torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "wr_vs_universal": wr_u, "step": steps}, str(latest_path))
+            torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": wr_u, "step": steps}, str(latest_path))
             if wr_u >= best_wr:
                 best_wr = wr_u
-                torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "wr_vs_universal": best_wr, "step": steps}, str(best_path))
+                torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": best_wr, "step": steps}, str(best_path))
                 pool.add_snapshot(model)
                 print(f"  >>> НОВЫЙ РЕКОРД! Сохранено -> {best_path} ({best_wr:.1f}%)")
 

@@ -28,7 +28,7 @@ class ClashActorCritic(nn.Module):
     """
     Вход:
       - spatial: (B, 14, 32, 18)
-      - global_vec: (B, 52)
+      - global_vec: (B, 100)  (старые чекпоинты на 52 входа дополняются нулями при загрузке)
       - action_mask: (B, 2305) bool
     Выход:
       - logits: (B, 2305) [wait, 4 * 32 * 18]
@@ -61,6 +61,16 @@ class ClashActorCritic(nn.Module):
         )
         self.wait_head = nn.Linear(hidden, 1)
         self.value_head = nn.Linear(hidden, 1)
+
+    def load_state_dict(self, state_dict, strict: bool = True, **kwargs):
+        """Апгрейд старых чекпоинтов: 52 входа -> 100, новые столбцы (статы карт) = 0, поведение не меняется."""
+        key = "global_mlp.0.weight"
+        w = state_dict.get(key)
+        if w is not None and w.shape[1] < GLOBAL_DIM:
+            state_dict = dict(state_dict)
+            pad = torch.zeros(w.shape[0], GLOBAL_DIM - w.shape[1], dtype=w.dtype, device=w.device)
+            state_dict[key] = torch.cat([w, pad], dim=1)
+        return super().load_state_dict(state_dict, strict=strict, **kwargs)
 
     def forward(
         self,

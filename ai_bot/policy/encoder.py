@@ -8,7 +8,9 @@ from ai_bot.policy.base import NON_UNIT_CLASSES, SPELL_CARDS, get_card_cost
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, CanonicalState
 
 SPATIAL_CHANNELS = 14
-GLOBAL_DIM = 52
+LEGACY_GLOBAL_DIM = 52  # v1: 12 общих + 4 x 10 признаков роли по ключевым словам
+CARD_STATS_DIM = 12  # v2: реальные статы карты из card_db.json
+GLOBAL_DIM = LEGACY_GLOBAL_DIM + 4 * CARD_STATS_DIM  # 100
 NUM_ACTIONS = 1 + 4 * ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES  # 2305
 
 # Универсальные роли карт (чтобы нейросеть понимала ЛЮБУЮ колоду без привязки к ID)
@@ -48,6 +50,32 @@ def card_feature_vector(card_name: str, ally_elixir: float) -> np.ndarray:
     )
 
 
+def card_stats_vector(card_name: str) -> np.ndarray:
+    """12 статов карты из CardDB: новая карта сразу описана своими цифрами, а не похожестью названия."""
+    from ai_bot.state.card_db import canon, load_db
+
+    info = load_db().get(canon(card_name))
+    if info is None:
+        return np.zeros(CARD_STATS_DIM, dtype=np.float32)
+    return np.array(
+        [
+            float(info.flying),
+            float(info.attacks_air),
+            float(info.attacks_ground),
+            float(info.buildings_only),
+            float(info.splash),
+            float(info.spawner),
+            np.log1p(max(0.0, info.hp_total)) / 9.0,  # ~1.0 при 8000 HP
+            np.log1p(max(0.0, info.dps_total)) / 7.0,  # ~1.0 при 1100 DPS
+            min(info.range_tiles, 12.0) / 7.0,
+            min(info.speed, 120.0) / 120.0,
+            min(info.count, 15) / 15.0,
+            np.log1p(max(0.0, info.spell_damage)) / 8.0,
+        ],
+        dtype=np.float32,
+    )
+
+
 def encode_state(
     state: CanonicalState,
     rng: np.random.Generator | None = None,
@@ -57,7 +85,7 @@ def encode_state(
     """
     Кодирует CanonicalState в:
       - spatial: (14, 32, 18) float32
-      - global_vec: (52,) float32
+      - global_vec: (100,) float32
       - action_mask: (2305,) bool  (True = действие разрешено)
 
     Опциональный Domain Randomization (pos_noise_std, unit_drop_prob) используется
@@ -139,7 +167,12 @@ def encode_state(
     for i in range(4):
         cname = state.hand[i] if i < len(state.hand) else "unknown"
         hand_feats.append(card_feature_vector(cname, state.ally_elixir))
-    global_vec = np.concatenate([head, *hand_feats], axis=0)  # 12 + 40 = 52
+    stats_feats = []
+    for i in range(4):
+        cname = state.hand[i] if i < len(state.hand) else "unknown"
+        stats_feats.append(card_stats_vector(cname))
+    # 12 + 40 (v1) + 48 (v2-статы) = 100. Порядок v1 сохранён — старые веса совместимы.
+    global_vec = np.concatenate([head, *hand_feats, *stats_feats], axis=0)
 
     # Action mask (2305): 0 = WAIT всегда доступен
     mask = np.zeros(NUM_ACTIONS, dtype=bool)

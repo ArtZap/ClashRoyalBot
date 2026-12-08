@@ -35,6 +35,7 @@ class NeuralPolicy(Policy):
         self.last_confidence: float = 0.0
         self.last_raw_action: Action = Action(slot=None)
         self.last_sanitized_changed: bool = False
+        self.deck_memory = None  # DeckMemory: бонус на исследование ещё не сыгранных карт колоды
 
     @torch.inference_mode()
     def select_action(self, state: CanonicalState) -> Action:
@@ -197,6 +198,14 @@ class NeuralPolicy(Policy):
                     idx = 1 + fb_slot * 576 + gy * 18 + gx
                     if mk_t[0, idx]:
                         logits[0, idx] += 1.2
+
+        # 4. Исследование новых карт колоды: пока карту сыграли мало раз, поднимаем её логиты
+        if self.deck_memory is not None:
+            for slot_i, cname in enumerate(state.hand[:4]):
+                bonus = self.deck_memory.explore_bonus(cname)
+                if bonus > 0.0:
+                    s0 = 1 + slot_i * 576
+                    logits[0, s0 : s0 + 576] += bonus
 
         scaled = logits / max(0.1, self.temperature)
         probs = torch.softmax(scaled, dim=-1)

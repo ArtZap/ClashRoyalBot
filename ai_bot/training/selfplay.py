@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
+import random
+from pathlib import Path
 from collections import deque
 
 import numpy as np
@@ -36,18 +39,89 @@ DECK_POOL: list[tuple[str, ...]] = [
 ]
 
 
-def build_deck_curriculum(engine: royalegym.RustEngine, twink_prob: float = 0.5) -> royalegym.DeckCurriculumStateMutator | None:
+COLLECTION_PATH = Path(__file__).resolve().parents[1] / "configs" / "collection.json"
+SPELL_NAMES = {"Fireball", "Arrows", "Zap", "Log", "Snowball", "Rocket", "Lightning", "Poison", "Giant Snowball", "Freeze", "Tornado", "Earthquake", "Barbarian Barrel", "Royal Delivery"}
+
+
+ENGINE_ALIASES = {
+    "archers": "Archer", "icespirit": "IceSpirits", "thelog": "Log", "icegolem": "IceGolemite",
+    "dartgoblin": "BlowdartGoblin", "elitebarbarians": "AngryBarbarians", "giantsnowball": "Snowball",
+    "wallbreakers": "Wallbreakers", "firespirit": "FireSpirits", "xbow": "Xbow", "elixircollector": "Elixir Collector",
+}
+
+
+def to_engine_name(name: str, valid_names: set[str]) -> str:
+    """'Mini P.E.K.K.A' -> 'MiniPekka', 'The Log' -> 'Log' и т.п. (имена карт RoyaleSim)."""
+    if name in valid_names:
+        return name
+    key = "".join(ch for ch in name.lower() if ch.isalnum())
+    if key in ENGINE_ALIASES and ENGINE_ALIASES[key] in valid_names:
+        return ENGINE_ALIASES[key]
+    for v in valid_names:
+        if "".join(ch for ch in v.lower() if ch.isalnum()) == key:
+            return v
+    return name
+
+
+def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 24, seed: int = 0):
+    """
+    Колоды из коллекции твинка (configs/collection.json):
+    - current_deck — основная колода;
+    - случайные колоды из открытых карт (сеть учится играть ЛЮБОЙ своей колодой);
+    - текущая колода с заменой 1-3 карт на открытые/скоро открываемые (имитация смены колоды).
+    """
+    if not COLLECTION_PATH.exists():
+        return None, []
+    col = json.loads(COLLECTION_PATH.read_text(encoding="utf-8"))
+    rnd = random.Random(seed)
+    def _map(key: str) -> list[str]:
+        return [n for n in (to_engine_name(c, valid_names) for c in col.get(key, [])) if n in valid_names]
+
+    current = tuple(_map("current_deck"))
+    unlocked = sorted(set(_map("unlocked")) | set(current))
+    upcoming = sorted(set(_map("upcoming")) - set(unlocked))
+    decks: list[tuple[str, ...]] = []
+
+    spells = [c for c in unlocked if c in SPELL_NAMES]
+    troops = [c for c in unlocked if c not in SPELL_NAMES]
+    for _ in range(n_random if len(troops) >= 6 else 0):
+        k = min(len(spells), rnd.choice((1, 2, 2)))
+        deck = rnd.sample(spells, k) + rnd.sample(troops, 8 - k)
+        decks.append(tuple(deck))
+
+    if len(current) == 8:
+        pool_new = upcoming + unlocked
+        for _ in range(n_swaps):
+            deck = list(current)
+            for _ in range(rnd.choice((1, 1, 2, 3))):
+                cand = [c for c in pool_new if c not in deck]
+                if not cand:
+                    break
+                cand_up = [c for c in upcoming if c not in deck]
+                deck[rnd.randrange(8)] = rnd.choice(cand_up if cand_up and rnd.random() < 0.6 else cand)
+            decks.append(tuple(deck))
+    return (current if len(current) == 8 else None), decks
+
+
+def build_deck_curriculum(engine: royalegym.RustEngine, twink_prob: float = 0.35) -> royalegym.DeckCurriculumStateMutator | None:
     """Строит DeckCurriculumStateMutator, фильтруя только колоды, чьи карты есть в текущем RustEngine."""
     cards = engine.cards() if callable(engine.cards) else engine.cards
     valid_names = {c.name for c in cards}
 
     def _valid(deck: tuple[str, ...]) -> bool:
-        return all(name in valid_names for name in deck)
+        return len(set(deck)) == 8 and all(name in valid_names for name in deck)
 
-    valid_pool = [d for d in DECK_POOL if _valid(d)]
+    current, col_decks = _collection_decks(valid_names)
+    legacy = [tuple(to_engine_name(c, valid_names) for c in d) for d in DECK_POOL]
+    valid_pool = [d for d in legacy + col_decks if _valid(d)]
     if not valid_pool:
         return None
-    primary = TWINK_DECK if _valid(TWINK_DECK) else valid_pool[0]
+    if current and _valid(current):
+        primary = current
+        valid_pool.insert(0, current)
+    else:
+        twink = tuple(to_engine_name(c, valid_names) for c in TWINK_DECK)
+        primary = twink if _valid(twink) else valid_pool[0]
     return royalegym.DeckCurriculumStateMutator(
         deck=primary,
         pool=valid_pool,
