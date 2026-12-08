@@ -63,7 +63,7 @@ def to_engine_name(name: str, valid_names: set[str]) -> str:
     return name
 
 
-def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 24, seed: int = 0):
+def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 24, n_all: int = 20, seed: int = 0):
     """
     Колоды из коллекции твинка (configs/collection.json):
     - current_deck — основная колода;
@@ -100,6 +100,16 @@ def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 
                 cand_up = [c for c in upcoming if c not in deck]
                 deck[rnd.randrange(8)] = rnd.choice(cand_up if cand_up and rnd.random() < 0.6 else cand)
             decks.append(tuple(deck))
+    # Колоды из ВСЕХ карт симулятора (без служебных вариантов): общее понимание любой будущей карты
+    all_cards = sorted(
+        v for v in valid_names
+        if not v.startswith("Super") and "_" not in v and v not in {"GlobalClone", "PrinceBuff", "GiantBuffer", "WarmSpell", "MergeMaiden"}
+    )
+    all_spells = [c for c in all_cards if c in SPELL_NAMES]
+    all_troops = [c for c in all_cards if c not in SPELL_NAMES]
+    for _ in range(n_all):
+        k = min(len(all_spells), rnd.choice((1, 2, 2)))
+        decks.append(tuple(rnd.sample(all_spells, k) + rnd.sample(all_troops, 8 - k)))
     return (current if len(current) == 8 else None), decks
 
 
