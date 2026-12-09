@@ -82,7 +82,11 @@ class NeuralPolicy(Policy):
                 self.last_value = 0.95
                 self.last_confidence = 1.0
                 self.last_raw_action = raw_action
-                self.last_sanitized_changed = False
+                self.last_sanitized_changed = (
+                    raw_action.slot != final_action.slot
+                    or abs(raw_action.tile_x - final_action.tile_x) > 0.2
+                    or abs(raw_action.tile_y - final_action.tile_y) > 0.2
+                )
                 return final_action
 
         # 0.5. Fireball по вражеским зданиям (спавнеры всегда; защитные здания — если рядом есть юнит или башня)
@@ -350,17 +354,29 @@ class NeuralPolicy(Policy):
                     valuable = [u for u in grp if not any(t in u.name.lower() for t in cheap_trash)]
                     score = len(valuable) * 3 + (len(grp) - len(valuable))
                     if len(valuable) >= 2 or len(grp) >= 5:
-                        cx = sum(u.x for u in grp) / len(grp)
-                        cy = sum(u.y for u in grp) / len(grp)
+                        avg_vx = sum(u.vx for u in grp) / len(grp)
+                        avg_vy = sum(u.vy for u in grp) / len(grp)
+                        cx = max(0.5, min(17.5, sum(u.x for u in grp) / len(grp) + avg_vx * 0.85))
+                        cy = max(0.5, min(31.5, sum(u.y for u in grp) / len(grp) + avg_vy * 0.85))
                         if best_cluster is None or score > best_cluster[0]:
                             best_cluster = (score, cx, cy)
                 if best_cluster is not None:
                     _, cx, cy = best_cluster
-                    gx = max(0, min(17, int(cx)))
-                    gy = max(0, min(31, int(cy)))
-                    idx = 1 + fb_slot * 576 + gy * 18 + gx
-                    if mk_t[0, idx]:
-                        logits[0, idx] += 1.2
+                    ally_combat = [
+                        a for a in state.units
+                        if a.team == "ally" and a.name.lower() not in NON_UNIT_CLASSES
+                    ]
+                    allies_in_blast = [
+                        a for a in ally_combat
+                        if ((a.x - cx) ** 2 + (a.y - cy) ** 2) ** 0.5 <= 2.7
+                        and get_card_cost(a.name, default_cost=3) >= 3
+                    ]
+                    if not allies_in_blast:
+                        gx = max(0, min(17, int(cx)))
+                        gy = max(0, min(31, int(cy)))
+                        idx = 1 + fb_slot * 576 + gy * 18 + gx
+                        if mk_t[0, idx]:
+                            logits[0, idx] += 1.2
 
         # 4. Исследование новых карт колоды: пока карту сыграли мало раз, поднимаем её логиты
         if self.deck_memory is not None:

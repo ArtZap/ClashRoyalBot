@@ -96,12 +96,22 @@ class TowerEstimator:
     def _push_hp(self, key: str, fill: float | None) -> None:
         if fill is None:
             return
-        self._hist[key].append(fill)
-        if len(self._hist[key]) >= 3:
-            # Берём 70-й перцентиль окна: защищает от 1-2 кадровых провалов, когда юнит/цифра перекрывает полоску,
-            # и при этом быстро отражает реальное падение HP
-            med = float(np.percentile(list(self._hist[key]), 70))
+        clipped = round(float(np.clip(fill, 0.0, 1.0)), 3)
+        if not hasattr(self, "_drop_confirm"):
+            self._drop_confirm: dict[str, int] = {}
+        if self._hist[key] and clipped < self.hp.get(key, 1.0) - 0.08:
+            self._drop_confirm[key] = self._drop_confirm.get(key, 0) + 1
+            if self._drop_confirm[key] >= 2:
+                self._hist[key].clear()
+                self._drop_confirm[key] = 0
+        else:
+            self._drop_confirm[key] = 0
+        self._hist[key].append(clipped)
+        if len(self._hist[key]) >= 2:
+            med = float(np.median(list(self._hist[key])))
             self.hp[key] = round(float(np.clip(med, 0.0, 1.0)), 3)
+        else:
+            self.hp[key] = clipped
 
     def update(
         self,

@@ -11,6 +11,7 @@ import torch
 import torchvision
 
 from ai_bot.bridge.calibration import TabletCalibration
+from ai_bot.state.card_db import canon
 from ai_bot.state.schema import UnitEntity
 
 KATACR_ROOT = Path(__file__).resolve().parents[2] / "external" / "KataCR"
@@ -227,9 +228,11 @@ class ArenaDetector:
             lname = name.lower()
             if lname in DROP_NON_COMBAT_CLASSES:
                 continue
-            # Нормализуем эволюционные суффиксы (valkyrie-evolution -> valkyrie и т.п.)
+            # Нормализуем эволюционные суффиксы (valkyrie-evolution -> valkyrie) и канонизируем имя
             if lname.endswith("-evolution"):
                 name = lname[: -len("-evolution")]
+            if "tower" not in name.lower():
+                name = canon(name)
             model_team = "enemy" if int(round(bel)) == 1 else "ally"
             team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
 
