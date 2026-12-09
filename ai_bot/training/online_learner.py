@@ -29,6 +29,8 @@ class BattleStep:
     ally_hp_sum: float
     enemy_hp_sum: float
     move_id: int | None = None
+    time_left_sec: float = 0.0
+    crown_diff: float = 0.0
 
 
 def _action_to_id(act: Action) -> int:
@@ -75,6 +77,7 @@ class OnlineBattleLearner:
 
         self._device = torch.device("cpu")
         self._lock = threading.Lock()
+        self._train_thread: threading.Thread | None = None
         self._steps: list[BattleStep] = []
         self._wait_counter = 0
 
@@ -170,9 +173,19 @@ class OnlineBattleLearner:
         sp, gv, mk = encode_state(state)
         mk[aid] = True
         a_hp, e_hp = _tower_sums(state)
+        t = state.towers
+        a_cr = (1.0 if t.enemy_left <= 0 else 0.0) + (1.0 if t.enemy_right <= 0 else 0.0) + (1.0 if t.enemy_king <= 0 else 0.0)
+        e_cr = (1.0 if t.ally_left <= 0 else 0.0) + (1.0 if t.ally_right <= 0 else 0.0) + (1.0 if t.ally_king <= 0 else 0.0)
         with self._lock:
             if len(self._steps) < 600:
-                self._steps.append(BattleStep(sp, gv, mk, aid, a_hp, e_hp, move_id=move_id))
+                self._steps.append(
+                    BattleStep(
+                        sp, gv, mk, aid, a_hp, e_hp,
+                        move_id=move_id,
+                        time_left_sec=float(state.time_left_sec),
+                        crown_diff=a_cr - e_cr,
+                    )
+                )
 
     def finish_battle_async(self, won: bool, move_scores: dict[int, float] | None = None, deck_hash: str | None = None) -> None:
         """Запускает фоновое дообучение по только что завершённому бою (с точными оценками ходов)."""
@@ -184,7 +197,19 @@ class OnlineBattleLearner:
         if deck_hash and deck_hash != self.deck_hash:
             self.switch_deck(deck_hash)
         th = threading.Thread(target=self._train_on_trajectory, args=(traj, won, move_scores or {}), daemon=True)
+        self._train_thread = th
         th.start()
+
+    def is_training(self) -> bool:
+        th = self._train_thread
+        return th is not None and th.is_alive()
+
+    def wait_until_idle(self, timeout: float = 15.0) -> None:
+        """Ждёт завершения фонового дообучения перед стартом следующего матча."""
+        th = self._train_thread
+        if th is not None and th.is_alive():
+            print("[ONLINE LEARN] Ожидание завершения дообучения перед следующим боем...")
+            th.join(timeout=timeout)
 
     def _train_on_trajectory(self, traj: list[BattleStep], won: bool, move_scores: dict[int, float] | None = None) -> None:
         t0 = time.perf_counter()
@@ -200,7 +225,9 @@ class OnlineBattleLearner:
         for i, s in enumerate(traj):
             if s.move_id is not None and s.move_id in m_scores:
                 rewards[i] += 0.55 * float(m_scores[s.move_id])
-        rewards[-1] += 2.0 if won else -2.0
+        crown_bonus = 0.7 * float(traj[-1].crown_diff)
+        speed_bonus = 0.6 * min(1.0, max(0.0, traj[-1].time_left_sec) / 180.0) if won else 0.0
+        rewards[-1] += (2.0 if won else -2.0) + crown_bonus + speed_bonus
 
         # Дисконтированные returns G_t
         returns = np.zeros(n, dtype=np.float32)

@@ -25,7 +25,7 @@ class DeckMemory:
         self.explore_plays = explore_plays
         self.max_bonus = max_bonus
         self._lock = threading.Lock()
-        self._battle_cards: set[str] = set()
+        self._battle_counts: dict[str, int] = {}
         self.current_deck: tuple[str, ...] = ()
         self.data: dict = {"decks": {}, "last_deck": None}
         if self.path.exists():
@@ -50,10 +50,11 @@ class DeckMemory:
             for c in hand[:4]:
                 n = canon(c)
                 if n.lower() not in IGNORED:
-                    self._battle_cards.add(n)
-            # Колода видна целиком ещё в бою — переключаемся сразу, чтобы бонус работал с первого боя
-            if len(self._battle_cards) == 8 and tuple(sorted(self._battle_cards)) != self.current_deck:
-                self._set_deck(tuple(sorted(self._battle_cards)))
+                    self._battle_counts[n] = self._battle_counts.get(n, 0) + 1
+            # Берём только стабильные карты (увиденные >= 3 раз), чтобы отсечь 1-кадровые ошибки анимации
+            stable = sorted(k for k, cnt in self._battle_counts.items() if cnt >= 3)
+            if len(stable) == 8 and tuple(stable) != self.current_deck:
+                self._set_deck(tuple(stable))
 
     def _set_deck(self, cards: tuple[str, ...]) -> None:
         h = self.deck_hash(cards)
@@ -91,7 +92,7 @@ class DeckMemory:
 
     def finish_battle(self, won: bool) -> str | None:
         with self._lock:
-            self._battle_cards.clear()
+            self._battle_counts.clear()
             e = self._entry()
             if e is not None:
                 e["battles"] += 1

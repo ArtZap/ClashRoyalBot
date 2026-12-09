@@ -174,6 +174,169 @@ class NeuralPolicy(Policy):
                     s0 = 1 + slot_i * 576
                     logits[0, s0 : s0 + 576] += boost
 
+        # 2.5. Учёт руки противника (opp_hand): не подставляемся под рой и бережём контру под винкон врага
+        if opp_hand:
+            opp_swarms = {"skeleton-army", "goblin-gang", "minion-horde", "barbarians"}
+            if opp_hand & opp_swarms:
+                single_target = {"mini-pekka", "prince", "pekka"}
+                anti_swarm = {"valkyrie", "baby-dragon", "wizard", "bomber", "arrows", "fireball", "zap"}
+                for slot_i, cname in enumerate(state.hand[:4]):
+                    lc = cname.lower()
+                    s0 = 1 + slot_i * 576
+                    if lc in single_target:
+                        logits[0, s0 : s0 + 576] -= 0.6
+                    elif lc in anti_swarm:
+                        logits[0, s0 : s0 + 576] += 0.5
+
+            opp_wincons = {"giant", "hog-rider", "golem", "royal-giant", "balloon", "pekka", "mega-knight"}
+            if (opp_hand & opp_wincons) and state.opponent.elixir >= 5.0 and not enemies_near:
+                defensive_counters = {"cannon", "tesla", "inferno-tower", "mini-pekka", "barbarians"}
+                for slot_i, cname in enumerate(state.hand[:4]):
+                    if cname.lower() in defensive_counters:
+                        s0 = 1 + slot_i * 576
+                        logits[0, s0 : s0 + 576] -= 0.5
+
+        # 2.7. Защита под атакой: не ставить Giant/осадников и не прятать защиту глубоко за башней
+        if enemies_near:
+            siege_only = {"giant", "royal-giant", "golem", "hog-rider", "balloon", "lava-hound"}
+            spells_set = {"fireball", "arrows", "zap", "the-log", "rocket", "lightning", "poison", "giant-snowball"}
+            for slot_i, cname in enumerate(state.hand[:4]):
+                lc = cname.lower()
+                s0 = 1 + slot_i * 576
+                if lc in siege_only and state.ally_elixir < 9.0:
+                    logits[0, s0 : s0 + 576] -= 1.8
+                if lc not in spells_set:
+                    # Штрафуем клетки глубоко за башнями (y >= 27), чтобы ставить защиту перед башней
+                    plane = logits[0, s0 : s0 + 576].view(32, 18)
+                    plane[27:32, :] -= 1.5
+
+        # 2.8. Позиционные стратегии по ролям (сплэш-ближники в толпу, дальний сплэш сзади, анти-танк на танка)
+        if enemy_combat:
+            air_names = {"minion", "minions", "minion-horde", "mega-minion", "bat", "bats", "baby-dragon", "balloon", "phoenix", "inferno-dragon", "electro-dragon"}
+            ground_enemies = [u for u in enemy_combat if u.y >= 16.0 and u.name.lower() not in air_names]
+
+            # А) Ближний сплэш в центр наземной толпы
+            melee_splash = {"valkyrie", "dark-prince", "mega-knight", "royal-ghost", "electro-giant"}
+            # Б) Дальний сплэш — ставим позади на 3.5 тайла, чтобы не подставлять под удар
+            ranged_splash = {"wizard", "witch", "bomber", "baby-dragon", "executioner", "firecracker", "ice-wizard"}
+            best_grp: tuple[int, float, float] | None = None
+            for anchor in ground_enemies:
+                grp = [u for u in ground_enemies if ((u.x - anchor.x) ** 2 + (u.y - anchor.y) ** 2) ** 0.5 <= 2.5]
+                if len(grp) >= 2:
+                    cx = sum(u.x for u in grp) / len(grp)
+                    cy = sum(u.y for u in grp) / len(grp)
+                    if best_grp is None or len(grp) > best_grp[0]:
+                        best_grp = (len(grp), cx, cy)
+
+            if best_grp is not None:
+                _, cx, cy = best_grp
+                for slot_i, cname in enumerate(state.hand[:4]):
+                    lc = cname.lower()
+                    cost = get_card_cost(lc, default_cost=4)
+                    if state.ally_elixir < cost + 0.15:
+                        continue
+                    s0 = 1 + slot_i * 576
+                    if lc in melee_splash:
+                        gx, gy = max(1, min(16, int(round(cx)))), max(17, min(29, int(round(cy))))
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                idx = s0 + max(17, min(30, gy + dy)) * 18 + max(1, min(16, gx + dx))
+                                if mk_t[0, idx]:
+                                    logits[0, idx] += 1.2
+                    elif lc in ranged_splash:
+                        gx, gy = max(1, min(16, int(round(cx)))), max(18, min(29, int(round(cy + 3.5))))
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                idx = s0 + max(17, min(30, gy + dy)) * 18 + max(1, min(16, gx + dx))
+                                if mk_t[0, idx]:
+                                    logits[0, idx] += 0.9
+
+            # Б2) Хрупких стрелков (Archers, Musketeer и др.) не ставим вплотную (< 2.5 тайла) к врагам на нашей половине
+            fragile_shooters = {"archers", "musketeer", "dart-goblin", "princess", "firecracker", "wizard", "witch", "bomber", "ice-wizard"}
+            for slot_i, cname in enumerate(state.hand[:4]):
+                if cname.lower() in fragile_shooters:
+                    plane = logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576].view(32, 18)
+                    for eu in ground_enemies:
+                        ex, ey = int(round(eu.x)), int(round(eu.y))
+                        plane[max(17, ey - 2) : min(32, ey + 3), max(0, ex - 2) : min(18, ex + 3)] -= 1.4
+
+            # В) Анти-танки (Mini P.E.K.K.A, Prince, P.E.K.K.A, Hunter и др.) — прямо перед вражеским танком на нашей половине
+            heavy_targets = {"giant", "royal-giant", "golem", "pekka", "mega-knight", "hog-rider", "ram-rider", "battle-ram"}
+            tank_killers_melee = {"mini-pekka", "pekka", "prince", "lumberjack", "elite-barbarians", "hunter"}
+            front_tank = max((u for u in ground_enemies if u.name.lower() in heavy_targets), key=lambda u: u.y, default=None)
+            if front_tank is not None:
+                gx, gy = max(1, min(16, int(round(front_tank.x)))), max(17, min(29, int(round(front_tank.y + 1.0))))
+                for slot_i, cname in enumerate(state.hand[:4]):
+                    lc = cname.lower()
+                    if lc in tank_killers_melee and state.ally_elixir >= get_card_cost(lc, default_cost=4) + 0.15:
+                        s0 = 1 + slot_i * 576
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                idx = s0 + max(17, min(30, gy + dy)) * 18 + max(1, min(16, gx + dx))
+                                if mk_t[0, idx]:
+                                    logits[0, idx] += 1.0
+
+        # 2.9. Center Pull (выманивание зданием в центр), защита от Spell Value, давление на другую линию и контратака
+        buildings_def = {"cannon", "tesla", "inferno-tower", "tombstone", "goblin-cage", "bomb-tower"}
+        pull_targets = {"giant", "hog-rider", "balloon", "ram-rider", "battle-ram", "royal-giant", "golem", "pekka", "mega-knight"}
+        if enemy_combat and any(u.y >= 16.0 and u.name.lower() in pull_targets for u in enemy_combat):
+            for slot_i, cname in enumerate(state.hand[:4]):
+                lc = cname.lower()
+                if lc in buildings_def and state.ally_elixir >= get_card_cost(lc, default_cost=3) + 0.15:
+                    s0 = 1 + slot_i * 576
+                    # Ставим здание выше (y=20..22), чтобы таран/хог/гигант гарантированно сворачивал с линии
+                    for gy in (20, 21, 22):
+                        for gx in (8, 9):
+                            idx = s0 + gy * 18 + gx
+                            if mk_t[0, idx]:
+                                logits[0, idx] += 1.6
+
+        # Не кидаем осадного танка в лоб, если у врага уже стоит защитное здание
+        enemy_blds = [u for u in enemy_combat if u.name.lower() in buildings_def]
+        if enemy_blds:
+            for slot_i, cname in enumerate(state.hand[:4]):
+                if cname.lower() in {"giant", "hog-rider", "battle-ram", "ram-rider", "balloon"}:
+                    s0 = 1 + slot_i * 576
+                    logits[0, s0 : s0 + 576] -= 1.2
+
+        heavy_opp_spells = {"fireball", "poison", "rocket", "lightning"}
+        if opp_hand & heavy_opp_spells:
+            fragile_ranged = {"musketeer", "archers", "wizard", "witch", "firecracker", "dart-goblin", "princess", "bomber", "ice-wizard"}
+            for slot_i, cname in enumerate(state.hand[:4]):
+                if cname.lower() in fragile_ranged:
+                    plane = logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576].view(32, 18)
+                    for tx, ty in ((3, 25), (14, 25)):
+                        plane[max(0, ty - 2) : min(32, ty + 3), max(0, tx - 2) : min(18, tx + 3)] -= 1.2
+
+        slow_back_tanks = {"golem", "pekka", "giant", "lava-hound", "mega-knight", "electro-giant"}
+        back_tank = next((u for u in enemy_combat if u.y <= 7.0 and u.name.lower() in slow_back_tanks), None)
+        if back_tank is not None and state.ally_elixir >= 5.5:
+            opp_xs = range(11, 16) if back_tank.x < 9.0 else range(2, 7)
+            for slot_i, cname in enumerate(state.hand[:4]):
+                if cname.lower() in wincons:
+                    s0 = 1 + slot_i * 576
+                    for gy in (17, 18, 19):
+                        for gx in opp_xs:
+                            idx = s0 + gy * 18 + gx
+                            if mk_t[0, idx]:
+                                logits[0, idx] += 0.9
+
+        if not enemies_near and state.ally_elixir >= 5.5:
+            support_names = {"valkyrie", "musketeer", "mini-pekka", "wizard", "witch", "archers", "mega-minion", "baby-dragon"}
+            ally_sup = [u for u in state.units if u.team == "ally" and 13.0 <= u.y <= 22.0 and u.name.lower() in support_names]
+            if ally_sup:
+                lead = min(ally_sup, key=lambda u: u.y)
+                gx = max(1, min(16, int(round(lead.x))))
+                gy = max(17, min(25, int(round(lead.y - 2.0))))
+                for slot_i, cname in enumerate(state.hand[:4]):
+                    if cname.lower() in {"giant", "golem", "royal-giant"}:
+                        s0 = 1 + slot_i * 576
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                idx = s0 + max(17, min(30, gy + dy)) * 18 + max(1, min(16, gx + dx))
+                                if mk_t[0, idx]:
+                                    logits[0, idx] += 0.8
+
         # 3. Мягкий буст Fireball только по плотному скоплению ценных врагов на нашей половине
         if state.ally_elixir >= 4.2 and enemy_combat:
             fb_slot = next((i for i, c in enumerate(state.hand[:4]) if c.lower() == "fireball"), None)

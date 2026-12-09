@@ -200,8 +200,11 @@ class MoveEvaluator:
 
         trade = m.kills_elixir - m.cost
         if m.is_spell:
-            hit_bonus = -1.8 if (m.spell_hits == 0 and m.max_enemy_tower_dmg < 0.03) else (0.6 * m.spell_hits)
-            score = 0.65 * trade + 6.0 * m.max_enemy_tower_dmg + hit_bonus
+            hits = max(m.spell_hits, m.kills_count)
+            hit_bonus = -1.8 if (hits == 0 and m.max_enemy_tower_dmg < 0.03) else (0.65 * hits)
+            score = 0.55 * trade + 6.0 * m.max_enemy_tower_dmg + hit_bonus
+            if m.kills_count >= 3 and score < 0.3:
+                score = 0.3 + 0.2 * (m.kills_count - 3)
         else:
             life_bonus = 0.14 * min(survival, 12.0) - (0.8 if survival < 2.2 and m.kills_count == 0 else 0.0)
             def_bonus = 0.0

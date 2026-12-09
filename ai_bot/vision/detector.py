@@ -91,18 +91,22 @@ def _verify_team_by_hp_badge(
     if roi.size == 0:
         return model_team
 
-    b = roi[:, :, 0].astype(np.int16)
-    g = roi[:, :, 1].astype(np.int16)
-    r = roi[:, :, 2].astype(np.int16)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
 
-    # Строгий малиново-красный (g < 85 полностью исключает оранжевый песок Костяной ямы)
-    red_px = int(((r > 165) & (g < 85) & (r - g > 95) & (r - b > 55)).sum())
-    # Строгий ярко-синий (r < 95)
-    blue_px = int(((b > 160) & (r < 95) & (b - r > 80)).sum())
+    # Маски в HSV устойчивы к оранжевому песку и заклинаниям (высокая насыщенность и яркость)
+    valid = (s_ch >= 110) & (v_ch >= 110)
+    red_px = int((valid & ((h_ch <= 8) | (h_ch >= 165))).sum())
+    blue_px = int((valid & (h_ch >= 100) & (h_ch <= 130)).sum())
+    # Штраф за фиолетовый (эволюции), который может попадать в край красного спектра
+    evo_px = int((valid & (h_ch >= 132) & (h_ch <= 155)).sum())
+    red_px = max(0, red_px - evo_px // 2)
 
-    if red_px >= 8 and red_px > blue_px * 1.6:
+    if red_px >= 6 and red_px > blue_px * 1.5:
         return "enemy"
-    if blue_px >= 8 and blue_px > red_px * 1.6:
+    if blue_px >= 6 and blue_px > red_px * 1.5:
         return "ally"
     return model_team
 

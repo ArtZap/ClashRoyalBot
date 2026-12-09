@@ -79,7 +79,7 @@ def main() -> None:
     parser.add_argument("--policy", choices=["rule", "neural", "tactical", "universal"], default="universal", help="Политика: universal (любая колода), tactical, neural (PPO) или rule")
     parser.add_argument(
         "--checkpoint",
-        default=str(ROOT / "ai_bot" / "models" / "policy_ppo.pt"),
+        default=str(ROOT / "ai_bot" / "models" / "policy_best_colab.pt"),
         help="Путь к весам нейросети (.pt) для --policy neural",
     )
     parser.add_argument("--cooldown", type=float, default=0.9, help="Мин. пауза (сек) между постановками карт")
@@ -299,6 +299,8 @@ def main() -> None:
             cur_move_id: int | None = None
             now = time.perf_counter()
             if not in_battle and not is_paused and not is_dry:
+                if online_learner.is_training():
+                    online_learner.wait_until_idle(timeout=15.0)
                 menu_auto.step_outside_battle(bridge, frame, do_rewards_and_upgrade=is_auto_menu)
             elif in_battle and not is_paused and (now - last_action_ts >= args.cooldown):
                 deck_mem.observe_hand(state.hand)

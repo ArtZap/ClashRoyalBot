@@ -271,10 +271,18 @@ class MenuAutomator:
 
         # 1. Закрываем рекламные баннеры и модальные окна с красным крестиком ПЕРЕД проверкой лобби
         if _red_badge_ratio(_crop_norm(frame, 0.81, 0.08, 0.90, 0.12)) > 0.22:
+            self._banner_streak = getattr(self, "_banner_streak", 0) + 1
+            if self._banner_streak >= 3:
+                self._banner_streak = 0
+                self.status_message = "Выход из красного экрана -> вкладка Бой"
+                print(f"[MENU] {self.status_message}")
+                _tap_norm(bridge, 0.42, 0.95, delay=0.8)
+                return "exit_red_header"
             self.status_message = "Закрываю баннер/акцию (верхний крестик)"
             print(f"[MENU] {self.status_message}")
             _tap_norm(bridge, 0.855, 0.10, delay=0.8)
             return "close_banner"
+        self._banner_streak = 0
         if _red_badge_ratio(_crop_norm(frame, 0.87, 0.26, 0.95, 0.31)) > 0.22:
             self.status_message = "Закрываю модальное окно (крестик)"
             print(f"[MENU] {self.status_message}")
@@ -310,6 +318,12 @@ class MenuAutomator:
                         best_cyan = max(best_cyan, cy)
                     if ally_c > 0 or enemy_c > 0:
                         break
+                if ally_c == enemy_c and self._last_towers is not None:
+                    t = self._last_towers
+                    t_ally_c = 3 if t.enemy_king <= 0.05 else int(t.enemy_left <= 0.05) + int(t.enemy_right <= 0.05)
+                    t_enemy_c = 3 if t.ally_king <= 0.05 else int(t.ally_left <= 0.05) + int(t.ally_right <= 0.05)
+                    if t_ally_c != t_enemy_c:
+                        ally_c, enemy_c = t_ally_c, t_enemy_c
                 if ally_c > enemy_c:
                     self.wins += 1
                     res_tag = "WIN"

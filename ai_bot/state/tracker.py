@@ -272,11 +272,11 @@ class OpponentTracker:
                     continue
 
             if name in LONG_SPELLS:
-                req_conf = 0.85
-            elif name in {"fireball", "arrows"}:
-                req_conf = 0.72 if name not in self._seen_order else 0.62
+                req_conf = 0.80
+            elif name in {"fireball", "arrows", "zap", "giant-snowball"}:
+                req_conf = 0.58 if name not in self._seen_order else 0.50
             elif name in INSTANT_SPELLS:
-                req_conf = 0.78 if name not in self._seen_order else 0.65
+                req_conf = 0.72 if name not in self._seen_order else 0.62
             else:
                 req_conf = self._min_conf
 
@@ -317,10 +317,10 @@ class OpponentTracker:
                 needed = 1
             elif card == "graveyard":
                 needed = 8
-            elif card in {"fireball", "arrows"}:
-                needed = 2
+            elif card in {"fireball", "arrows", "zap", "giant-snowball"}:
+                needed = 1
             elif card in INSTANT_SPELLS:
-                needed = 3
+                needed = 2
             else:
                 needed = self._confirm_frames
             if self._pending_hits[card] < needed:
