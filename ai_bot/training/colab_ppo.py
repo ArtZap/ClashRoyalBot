@@ -37,6 +37,7 @@ from ai_bot.training.selfplay import (  # noqa: E402
     make_policy_opponent,
     make_selfplay_opponent,
 )
+from ai_bot.training.eval_stats import BestTracker, pool_results  # noqa: E402
 from ai_bot.training.sim_env import SimToRealEnv  # noqa: E402
 
 
@@ -187,10 +188,15 @@ def evaluate_vs_policy(
     opp_factory,
     episodes: int = 16,
     seed_base: int = 4000,
+    domain_randomization: bool = False,
+    deck_mode: str = "train",
 ) -> tuple[float, int, int, int]:
-    """Оценивает нейросеть против заданной политики (UniversalPolicy / SmartTacticalPolicy) на разных колодах."""
+    """Оценивает нейросеть против заданной политики (UniversalPolicy / SmartTacticalPolicy) на разных колодах.
+
+    domain_randomization=True включает шум позиций/эликсира как на реальном планшете (робастный WR).
+    """
     model.eval()
-    env = SimToRealEnv(opponent_kind="defend", domain_randomization=False, use_deck_curriculum=True, seed=seed_base)
+    env = SimToRealEnv(opponent_kind="defend", domain_randomization=domain_randomization, use_deck_curriculum=True, deck_mode=deck_mode, seed=seed_base)
     eng = _find_engine(env)
     env._base_env.opponent = make_policy_opponent(eng, env._id_to_name, opp_factory())
     w = l = d = 0
@@ -217,6 +223,36 @@ def evaluate_vs_policy(
             d += 1
     env.close()
     return 100.0 * w / max(1, episodes), w, l, d
+
+
+def evaluate_suite(
+    model: ClashActorCritic,
+    device: torch.device,
+    episodes: int,
+    opponents: list[str],
+    domain_randomization: bool = False,
+    seed_base: int = 4000,
+    holdout_episodes: int = 0,
+) -> tuple[list[tuple[int, int, int]], dict[str, float]]:
+    """Оценка против нескольких разных оппонентов (одинаковые seed -> парное сравнение между чекпоинтами)."""
+    factories = {"universal": UniversalPolicy, "tactical": SmartTacticalPolicy}
+    results: list[tuple[int, int, int]] = []
+    per_opp: dict[str, float] = {}
+    for name in opponents:
+        wr, w, l, d = evaluate_vs_policy(
+            model, device, factories[name], episodes=episodes, seed_base=seed_base, domain_randomization=domain_randomization
+        )
+        results.append((w, l, d))
+        per_opp[name] = wr
+    if holdout_episodes > 0:
+        # НЕЗНАКОМЫЕ колоды (набор не участвует в обучении) против UniversalPolicy: проверка «любой колоды»
+        wr, w, l, d = evaluate_vs_policy(
+            model, device, UniversalPolicy, episodes=holdout_episodes, seed_base=seed_base + 500,
+            domain_randomization=domain_randomization, deck_mode="holdout",
+        )
+        results.append((w, l, d))
+        per_opp["holdout-decks"] = wr
+    return results, per_opp
 
 
 def _collect_rollout(
@@ -311,9 +347,19 @@ def main() -> None:
     ap.add_argument("--kl-start", type=float, default=0.15)
     ap.add_argument("--kl-end", type=float, default=0.03)
     ap.add_argument("--eval-interval", type=int, default=24576)
-    ap.add_argument("--eval-episodes", type=int, default=16)
+    ap.add_argument("--eval-episodes", type=int, default=32, help="Эпизодов НА КАЖДОГО оппонента (16 давало ±24 п.п. шума)")
+    ap.add_argument("--eval-opponents", default="universal,tactical", help="Через запятую: universal,tactical")
+    ap.add_argument("--eval-holdout-episodes", type=int, default=32, help="Эпизодов на незнакомых колодах (0 = не оценивать)")
+    ap.add_argument("--any-decks", type=int, default=160, help="Сколько случайных правдоподобных колод из ВСЕХ карт в обучающем пуле")
+    ap.add_argument("--twink-prob", type=float, default=0.20, help="Доля эпизодов на основной колоде (остальное — пул разных колод)")
+    ap.add_argument("--eval-dr", action="store_true", help="Оценивать с domain randomization (шум как на планшете)")
+    ap.add_argument("--best-margin", type=float, default=0.03, help="Минимальный прирост нижней границы Уилсона для нового 'лучшего'")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    import ai_bot.training.selfplay as _selfplay  # noqa: E402
+
+    _selfplay.ANY_DECK_COUNT = args.any_decks
+    _selfplay.DEFAULT_TWINK_PROB = args.twink_prob
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
@@ -344,10 +390,14 @@ def main() -> None:
 
     env = SimToRealEnv(opponent_kind="defend", domain_randomization=True, use_deck_curriculum=True, seed=args.seed)
 
-    wr_u, w, l, d = evaluate_vs_policy(model, device, UniversalPolicy, episodes=args.eval_episodes)
-    best_wr = wr_u
-    print(f"[EVAL step=0] vs UniversalPolicy: {wr_u:.1f}% ({w}W/{l}L/{d}D)")
-    torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": best_wr, "step": 0}, str(best_path))
+    eval_opps = [o.strip() for o in args.eval_opponents.split(",") if o.strip()]
+    tracker_best = BestTracker(margin=args.best_margin)
+    res0, per0 = evaluate_suite(model, device, args.eval_episodes, eval_opps, domain_randomization=args.eval_dr, holdout_episodes=args.eval_holdout_episodes)
+    _, wr0, lb0, ub0 = tracker_best.check(res0)
+    tracker_best.commit(lb0)
+    best_wr = 100.0 * wr0
+    print(f"[EVAL step=0] WR={100*wr0:.1f}% (95% CI {100*lb0:.1f}..{100*ub0:.1f}) | " + " | ".join(f"{k}={v:.1f}%" for k, v in per0.items()))
+    torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_suite": best_wr, "wr_lb": 100 * lb0, "step": 0}, str(best_path))
 
     # 2. Critic Warmup: обучаем СТРОГО только value_head (actor + pool_mlp заморожены!)
     if args.warmup_steps > 0:
@@ -437,23 +487,34 @@ def main() -> None:
 
         if steps >= next_eval or steps >= args.total_steps:
             next_eval += args.eval_interval
-            wr_u, w, l, d = evaluate_vs_policy(model, device, UniversalPolicy, episodes=args.eval_episodes)
+            res, per = evaluate_suite(model, device, args.eval_episodes, eval_opps, domain_randomization=args.eval_dr, holdout_episodes=args.eval_holdout_episodes)
+            is_best, wr_s, lb_s, ub_s = tracker_best.check(res)
+            if is_best:
+                # Кандидат прошёл по первой оценке -> проверяем на НОВЫХ seed, чтобы отсечь «везение» (winner's curse)
+                res2, _ = evaluate_suite(model, device, args.eval_episodes, eval_opps, domain_randomization=args.eval_dr, seed_base=9000, holdout_episodes=args.eval_holdout_episodes)
+                is_best, wr_s, lb_s, ub_s = tracker_best.check(pool_results(res, res2))
+                print(f"  [CONFIRM] пул 2 прогонов: WR={100*wr_s:.1f}% (CI {100*lb_s:.1f}..{100*ub_s:.1f}) -> {'принят' if is_best else 'отклонён'}")
             elapsed_m = (time.perf_counter() - t_start) / 60.0
             print(
                 f"[PPO step={steps:,}/{args.total_steps:,} | {elapsed_m:.1f}м] "
-                f"vs Universal={wr_u:.1f}% ({w}W/{l}L/{d}D) | kl={np.mean(kl_vals):.4f} (beta={kl_beta:.3f}) | "
-                f"v_loss={np.mean(v_losses):.3f}"
+                f"WR={100*wr_s:.1f}% (CI {100*lb_s:.1f}..{100*ub_s:.1f}) | "
+                + " | ".join(f"{k}={v:.1f}%" for k, v in per.items())
+                + f" | kl={np.mean(kl_vals):.4f} (beta={kl_beta:.3f}) | v_loss={np.mean(v_losses):.3f}"
             )
-            torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": wr_u, "step": steps}, str(latest_path))
-            if wr_u >= best_wr:
-                best_wr = wr_u
-                torch.save({"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_vs_universal": best_wr, "step": steps}, str(best_path))
+            ckpt_payload = {"model_state_dict": model.state_dict(), "hidden": 64, "enc_version": 2, "wr_suite": 100 * wr_s, "wr_lb": 100 * lb_s, "step": steps}
+            torch.save(ckpt_payload, str(latest_path))
+            # Новый «лучший» — только если НИЖНЯЯ граница интервала выросла (а не случайный всплеск на 16 играх)
+            if is_best:
+                tracker_best.commit(lb_s)
+                best_wr = 100.0 * wr_s
+                torch.save(ckpt_payload, str(best_path))
                 pool.add_snapshot(model)
-                print(f"  >>> НОВЫЙ РЕКОРД! Сохранено -> {best_path} ({best_wr:.1f}%)")
+                print(f"  >>> НОВЫЙ ЛУЧШИЙ (нижняя граница {100*lb_s:.1f}%)! Сохранено -> {best_path}")
 
     env.close()
-    print(f"Готово! Лучшая модель: {best_path} (WR vs UniversalPolicy = {best_wr:.1f}%)")
+    print(f"Готово! Лучшая модель: {best_path} (WR по набору оппонентов = {best_wr:.1f}%, нижняя граница {100*tracker_best.best_lb:.1f}%)")
 
 
 if __name__ == "__main__":
     main()
+

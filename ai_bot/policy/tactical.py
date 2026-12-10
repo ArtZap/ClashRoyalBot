@@ -202,6 +202,10 @@ class SmartTacticalPolicy(Policy):
         self._load_params()
 
     def _load_params(self) -> None:
+        # Адаптация выключена -> параметры ФИКСИРОВАНЫ дефолтами. Раньше файл читался всегда, и старые значения
+        # от адаптации (push_elixir_1x = 5.4) продолжали действовать, хотя в коде стоит push 8.5.
+        if not ADAPT_PARAMS_ENABLED:
+            return
         if not self.params_path.exists():
             return
         try:
@@ -280,12 +284,14 @@ class SmartTacticalPolicy(Policy):
         cands.sort(key=lambda x: -x[0])
         return cands[0][1], cands[0][2]
 
-    def _find_any_unit(self, state: CanonicalState, prefer_cheap: bool = True) -> tuple[int, str] | None:
+    def _find_any_unit(
+        self, state: CanonicalState, prefer_cheap: bool = True, exclude: tuple[str, ...] = ()
+    ) -> tuple[int, str] | None:
         """Универсальный фолбэк: любая доступная не-заклинательная карта в руке (чтобы никогда не стоять на 10 эликсира)."""
         cands: list[tuple[int, int, str]] = []
         for i, cname in enumerate(state.hand[:4]):
             lc = _norm_card(cname)
-            if lc == "unknown" or lc in SPELL_CARDS:
+            if lc == "unknown" or lc in SPELL_CARDS or lc in exclude:
                 continue
             cost = get_card_cost(lc, default_cost=4)
             if state.ally_elixir >= cost + 0.15:
@@ -514,7 +520,7 @@ class SmartTacticalPolicy(Policy):
             tank = min(ally_tanks, key=lambda a: a.y)
             nearby_sup = [a for a in allies if a is not tank and _dist(a.x, a.y, tank.x, tank.y) <= 5.5]
             if len(nearby_sup) < 2:
-                sup_pick = self._find_playable(state, SUPPORT_CARDS) or self._find_any_unit(state, prefer_cheap=False)
+                sup_pick = self._find_playable(state, SUPPORT_CARDS) or self._find_any_unit(state, prefer_cheap=False, exclude=DEF_BUILDINGS)
                 if sup_pick is not None:
                     slot_i, _ = sup_pick
                     tx = max(2.0, min(16.0, tank.x))
@@ -583,3 +589,4 @@ class SmartTacticalPolicy(Policy):
                 return self._commit(Action(slot=slot_i, tile_x=9.0, tile_y=21.5), state, val=0.1)
 
         return self._commit(Action(slot=None), state, val=0.0)
+

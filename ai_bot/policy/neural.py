@@ -9,6 +9,8 @@ import torch
 from ai_bot.policy.base import NON_UNIT_CLASSES, Policy, get_card_cost, sanitize_action
 from ai_bot.policy.encoder import decode_action_id, encode_state
 from ai_bot.policy.network import ClashActorCritic
+from ai_bot.policy.guards import naked_tank_slots
+from ai_bot.policy.sampling import factored_pick
 from ai_bot.state.schema import Action, CanonicalState
 
 
@@ -21,10 +23,16 @@ class NeuralPolicy(Policy):
         device: str | None = None,
         deterministic: bool = False,
         temperature: float = 0.7,
+        tile_temperature: float | None = 0.30,
+        tank_guard_elixir: float = 0.0,
     ) -> None:
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self.deterministic = deterministic
         self.temperature = temperature
+        # tile_temperature: температура выбора КЛЕТКИ внутри выбранной карты (0 = argmax).
+        # None = старое поведение (один Categorical по всем 2305 действиям; даёт «размазанные» позиции).
+        self.tile_temperature = tile_temperature
+        self.tank_guard_elixir = tank_guard_elixir  # 0 = выкл.; иначе не ставить «голый» Giant ниже этого эликсира
 
         ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
         hidden = int(ckpt.get("hidden", 64))
@@ -165,6 +173,14 @@ class NeuralPolicy(Policy):
         mk_t = torch.from_numpy(mask).unsqueeze(0).to(self.device)
 
         logits, value = self.model(sp_t, gv_t, mk_t)
+
+        # 1.5 Опциональный гейт «голого» танка (по умолчанию выключен, см. guards.py)
+        if self.tank_guard_elixir > 0.0:
+            for slot_i in naked_tank_slots(
+                state.hand[:4], state.ally_elixir, state.units, state.time_left_sec, state.elixir_rate,
+                min_elixir_1x=self.tank_guard_elixir,
+            ):
+                logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576] -= 6.0
 
         # 2. Буст винкона: если эликсир >= 5.5 и либо спокойно, либо контра врага вне руки — охотнее идём в атаку с танка
         opp_seen = {c.lower() for c in state.opponent.seen_cards}
@@ -386,14 +402,24 @@ class NeuralPolicy(Policy):
                     s0 = 1 + slot_i * 576
                     logits[0, s0 : s0 + 576] += bonus
 
-        scaled = logits / max(0.1, self.temperature)
-        probs = torch.softmax(scaled, dim=-1)
-        if self.deterministic:
-            action_id = int(logits.argmax(dim=-1).item())
+        if self.tile_temperature is None:
+            scaled = logits / max(0.1, self.temperature)
+            probs = torch.softmax(scaled, dim=-1)
+            if self.deterministic:
+                action_id = int(logits.argmax(dim=-1).item())
+            else:
+                action_id = int(torch.distributions.Categorical(probs=probs).sample().item())
+            conf = float(probs[0, action_id].item())
         else:
-            action_id = int(torch.distributions.Categorical(probs=probs).sample().item())
+            # Сначала выбираем карту/WAIT (маргинал), затем клетку почти жадно — точная постановка вместо «размазанной»
+            action_id, conf = factored_pick(
+                logits[0].float().cpu().numpy(),
+                temperature=self.temperature,
+                tile_temperature=self.tile_temperature,
+                deterministic=self.deterministic,
+            )
         self.last_value = float(value.item())
-        self.last_confidence = float(probs[0, action_id].item())
+        self.last_confidence = conf
         raw_action = decode_action_id(action_id)
         final_action = sanitize_action(raw_action, state)
         self.last_raw_action = raw_action
@@ -403,3 +429,4 @@ class NeuralPolicy(Policy):
             or abs(raw_action.tile_y - final_action.tile_y) > 0.2
         )
         return final_action
+

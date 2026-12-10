@@ -14,6 +14,7 @@ import torch
 
 from ai_bot.policy.encoder import NUM_ACTIONS, encode_state
 from ai_bot.policy.network import ClashActorCritic
+from ai_bot.training.deck_gen import sample_decks
 from ai_bot.state.schema import (
     ARENA_HEIGHT_TILES,
     ARENA_WIDTH_TILES,
@@ -26,7 +27,7 @@ from ai_bot.state.schema import (
 SUBTILE_PER_TILE = 18000.0
 
 # Колода твинка + разнообразный пул классических колод для обобщения
-TWINK_DECK = ("Giant", "Musketeer", "Mini P.E.K.K.A", "Knight", "Minions", "Goblin Cage", "Fireball", "Arrows")
+TWINK_DECK = ("Giant", "Mega Minion", "Barbarians", "Valkyrie", "Skeletons", "Cannon", "Fireball", "Archers")
 
 DECK_POOL: list[tuple[str, ...]] = [
     TWINK_DECK,
@@ -38,6 +39,12 @@ DECK_POOL: list[tuple[str, ...]] = [
     ("Royal Giant", "Valkyrie", "Musketeer", "Tesla", "Bats", "Goblin Cage", "Fireball", "Arrows"),
 ]
 
+
+# Обобщение на ЛЮБУЮ колоду: доля основной колоды в эпизодах и число случайных «правдоподобных» колод из всех карт
+DEFAULT_TWINK_PROB = 0.20
+ANY_DECK_COUNT = 160
+HOLDOUT_DECK_COUNT = 48
+HOLDOUT_SEED = 987_654  # колоды для оценки не пересекаются с обучающими (другой seed генератора)
 
 COLLECTION_PATH = Path(__file__).resolve().parents[1] / "configs" / "collection.json"
 SPELL_NAMES = {"Fireball", "Arrows", "Zap", "Log", "Snowball", "Rocket", "Lightning", "Poison", "Giant Snowball", "Freeze", "Tornado", "Earthquake", "Barbarian Barrel", "Royal Delivery"}
@@ -113,17 +120,42 @@ def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 
     return (current if len(current) == 8 else None), decks
 
 
-def build_deck_curriculum(engine: royalegym.RustEngine, twink_prob: float = 0.35) -> royalegym.DeckCurriculumStateMutator | None:
-    """Строит DeckCurriculumStateMutator, фильтруя только колоды, чьи карты есть в текущем RustEngine."""
+def _engine_card_names(valid_names: set[str]) -> list[str]:
+    """Карты движка, пригодные для колод (без служебных/суперверсий)."""
+    return sorted(
+        v for v in valid_names
+        if not v.startswith("Super") and "_" not in v and v not in {"GlobalClone", "PrinceBuff", "GiantBuffer", "WarmSpell", "MergeMaiden"}
+    )
+
+
+def build_deck_curriculum(
+    engine: royalegym.RustEngine,
+    twink_prob: float | None = None,
+    holdout: bool = False,
+) -> royalegym.DeckCurriculumStateMutator | None:
+    """Строит DeckCurriculumStateMutator, фильтруя только колоды, чьи карты есть в текущем RustEngine.
+
+    holdout=True — набор колод ТОЛЬКО для оценки (каждый эпизод — случайная колода из набора, которого не было в обучении):
+    метрика «умеет ли сеть играть незнакомой колодой».
+    """
     cards = engine.cards() if callable(engine.cards) else engine.cards
     valid_names = {c.name for c in cards}
 
     def _valid(deck: tuple[str, ...]) -> bool:
         return len(set(deck)) == 8 and all(name in valid_names for name in deck)
 
+    if holdout:
+        pool = [d for d in sample_decks(_engine_card_names(valid_names), HOLDOUT_DECK_COUNT, HOLDOUT_SEED) if _valid(d)]
+        if not pool:
+            return None
+        return royalegym.DeckCurriculumStateMutator(deck=pool[0], pool=pool, p=0.0, mirror_p=0.0, seat="blue")
+
+    if twink_prob is None:
+        twink_prob = DEFAULT_TWINK_PROB
     current, col_decks = _collection_decks(valid_names)
     legacy = [tuple(to_engine_name(c, valid_names) for c in d) for d in DECK_POOL]
-    valid_pool = [d for d in legacy + col_decks if _valid(d)]
+    any_decks = sample_decks(_engine_card_names(valid_names), ANY_DECK_COUNT, seed=1)
+    valid_pool = [d for d in legacy + col_decks + any_decks if _valid(d)]
     if not valid_pool:
         return None
     if current and _valid(current):
@@ -309,3 +341,4 @@ def make_policy_opponent(
         return sim_aid
 
     return royalegym.CallableOpponent(_fn)
+

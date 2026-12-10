@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from ai_bot.policy.base import NON_UNIT_CLASSES, SPELL_CARDS, get_card_cost
+from ai_bot.state.card_db import canon
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, CanonicalState
 
 SPATIAL_CHANNELS = 14
@@ -24,18 +27,47 @@ WINCON_KEYWORDS = {"giant", "hog", "royal-giant", "golem", "balloon", "goblin-ba
 
 
 def _norm_name(name: str) -> str:
-    return name.lower().replace("_", "-").replace(" ", "-")
+    """Любое имя (слаг планшета, CamelCase симулятора 'MiniPekka', 'Mini P.E.K.K.A') -> единый слаг.
+
+    Раньше было name.lower(): 'MiniPekka' -> 'minipekka' (без дефиса), из-за чего в симуляторе
+    не находилась цена карты (дефолт 4 вместо 7 у MegaKnight, 1 у IceSpirits и т.д.), а на планшете
+    ('mini-pekka') находилась -> перекос Sim-to-Real. canon() идемпотентна на слагах планшета.
+    """
+    return canon(name)
+
+
+_KW_RE_CACHE: dict[frozenset, "re.Pattern[str]"] = {}
+
+
+def _kw_pattern(keywords: set[str]) -> "re.Pattern[str]":
+    key = frozenset(keywords)
+    pat = _KW_RE_CACHE.get(key)
+    if pat is None:
+        alts = "|".join(sorted((re.escape(k) for k in keywords), key=len, reverse=True))
+        # ключевое слово = целый токен слага (допускаем множественное -s): 'bat' ~ 'bats', но НЕ 'battle-ram';
+        # 'prince' ~ 'dark-prince', но НЕ 'princess'
+        pat = re.compile(rf"(?:^|-)(?:{alts})s?(?:-|$)")
+        _KW_RE_CACHE[key] = pat
+    return pat
 
 
 def _has_any(name: str, keywords: set[str]) -> float:
-    return 1.0 if any(k in name for k in keywords) else 0.0
+    return 1.0 if _kw_pattern(keywords).search(name) else 0.0
+
+
+_SPELL_TOKENS = {"arrow", "arrows", "fireball", "zap", "log", "snowball", "poison", "rocket", "lightning", "freeze", "tornado"}
+
+
+def _is_spell_name(n: str) -> bool:
+    """Заклинание по слагу. Токенами, а не подстрокой: 'zap' больше не ловит 'zappies' (это войска)."""
+    return n in SPELL_CARDS or any(tok in _SPELL_TOKENS for tok in n.split("-"))
 
 
 def card_feature_vector(card_name: str, ally_elixir: float) -> np.ndarray:
     """10-мерный универсальный вектор характеристик любой карты."""
     n = _norm_name(card_name)
     cost = float(get_card_cost(n, default_cost=4))
-    is_spell = 1.0 if (n in SPELL_CARDS or any(s in n for s in ("arrow", "fireball", "zap", "log", "snowball", "poison", "rocket", "lightning", "freeze", "tornado"))) else 0.0
+    is_spell = 1.0 if _is_spell_name(n) else 0.0
     is_building = _has_any(n, BUILDING_KEYWORDS)
     is_air = _has_any(n, AIR_KEYWORDS)
     is_ranged = _has_any(n, RANGED_KEYWORDS)
@@ -186,9 +218,7 @@ def encode_state(
         cost = get_card_cost(cname, default_cost=4)
         if state.ally_elixir < cost + 0.15:
             continue
-        is_spell = cname in SPELL_CARDS or any(
-            s in cname for s in ("arrow", "fireball", "zap", "log", "snowball", "poison", "rocket", "lightning")
-        )
+        is_spell = _is_spell_name(cname)
         if is_spell:
             planes[slot, 1:31, 1:17] = True
         else:
@@ -214,3 +244,4 @@ def decode_action_id(action_id: int) -> Action:
     ty = rem // ARENA_WIDTH_TILES
     tx = rem % ARENA_WIDTH_TILES
     return Action(slot=int(slot), tile_x=float(tx) + 0.5, tile_y=float(ty) + 0.5)
+

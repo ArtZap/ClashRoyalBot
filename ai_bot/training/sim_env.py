@@ -43,6 +43,7 @@ class SimToRealEnv(gym.Env):
         unit_drop_prob: float = 0.05,
         opponent_kind: str = "mixed",
         use_deck_curriculum: bool = True,
+        deck_mode: str = "train",
         selfplay_pool: SelfPlayPool | None = None,
         selfplay_prob: float = 0.5,
         seed: int | None = None,
@@ -57,7 +58,7 @@ class SimToRealEnv(gym.Env):
 
         self._opponents = self._build_opponents(opponent_kind)
         engine = royalegym.RustEngine()
-        mutator = build_deck_curriculum(engine) if use_deck_curriculum else None
+        mutator = build_deck_curriculum(engine, holdout=(deck_mode == "holdout")) if use_deck_curriculum else None
         kwargs = {"engine": engine, "opponent": self._opponents[0]}
         if mutator is not None:
             kwargs["state_mutator"] = mutator
@@ -144,3 +145,4 @@ class SimToRealEnv(gym.Env):
 
     def close(self) -> None:
         self._base_env.close()
+

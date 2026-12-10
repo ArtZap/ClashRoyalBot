@@ -30,7 +30,7 @@ from ai_bot.state.tracker import OpponentTracker  # noqa: E402
 from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
 from ai_bot.tools.hud import render_dashboard  # noqa: E402
 from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
-from ai_bot.training.online_learner import OnlineBattleLearner  # noqa: E402
+from ai_bot.training.online_learner import NullOnlineLearner, OnlineBattleLearner  # noqa: E402
 from ai_bot.policy.deck_memory import DeckMemory  # noqa: E402
 from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
@@ -67,9 +67,10 @@ DEFAULT_DEPLOY_SEC = 1.35
 
 
 def is_in_battle(units, elixir: float, hand: list[str]) -> bool:
-    """Бой активен только если в руке видны >= 2 известные карты И есть эликсир (>= 0.3)."""
-    known_cards = sum(1 for c in hand if c != "unknown")
-    return known_cards >= 2 and elixir >= 0.3
+    """Бой активен только если видна хотя бы одна башня, >= 2 разные карты в руке И есть эликсир (>= 0.3)."""
+    has_tower = any("tower" in u.name.lower() and "bar" not in u.name.lower() for u in units)
+    unique_cards = {c for c in hand if c != "unknown"}
+    return has_tower and len(unique_cards) >= 2 and elixir >= 0.3
 
 
 def main() -> None:
@@ -83,6 +84,15 @@ def main() -> None:
         help="Путь к весам нейросети (.pt) для --policy neural",
     )
     parser.add_argument("--cooldown", type=float, default=0.9, help="Мин. пауза (сек) между постановками карт")
+    parser.add_argument("--temperature", type=float, default=0.7, help="neural: температура выбора КАРТЫ/WAIT")
+    parser.add_argument("--tile-temp", type=float, default=0.30, help="neural: температура выбора КЛЕТКИ (0 = argmax, -1 = старый полный сэмплинг)")
+    parser.add_argument("--tank-guard-elixir", type=float, default=0.0, help="neural: не ставить Giant/Golem без саппорта при эликсире ниже X (0 = выключено; пробуйте 6.5)")
+    parser.add_argument(
+        "--online-learn",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Фоновое дообучение после боёв. auto: только для neural/tactical (universal/rule веса не используют)",
+    )
     parser.add_argument("--play-mode", choices=["tap", "drag"], default="tap")
     parser.add_argument("--imgsz", type=int, default=640, help="Размер входа YOLO (640 точнее, 512 быстрее)")
     parser.add_argument("--conf", type=float, default=0.38)
@@ -114,7 +124,12 @@ def main() -> None:
     tower_est = TowerEstimator()
     if args.policy == "neural":
         print(f"Загрузка нейросети: {args.checkpoint}")
-        policy = NeuralPolicy(args.checkpoint)
+        policy = NeuralPolicy(
+            args.checkpoint,
+            temperature=args.temperature,
+            tile_temperature=(None if args.tile_temp < 0 else args.tile_temp),
+            tank_guard_elixir=args.tank_guard_elixir,
+        )
     elif args.policy == "universal":
         print(f"Активирована универсальная политика {UNIVERSAL_VERSION} (любая колода + OpponentTracker)")
         policy = UniversalPolicy()
@@ -129,16 +144,22 @@ def main() -> None:
     if isinstance(policy, NeuralPolicy):
         policy.deck_memory = deck_mem
     # База-универсал (args.checkpoint) не меняется; для каждой колоды — своя дообучаемая копия
-    online_learner = OnlineBattleLearner(
-        base_checkpoint=args.checkpoint,
-        save_checkpoint=ROOT / "ai_bot" / "models" / "policy_online.pt",
-        live_neural_policy=policy if args.policy == "neural" else None,
-        deck_hash=deck_mem.current_hash,
-    )
+    online_enabled = args.online_learn == "on" or (args.online_learn == "auto" and args.policy in ("neural", "tactical"))
+    if online_enabled:
+        online_learner = OnlineBattleLearner(
+            base_checkpoint=args.checkpoint,
+            save_checkpoint=ROOT / "ai_bot" / "models" / "policy_online.pt",
+            live_neural_policy=policy if args.policy == "neural" else None,
+            deck_hash=deck_mem.current_hash,
+        )
+    else:
+        online_learner = NullOnlineLearner()
+        print(f"[ONLINE LEARN] Отключено для policy={args.policy} (веса не используются). Включить: --online-learn on")
     if isinstance(policy, SmartTacticalPolicy):
         policy.online_learner = online_learner
         policy.move_evaluator = move_eval
-    print(f"[ONLINE LEARN] Активно фоновое самообучение + походовая оценка ходов -> {online_learner.save_checkpoint.name} (боёв: {online_learner.battles_learned})")
+    if online_enabled:
+        print(f"[ONLINE LEARN] Активно фоновое самообучение + походовая оценка ходов -> {online_learner.save_checkpoint.name} (боёв: {online_learner.battles_learned})")
 
     log_file = None
     if args.record:
@@ -192,6 +213,9 @@ def main() -> None:
             return bool(shared["paused"] or shared["dry_run"])
 
     def _on_battle_finished(won: bool) -> None:
+        if log_file is not None:
+            log_file.write(json.dumps({"battle_result": {"won": won, "ts": time.time()}}, ensure_ascii=False) + "\n")
+            log_file.flush()
         scores = move_eval.flush_battle(time.perf_counter())
         deck_h = deck_mem.finish_battle(won)
         online_learner.finish_battle_async(won, move_scores=scores, deck_hash=deck_h)
@@ -542,3 +566,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

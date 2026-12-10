@@ -1,0 +1,400 @@
+{
+ "decks": {
+  "9146bc76": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "barbarians": 93,
+    "giant": 279,
+    "mega-minion": 306,
+    "musketeer": 269,
+    "fireball": 160,
+    "cannon": 233,
+    "skeletons": 327,
+    "valkyrie": 209
+   },
+   "battles": 66,
+   "wins": 32
+  },
+  "cd4a0182": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "phoenix",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "valkyrie": 3,
+    "barbarians": 3,
+    "skeletons": 5,
+    "giant": 5,
+    "mega-minion": 3,
+    "fireball": 2,
+    "cannon": 3
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "e1e642cc": {
+   "cards": [
+    "elixir-golem",
+    "executioner",
+    "fireball",
+    "flying-machine",
+    "giant",
+    "mega-minion",
+    "mini-pekka",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 5,
+    "mega-minion": 4,
+    "valkyrie": 3,
+    "fireball": 4
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "23486011": {
+   "cards": [
+    "elixir-golem",
+    "executioner",
+    "flying-machine",
+    "mega-minion",
+    "mini-pekka",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "musketeer": 6,
+    "valkyrie": 4,
+    "mega-minion": 4,
+    "skeletons": 4
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "aaa9428f": {
+   "cards": [
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "skeletons",
+    "tombstone",
+    "valkyrie"
+   ],
+   "plays": {
+    "skeletons": 6,
+    "mega-minion": 6,
+    "cannon": 5,
+    "musketeer": 5,
+    "giant": 4,
+    "valkyrie": 4,
+    "fireball": 1
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "52b97a2f": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "fireball",
+    "mega-minion",
+    "musketeer",
+    "poison",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "skeletons": 4,
+    "musketeer": 5,
+    "cannon": 5,
+    "valkyrie": 2,
+    "mega-minion": 4,
+    "fireball": 3,
+    "barbarians": 1
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "89c0e430": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "fireball",
+    "mega-minion",
+    "musketeer",
+    "royal-giant",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "mega-minion": 6,
+    "musketeer": 6,
+    "barbarians": 1,
+    "skeletons": 6,
+    "valkyrie": 4,
+    "fireball": 3,
+    "cannon": 1
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "c72d7a6e": {
+   "cards": [
+    "barbarians",
+    "fireball",
+    "giant",
+    "goblin-barrel",
+    "mega-minion",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 4,
+    "barbarians": 2,
+    "fireball": 4,
+    "skeletons": 5,
+    "musketeer": 5,
+    "mega-minion": 4,
+    "valkyrie": 2
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "03a74592": {
+   "cards": [
+    "barbarians",
+    "bomber",
+    "cannon",
+    "fireball",
+    "giant",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "cannon": 6,
+    "fireball": 4,
+    "giant": 7,
+    "barbarians": 2,
+    "skeletons": 7,
+    "valkyrie": 3,
+    "musketeer": 6
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "5a9850f6": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "poison",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "cannon": 1,
+    "mega-minion": 2,
+    "valkyrie": 1,
+    "fireball": 1,
+    "giant": 1,
+    "skeletons": 1
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "4f0e70cc": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "clone",
+    "fireball",
+    "giant",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 1,
+    "musketeer": 1,
+    "skeletons": 1,
+    "cannon": 1
+   },
+   "battles": 0,
+   "wins": 0
+  },
+  "eb7208e1": {
+   "cards": [
+    "barbarians",
+    "bomber",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "valkyrie"
+   ],
+   "plays": {
+    "cannon": 9,
+    "mega-minion": 10,
+    "fireball": 6,
+    "musketeer": 9,
+    "valkyrie": 5,
+    "giant": 9,
+    "barbarians": 1
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "14399307": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "royal-ghost",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 5,
+    "musketeer": 3,
+    "skeletons": 4,
+    "mega-minion": 4,
+    "valkyrie": 4,
+    "cannon": 4
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "4072457a": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "phoenix",
+    "royal-ghost",
+    "valkyrie"
+   ],
+   "plays": {
+    "valkyrie": 3,
+    "mega-minion": 3,
+    "musketeer": 2,
+    "giant": 2,
+    "barbarians": 1
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "4c8ca9a5": {
+   "cards": [
+    "barbarians",
+    "cannon",
+    "executioner",
+    "giant",
+    "mega-minion",
+    "musketeer",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "mega-minion": 6,
+    "giant": 5,
+    "musketeer": 5,
+    "skeletons": 4,
+    "cannon": 2,
+    "valkyrie": 3,
+    "barbarians": 2
+   },
+   "battles": 1,
+   "wins": 1
+  },
+  "2f276512": {
+   "cards": [
+    "cannon",
+    "elixir-golem",
+    "executioner",
+    "flying-machine",
+    "giant",
+    "mini-pekka",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 4,
+    "skeletons": 6,
+    "cannon": 5,
+    "valkyrie": 2
+   },
+   "battles": 1,
+   "wins": 0
+  },
+  "dc409f9b": {
+   "cards": [
+    "barbarians",
+    "executioner",
+    "fireball",
+    "goblin-barrel",
+    "mega-minion",
+    "musketeer",
+    "royal-delivery",
+    "skeletons"
+   ],
+   "plays": {
+    "mega-minion": 1,
+    "skeletons": 1
+   },
+   "battles": 0,
+   "wins": 0
+  },
+  "3651cc06": {
+   "cards": [
+    "archers",
+    "barbarians",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "giant": 39,
+    "cannon": 35,
+    "mega-minion": 54,
+    "archers": 49,
+    "skeletons": 54,
+    "fireball": 30,
+    "valkyrie": 20,
+    "barbarians": 26
+   },
+   "battles": 11,
+   "wins": 5
+  }
+ },
+ "last_deck": "3651cc06"
+}

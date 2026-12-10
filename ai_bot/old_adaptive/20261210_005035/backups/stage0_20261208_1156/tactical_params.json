@@ -1,0 +1,16 @@
+{
+  "current": {
+    "push_elixir_1x": 5.4,
+    "push_elixir_2x": 5.0,
+    "support_elixir": 3.6,
+    "defend_overcommit_dist": 5.5,
+    "cycle_elixir": 8.2
+  },
+  "best": {
+    "push_elixir_1x": 5.4,
+    "push_elixir_2x": 5.0,
+    "support_elixir": 3.6,
+    "defend_overcommit_dist": 5.5,
+    "cycle_elixir": 8.2
+  }
+}

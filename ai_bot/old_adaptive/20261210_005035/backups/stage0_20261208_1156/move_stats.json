@@ -1,0 +1,164 @@
+{
+  "mini-pekka|def_melee": {
+    "n": 32,
+    "ema_score": 0.382,
+    "ema_trade": 0.05,
+    "ema_life": 1.71
+  },
+  "skeletons|def_melee": {
+    "n": 155,
+    "ema_score": 3.498,
+    "ema_trade": 7.804,
+    "ema_life": 8.11
+  },
+  "archers|def_melee": {
+    "n": 105,
+    "ema_score": -1.158,
+    "ema_trade": -1.775,
+    "ema_life": 0.81
+  },
+  "giant|general": {
+    "n": 140,
+    "ema_score": 1.027,
+    "ema_trade": -1.261,
+    "ema_life": 11.36
+  },
+  "valkyrie|general": {
+    "n": 40,
+    "ema_score": -0.078,
+    "ema_trade": -1.079,
+    "ema_life": 1.84
+  },
+  "fireball|general": {
+    "n": 50,
+    "ema_score": -1.757,
+    "ema_trade": -2.54,
+    "ema_life": 0.0
+  },
+  "cannon|def_melee": {
+    "n": 108,
+    "ema_score": 2.624,
+    "ema_trade": 2.669,
+    "ema_life": 8.68
+  },
+  "skeletons|general": {
+    "n": 22,
+    "ema_score": 3.311,
+    "ema_trade": 4.952,
+    "ema_life": 9.3
+  },
+  "mini-pekka|def_tank": {
+    "n": 21,
+    "ema_score": 3.544,
+    "ema_trade": 8.087,
+    "ema_life": 1.58
+  },
+  "cannon|general": {
+    "n": 36,
+    "ema_score": 1.036,
+    "ema_trade": -1.349,
+    "ema_life": 13.97
+  },
+  "skeletons|def_tank": {
+    "n": 44,
+    "ema_score": 4.998,
+    "ema_trade": 16.931,
+    "ema_life": 5.62
+  },
+  "archers|def_tank": {
+    "n": 28,
+    "ema_score": 0.342,
+    "ema_trade": 0.056,
+    "ema_life": 0.9
+  },
+  "valkyrie|def_melee": {
+    "n": 38,
+    "ema_score": 3.714,
+    "ema_trade": 7.994,
+    "ema_life": 5.38
+  },
+  "fireball|def_swarm": {
+    "n": 11,
+    "ema_score": -2.058,
+    "ema_trade": -3.045,
+    "ema_life": 0.0
+  },
+  "cannon|def_tank": {
+    "n": 41,
+    "ema_score": 2.943,
+    "ema_trade": 3.365,
+    "ema_life": 13.71
+  },
+  "archers|general": {
+    "n": 60,
+    "ema_score": -0.323,
+    "ema_trade": -0.234,
+    "ema_life": 0.78
+  },
+  "mini-pekka|general": {
+    "n": 18,
+    "ema_score": -0.751,
+    "ema_trade": -1.154,
+    "ema_life": 1.86
+  },
+  "valkyrie|def_swarm": {
+    "n": 56,
+    "ema_score": 4.378,
+    "ema_trade": 12.658,
+    "ema_life": 7.38
+  },
+  "archers|def_air": {
+    "n": 16,
+    "ema_score": 0.082,
+    "ema_trade": -0.98,
+    "ema_life": 0.87
+  },
+  "valkyrie|def_tank": {
+    "n": 4,
+    "ema_score": 3.001,
+    "ema_trade": 6.631,
+    "ema_life": 3.48
+  },
+  "fireball|spell_bld": {
+    "n": 11,
+    "ema_score": 0.522,
+    "ema_trade": -0.76,
+    "ema_life": 0.0
+  },
+  "fireball|spell_grp": {
+    "n": 24,
+    "ema_score": 0.779,
+    "ema_trade": -0.42,
+    "ema_life": 0.0
+  },
+  "mega-minion|def_melee": {
+    "n": 66,
+    "ema_score": 1.868,
+    "ema_trade": 4.924,
+    "ema_life": 1.89
+  },
+  "mega-minion|def_air": {
+    "n": 4,
+    "ema_score": 1.153,
+    "ema_trade": 1.36,
+    "ema_life": 2.5
+  },
+  "mega-minion|general": {
+    "n": 26,
+    "ema_score": -1.056,
+    "ema_trade": -1.674,
+    "ema_life": 1.22
+  },
+  "mega-minion|def_tank": {
+    "n": 20,
+    "ema_score": 1.555,
+    "ema_trade": 5.769,
+    "ema_life": 1.18
+  },
+  "elixir-golem|def_melee": {
+    "n": 1,
+    "ema_score": -0.3,
+    "ema_trade": -1.9,
+    "ema_life": 1.0
+  }
+}

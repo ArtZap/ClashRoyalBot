@@ -313,3 +313,38 @@ class OnlineBattleLearner:
             f"[ONLINE LEARN] Бой #{self.battles_learned} ({tag}) -> дообучено {n} шагов "
             f"(всего {self.total_steps_learned}) | loss={last_loss:.3f} | {dt:.2f}с -> {self.save_checkpoint.name}"
         )
+
+
+class NullOnlineLearner:
+    """Заглушка с тем же интерфейсом: ничего не копит, не обучает и не пишет чекпоинты.
+
+    Нужна для политик, которые не читают дообученные веса (universal / rule): раньше после КАЖДОГО боя
+    запускалось CPU-дообучение и писался policy_online_<колода>.pt, который никто не использовал.
+    """
+
+    deck_hash: str | None = None
+    battles_learned: int = 0
+    total_steps_learned: int = 0
+    last_status: str = "off"
+    save_checkpoint: Path = Path("(online-learn off)")
+
+    def reset_battle(self) -> None:  # noqa: D401
+        return None
+
+    def record_step(self, *args, **kwargs) -> None:
+        return None
+
+    def finish_battle_async(self, *args, **kwargs) -> None:
+        return None
+
+    def is_training(self) -> bool:
+        return False
+
+    def wait_until_idle(self, timeout: float = 15.0) -> None:
+        return None
+
+    def switch_deck(self, deck_hash: str) -> None:
+        return None
+
+    def predict_hint(self, state: CanonicalState) -> tuple[float, Action, float]:
+        return 0.0, Action(slot=None), 0.0

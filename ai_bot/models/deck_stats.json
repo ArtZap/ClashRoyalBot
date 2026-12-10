@@ -1,0 +1,29 @@
+{
+ "decks": {
+  "3651cc06": {
+   "cards": [
+    "archers",
+    "barbarians",
+    "cannon",
+    "fireball",
+    "giant",
+    "mega-minion",
+    "skeletons",
+    "valkyrie"
+   ],
+   "plays": {
+    "cannon": 26,
+    "valkyrie": 27,
+    "archers": 43,
+    "mega-minion": 42,
+    "skeletons": 47,
+    "giant": 28,
+    "fireball": 29,
+    "barbarians": 14
+   },
+   "battles": 7,
+   "wins": 2
+  }
+ },
+ "last_deck": "3651cc06"
+}
