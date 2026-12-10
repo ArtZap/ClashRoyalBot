@@ -11,6 +11,8 @@ from ai_bot.policy.encoder import decode_action_id, encode_state
 from ai_bot.policy.network import ClashActorCritic
 from ai_bot.policy.guards import naked_tank_slots
 from ai_bot.policy.sampling import factored_pick
+from ai_bot.policy.roles import AIR, ANTI_TANK_THREAT, DEF_BUILDING, FRAGILE_SHOOTER, HEAVY, SUPPORT, WINCON
+from ai_bot.state.card_db import canon
 from ai_bot.state.schema import Action, CanonicalState
 
 
@@ -72,7 +74,7 @@ class NeuralPolicy(Policy):
             tower_targets.append((9.0, 3.0, state.towers.enemy_king))
 
         for slot_i, cname in enumerate(state.hand[:4]):
-            lc = cname.lower()
+            lc = canon(cname)
             if lc not in lethal_thresholds:
                 continue
             cost = get_card_cost(lc, default_cost=4)
@@ -98,10 +100,10 @@ class NeuralPolicy(Policy):
                 return final_action
 
         # 0.5. Fireball по вражеским зданиям (спавнеры всегда; защитные здания — если рядом есть юнит или башня)
-        fb_slot = next((i for i, c in enumerate(state.hand[:4]) if c.lower() == "fireball"), None)
+        fb_slot = next((i for i, c in enumerate(state.hand[:4]) if canon(c) == "fireball"), None)
         if fb_slot is not None and state.ally_elixir >= 4.2:
             enemy_combat_all = [
-                u for u in state.units if u.team == "enemy" and u.name.lower() not in NON_UNIT_CLASSES
+                u for u in state.units if u.team == "enemy" and canon(u.name) not in NON_UNIT_CLASSES
             ]
             high_val_buildings = ("goblin-hut", "barbarian-hut", "furnace", "elixir-collector", "x-bow", "mortar", "inferno-tower")
             other_buildings = ("goblin-cage", "cannon", "tesla", "tombstone", "bomb-tower")
@@ -113,7 +115,7 @@ class NeuralPolicy(Policy):
                 ) if hp > 0.0
             ]
             for u in enemy_combat_all:
-                un = u.name.lower()
+                un = canon(u.name)
                 is_hv = any(b in un for b in high_val_buildings)
                 is_ob = any(b in un for b in other_buildings)
                 if not (is_hv or is_ob):
@@ -147,7 +149,7 @@ class NeuralPolicy(Policy):
 
         # 1. Анти-слив на пустой арене и анти-спам под винкон:
         enemy_combat = [
-            u for u in state.units if u.team == "enemy" and u.name.lower() not in NON_UNIT_CLASSES
+            u for u in state.units if u.team == "enemy" and canon(u.name) not in NON_UNIT_CLASSES
         ]
         # Если на всей арене вообще нет вражеских юнитов (старт матча или пауза) — не сливаем карты в пустоту,
         # копим эликсир хотя бы до 8.5 (как играют сильные игроки), чтобы начинать полным пушем или реагировать на врага.
@@ -159,8 +161,8 @@ class NeuralPolicy(Policy):
             return Action(slot=None)
 
         enemies_near = any(u.y >= 14.0 for u in enemy_combat)
-        wincons = {"giant", "hog-rider", "royal-giant", "golem", "balloon"}
-        has_wincon = any(c.lower() in wincons for c in state.hand[:4])
+        wincons = WINCON
+        has_wincon = any(canon(c) in wincons for c in state.hand[:4])
         if not enemies_near and has_wincon and state.ally_elixir < 5.6:
             self.last_value = 0.0
             self.last_confidence = 1.0
@@ -183,14 +185,14 @@ class NeuralPolicy(Policy):
                 logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576] -= 6.0
 
         # 2. Буст винкона: если эликсир >= 5.5 и либо спокойно, либо контра врага вне руки — охотнее идём в атаку с танка
-        opp_seen = {c.lower() for c in state.opponent.seen_cards}
-        opp_hand = {c.lower() for c in state.opponent.known_hand}
+        opp_seen = {canon(c) for c in state.opponent.seen_cards}
+        opp_hand = {canon(c) for c in state.opponent.known_hand}
         tank_killers = {"mini-pekka", "pekka", "inferno-tower", "skeleton-army", "goblin-cage", "cannon", "tesla"}
         killer_out_of_hand = bool((opp_seen & tank_killers) - opp_hand)
         if state.ally_elixir >= 5.5 and (not enemies_near or killer_out_of_hand):
             boost = 1.4 if killer_out_of_hand else 1.0
             for slot_i, cname in enumerate(state.hand[:4]):
-                if cname.lower() in wincons:
+                if canon(cname) in wincons:
                     s0 = 1 + slot_i * 576
                     logits[0, s0 : s0 + 576] += boost
 
@@ -201,7 +203,7 @@ class NeuralPolicy(Policy):
                 single_target = {"mini-pekka", "prince", "pekka"}
                 anti_swarm = {"valkyrie", "baby-dragon", "wizard", "bomber", "arrows", "fireball", "zap"}
                 for slot_i, cname in enumerate(state.hand[:4]):
-                    lc = cname.lower()
+                    lc = canon(cname)
                     s0 = 1 + slot_i * 576
                     if lc in single_target:
                         logits[0, s0 : s0 + 576] -= 0.6
@@ -210,9 +212,9 @@ class NeuralPolicy(Policy):
 
             opp_wincons = {"giant", "hog-rider", "golem", "royal-giant", "balloon", "pekka", "mega-knight"}
             if (opp_hand & opp_wincons) and state.opponent.elixir >= 5.0 and not enemies_near:
-                defensive_counters = {"cannon", "tesla", "inferno-tower", "mini-pekka", "barbarians"}
+                defensive_counters = ANTI_TANK_THREAT
                 for slot_i, cname in enumerate(state.hand[:4]):
-                    if cname.lower() in defensive_counters:
+                    if canon(cname) in defensive_counters:
                         s0 = 1 + slot_i * 576
                         logits[0, s0 : s0 + 576] -= 0.5
 
@@ -221,7 +223,7 @@ class NeuralPolicy(Policy):
             siege_only = {"giant", "royal-giant", "golem", "hog-rider", "balloon", "lava-hound"}
             spells_set = {"fireball", "arrows", "zap", "the-log", "rocket", "lightning", "poison", "giant-snowball"}
             for slot_i, cname in enumerate(state.hand[:4]):
-                lc = cname.lower()
+                lc = canon(cname)
                 s0 = 1 + slot_i * 576
                 if lc in siege_only and state.ally_elixir < 9.0:
                     logits[0, s0 : s0 + 576] -= 1.8
@@ -232,8 +234,8 @@ class NeuralPolicy(Policy):
 
         # 2.8. Позиционные стратегии по ролям (сплэш-ближники в толпу, дальний сплэш сзади, анти-танк на танка)
         if enemy_combat:
-            air_names = {"minion", "minions", "minion-horde", "mega-minion", "bat", "bats", "baby-dragon", "balloon", "phoenix", "inferno-dragon", "electro-dragon"}
-            ground_enemies = [u for u in enemy_combat if u.y >= 16.0 and u.name.lower() not in air_names]
+            air_names = AIR
+            ground_enemies = [u for u in enemy_combat if u.y >= 16.0 and canon(u.name) not in air_names]
 
             # А) Ближний сплэш в центр наземной толпы
             melee_splash = {"valkyrie", "dark-prince", "mega-knight", "royal-ghost", "electro-giant"}
@@ -251,7 +253,7 @@ class NeuralPolicy(Policy):
             if best_grp is not None:
                 _, cx, cy = best_grp
                 for slot_i, cname in enumerate(state.hand[:4]):
-                    lc = cname.lower()
+                    lc = canon(cname)
                     cost = get_card_cost(lc, default_cost=4)
                     if state.ally_elixir < cost + 0.15:
                         continue
@@ -272,22 +274,22 @@ class NeuralPolicy(Policy):
                                     logits[0, idx] += 0.9
 
             # Б2) Хрупких стрелков (Archers, Musketeer и др.) не ставим вплотную (< 2.5 тайла) к врагам на нашей половине
-            fragile_shooters = {"archers", "musketeer", "dart-goblin", "princess", "firecracker", "wizard", "witch", "bomber", "ice-wizard"}
+            fragile_shooters = FRAGILE_SHOOTER
             for slot_i, cname in enumerate(state.hand[:4]):
-                if cname.lower() in fragile_shooters:
+                if canon(cname) in fragile_shooters:
                     plane = logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576].view(32, 18)
                     for eu in ground_enemies:
                         ex, ey = int(round(eu.x)), int(round(eu.y))
                         plane[max(17, ey - 2) : min(32, ey + 3), max(0, ex - 2) : min(18, ex + 3)] -= 1.4
 
             # В) Анти-танки (Mini P.E.K.K.A, Prince, P.E.K.K.A, Hunter и др.) — прямо перед вражеским танком на нашей половине
-            heavy_targets = {"giant", "royal-giant", "golem", "pekka", "mega-knight", "hog-rider", "ram-rider", "battle-ram"}
+            heavy_targets = HEAVY
             tank_killers_melee = {"mini-pekka", "pekka", "prince", "lumberjack", "elite-barbarians", "hunter"}
-            front_tank = max((u for u in ground_enemies if u.name.lower() in heavy_targets), key=lambda u: u.y, default=None)
+            front_tank = max((u for u in ground_enemies if canon(u.name) in heavy_targets), key=lambda u: u.y, default=None)
             if front_tank is not None:
                 gx, gy = max(1, min(16, int(round(front_tank.x)))), max(17, min(29, int(round(front_tank.y + 1.0))))
                 for slot_i, cname in enumerate(state.hand[:4]):
-                    lc = cname.lower()
+                    lc = canon(cname)
                     if lc in tank_killers_melee and state.ally_elixir >= get_card_cost(lc, default_cost=4) + 0.15:
                         s0 = 1 + slot_i * 576
                         for dy in (-1, 0, 1):
@@ -297,11 +299,11 @@ class NeuralPolicy(Policy):
                                     logits[0, idx] += 1.0
 
         # 2.9. Center Pull (выманивание зданием в центр), защита от Spell Value, давление на другую линию и контратака
-        buildings_def = {"cannon", "tesla", "inferno-tower", "tombstone", "goblin-cage", "bomb-tower"}
+        buildings_def = DEF_BUILDING
         pull_targets = {"giant", "hog-rider", "balloon", "ram-rider", "battle-ram", "royal-giant", "golem", "pekka", "mega-knight"}
-        if enemy_combat and any(u.y >= 16.0 and u.name.lower() in pull_targets for u in enemy_combat):
+        if enemy_combat and any(u.y >= 16.0 and canon(u.name) in pull_targets for u in enemy_combat):
             for slot_i, cname in enumerate(state.hand[:4]):
-                lc = cname.lower()
+                lc = canon(cname)
                 if lc in buildings_def and state.ally_elixir >= get_card_cost(lc, default_cost=3) + 0.15:
                     s0 = 1 + slot_i * 576
                     # Ставим здание выше (y=20..22), чтобы таран/хог/гигант гарантированно сворачивал с линии
@@ -312,28 +314,28 @@ class NeuralPolicy(Policy):
                                 logits[0, idx] += 1.6
 
         # Не кидаем осадного танка в лоб, если у врага уже стоит защитное здание
-        enemy_blds = [u for u in enemy_combat if u.name.lower() in buildings_def]
+        enemy_blds = [u for u in enemy_combat if canon(u.name) in buildings_def]
         if enemy_blds:
             for slot_i, cname in enumerate(state.hand[:4]):
-                if cname.lower() in {"giant", "hog-rider", "battle-ram", "ram-rider", "balloon"}:
+                if canon(cname) in {"giant", "hog-rider", "battle-ram", "ram-rider", "balloon"}:
                     s0 = 1 + slot_i * 576
                     logits[0, s0 : s0 + 576] -= 1.2
 
         heavy_opp_spells = {"fireball", "poison", "rocket", "lightning"}
         if opp_hand & heavy_opp_spells:
-            fragile_ranged = {"musketeer", "archers", "wizard", "witch", "firecracker", "dart-goblin", "princess", "bomber", "ice-wizard"}
+            fragile_ranged = FRAGILE_SHOOTER
             for slot_i, cname in enumerate(state.hand[:4]):
-                if cname.lower() in fragile_ranged:
+                if canon(cname) in fragile_ranged:
                     plane = logits[0, 1 + slot_i * 576 : 1 + (slot_i + 1) * 576].view(32, 18)
                     for tx, ty in ((3, 25), (14, 25)):
                         plane[max(0, ty - 2) : min(32, ty + 3), max(0, tx - 2) : min(18, tx + 3)] -= 1.2
 
         slow_back_tanks = {"golem", "pekka", "giant", "lava-hound", "mega-knight", "electro-giant"}
-        back_tank = next((u for u in enemy_combat if u.y <= 7.0 and u.name.lower() in slow_back_tanks), None)
+        back_tank = next((u for u in enemy_combat if u.y <= 7.0 and canon(u.name) in slow_back_tanks), None)
         if back_tank is not None and state.ally_elixir >= 5.5:
             opp_xs = range(11, 16) if back_tank.x < 9.0 else range(2, 7)
             for slot_i, cname in enumerate(state.hand[:4]):
-                if cname.lower() in wincons:
+                if canon(cname) in wincons:
                     s0 = 1 + slot_i * 576
                     for gy in (17, 18, 19):
                         for gx in opp_xs:
@@ -342,14 +344,14 @@ class NeuralPolicy(Policy):
                                 logits[0, idx] += 0.9
 
         if not enemies_near and state.ally_elixir >= 5.5:
-            support_names = {"valkyrie", "musketeer", "mini-pekka", "wizard", "witch", "archers", "mega-minion", "baby-dragon"}
-            ally_sup = [u for u in state.units if u.team == "ally" and 13.0 <= u.y <= 22.0 and u.name.lower() in support_names]
+            support_names = SUPPORT
+            ally_sup = [u for u in state.units if u.team == "ally" and 13.0 <= u.y <= 22.0 and canon(u.name) in support_names]
             if ally_sup:
                 lead = min(ally_sup, key=lambda u: u.y)
                 gx = max(1, min(16, int(round(lead.x))))
                 gy = max(17, min(25, int(round(lead.y - 2.0))))
                 for slot_i, cname in enumerate(state.hand[:4]):
-                    if cname.lower() in {"giant", "golem", "royal-giant"}:
+                    if canon(cname) in {"giant", "golem", "royal-giant"}:
                         s0 = 1 + slot_i * 576
                         for dy in (-1, 0, 1):
                             for dx in (-1, 0, 1):
@@ -359,7 +361,7 @@ class NeuralPolicy(Policy):
 
         # 3. Мягкий буст Fireball только по плотному скоплению ценных врагов на нашей половине
         if state.ally_elixir >= 4.2 and enemy_combat:
-            fb_slot = next((i for i, c in enumerate(state.hand[:4]) if c.lower() == "fireball"), None)
+            fb_slot = next((i for i, c in enumerate(state.hand[:4]) if canon(c) == "fireball"), None)
             if fb_slot is not None:
                 cheap_trash = {"skeleton", "goblin", "spear-goblin", "bat"}
                 best_cluster: tuple[int, float, float] | None = None
@@ -367,7 +369,7 @@ class NeuralPolicy(Policy):
                     if anchor.y < 16.0:
                         continue
                     grp = [u for u in enemy_combat if ((u.x - anchor.x) ** 2 + (u.y - anchor.y) ** 2) ** 0.5 <= 2.5]
-                    valuable = [u for u in grp if not any(t in u.name.lower() for t in cheap_trash)]
+                    valuable = [u for u in grp if not any(t in canon(u.name) for t in cheap_trash)]
                     score = len(valuable) * 3 + (len(grp) - len(valuable))
                     if len(valuable) >= 2 or len(grp) >= 5:
                         avg_vx = sum(u.vx for u in grp) / len(grp)
@@ -380,7 +382,7 @@ class NeuralPolicy(Policy):
                     _, cx, cy = best_cluster
                     ally_combat = [
                         a for a in state.units
-                        if a.team == "ally" and a.name.lower() not in NON_UNIT_CLASSES
+                        if a.team == "ally" and canon(a.name) not in NON_UNIT_CLASSES
                     ]
                     allies_in_blast = [
                         a for a in ally_combat
@@ -429,4 +431,5 @@ class NeuralPolicy(Policy):
             or abs(raw_action.tile_y - final_action.tile_y) > 0.2
         )
         return final_action
+
 

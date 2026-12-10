@@ -164,9 +164,19 @@ DEFAULT_TACTICAL_PARAMS: dict[str, float] = {
     "support_elixir": 4.0,
     "defend_overcommit_dist": 5.5,
     "cycle_elixir": 8.2,
+    # Учёт соперника (state.opponent): сдвиги порога пуша в эликсире
+    "opp_threat_penalty": 1.0,   # в известной руке врага есть танкорез/здание -> копим дольше
+    "opp_advantage_bonus": 0.8,  # у врага эликсира меньше нашего на >= opp_advantage_gap -> можно раньше
+    "opp_advantage_gap": 2.0,
+    "push_elixir_floor": 6.5,    # ниже этого порога голого танка не ставим никогда
 }
 
-POLICY_VERSION = "tactical-v1-stage1"
+POLICY_VERSION = "tactical-v2-opponent-aware"
+
+# Карты соперника, которые «съедают» одинокого Giant/танка (здания-приманки, танкорезы)
+ANTI_TANK_THREATS: frozenset[str] = frozenset(
+    {"mini-pekka", "pekka", "cannon", "goblin-cage", "inferno-tower", "inferno-dragon", "tesla", "bomb-tower", "skeleton-army", "barbarians", "mega-knight"}
+)
 
 # Этап 1: всё, что дообучалось на шумном сигнале и разгоняло политику, по умолчанию выключено.
 # adapt_after_battle при 0:N снижал порог пуша -> голый Giant -> снова 0:N (параметры упёрлись в клампы).
@@ -313,6 +323,21 @@ class SmartTacticalPolicy(Policy):
             or abs(raw.tile_y - final.tile_y) > 0.2
         )
         return final
+
+    def _opponent_push_adjust(self, state: CanonicalState) -> float:
+        """Сдвиг порога пуша (в эликсире) по данным OpponentTracker: >0 — ждать, <0 — можно раньше.
+
+        Раньше SmartTacticalPolicy вообще не читала state.opponent, и голый Giant шёл в зелёный танкорез.
+        """
+        opp = state.opponent
+        known = {_norm_card(c) for c in (opp.known_hand or [])}
+        delta = 0.0
+        if known & ANTI_TANK_THREATS:
+            delta += float(self.params.get("opp_threat_penalty", 1.0))
+        gap = float(self.params.get("opp_advantage_gap", 2.0))
+        if state.ally_elixir - float(opp.elixir) >= gap and not (known & ANTI_TANK_THREATS):
+            delta -= float(self.params.get("opp_advantage_bonus", 0.8))
+        return delta
 
     def _choose_attack_lane_x(self, state: CanonicalState, enemies: list[UnitEntity]) -> float:
         """Выбирает выгодный фланг атаки (3.5 = левый, 14.5 = правый)."""
@@ -559,6 +584,8 @@ class SmartTacticalPolicy(Policy):
                 pass
 
         push_elixir = self.params["push_elixir_2x"] if state.elixir_rate >= 2 else self.params["push_elixir_1x"]
+        push_elixir += self._opponent_push_adjust(state)
+        push_elixir = min(10.0, max(float(self.params.get("push_elixir_floor", 6.5)), push_elixir))
         if state.ally_elixir < push_elixir:
             return self._commit(Action(slot=None), state, val=neural_val)
 
@@ -589,4 +616,5 @@ class SmartTacticalPolicy(Policy):
                 return self._commit(Action(slot=slot_i, tile_x=9.0, tile_y=21.5), state, val=0.1)
 
         return self._commit(Action(slot=None), state, val=0.0)
+
 

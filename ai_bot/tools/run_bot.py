@@ -29,6 +29,7 @@ from ai_bot.state.schema import Action, CanonicalState, OpponentEstimate, TowerS
 from ai_bot.state.tracker import OpponentTracker  # noqa: E402
 from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
 from ai_bot.tools.hud import render_dashboard  # noqa: E402
+from ai_bot.tools.thermal_guard import ThermalGuard  # noqa: E402
 from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
 from ai_bot.training.online_learner import NullOnlineLearner, OnlineBattleLearner  # noqa: E402
 from ai_bot.policy.deck_memory import DeckMemory  # noqa: E402
@@ -227,6 +228,9 @@ def main() -> None:
         on_battle_finished=_on_battle_finished,
     )
 
+    thermal = ThermalGuard(poll_sec=5.0)
+    last_thermal_zone = ["ok"]
+
     def ai_worker(bridge: TabletBridge) -> None:
         last_action_ts = 0.0
         was_in_battle = False
@@ -405,7 +409,12 @@ def main() -> None:
 
             # Охлаждение GPU: в бою 2.5-3 FPS более чем достаточно (при cooldown=0.9с),
             # а вне боя достаточно 1.5 FPS — снижает температуру MX450 на 20-25°C!
-            time.sleep(0.18 if in_battle else 0.50)
+            base_sleep = 0.18 if in_battle else 0.50
+            extra = thermal.extra_sleep()
+            if thermal.zone != last_thermal_zone[0]:
+                last_thermal_zone[0] = thermal.zone
+                print(f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} (+{extra:.2f}s к паузе)")
+            time.sleep(base_sleep + extra)
 
     try:
         with TabletBridge(max_size=1000, max_fps=30, calibration_path=args.calibration) as bridge:
@@ -566,4 +575,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
