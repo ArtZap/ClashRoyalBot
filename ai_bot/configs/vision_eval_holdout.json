@@ -1,0 +1,18 @@
+{
+  "20261210_231746_33066_guard_modified/f5.png": {"hand": ["valkyrie", "giant", "cannon", "fireball"], "elixir_hud": 9},
+  "20261210_232404_10863_guard_modified/f5.png": {"hand": ["archers", "valkyrie", "cannon", "barbarians"], "elixir_hud": 8},
+  "20261210_232903_09956_guard_modified/f5.png": {"hand": ["archers", "mega-minion", "cannon", "skeletons"], "elixir_hud": 8},
+  "20261210_233730_17294_guard_modified/f5.png": {"hand": ["giant", "fireball", "cannon", "archers"], "elixir_hud": 9},
+  "20261210_235652_79209_guard_modified/f5.png": {"hand": ["giant", "cannon", "fireball", "barbarians"], "elixir_hud": 7},
+  "20261211_000640_67567_hand_unknown_slot0/f5.png": {"hand": ["valkyrie", "cannon", "skeletons", "giant"], "elixir_hud": 8},
+  "20261211_002232_18640_hand_unknown_slot0/f5.png": {"hand": ["barbarians", "archers", "fireball", "cannon"], "elixir_hud": 2},
+  "20261211_002902_09201_guard_modified/f5.png": {"hand": ["mega-minion", "fireball", "archers", "cannon"], "elixir_hud": 5},
+  "20261211_003720_07058_tower_up_ally_right/f5.png": {"hand": ["giant", "valkyrie", "mega-minion", "fireball"], "elixir_hud": 9},
+  "20261211_004917_24409_hand_unknown_slot0/f5.png": {"hand": ["barbarians", "giant", "skeletons", "cannon"], "elixir_hud": 4},
+  "20261211_005908_14880_tower_up_ally_right/f5.png": {"hand": ["valkyrie", "mega-minion", "cannon", "giant"], "elixir_hud": 6},
+  "20261211_011134_60773_guard_modified/f5.png": {"hand": ["mega-minion", "giant", "fireball", "cannon"], "elixir_hud": 5},
+  "20261211_012431_37613_guard_modified/f5.png": {"hand": ["cannon", "giant", "fireball", "archers"], "elixir_hud": 6},
+  "20261211_013210_97015_hand_unknown_slot3/f5.png": {"hand": ["giant", "fireball", "barbarians", "valkyrie"], "elixir_hud": 10},
+  "20261211_013658_84676_hand_unknown_slot2/f5.png": {"hand": ["barbarians", "fireball", "valkyrie", "giant"], "elixir_hud": 6},
+  "20261211_014532_99413_hand_unknown_slot1/f5.png": {"hand": ["fireball", "barbarians", "cannon", "valkyrie"], "elixir_hud": 3}
+}

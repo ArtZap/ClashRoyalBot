@@ -1,0 +1,21 @@
+{
+  "20261211_111025_53965_tower_up_ally_left/f5.png": {"hand": ["skeletons", "giant", "fireball", "cannon"], "elixir_hud": 9},
+  "20261211_111111_00357_tower_up_ally_right/f5.png": {"hand": ["valkyrie", "giant", "fireball", "cannon"], "elixir_hud": 1},
+  "20261211_111256_04871_hand_unknown_slot1/f5.png": {"hand": ["giant", "mega-minion", "unknown", "cannon"]},
+  "20261211_111536_65357_hand_unknown_slot0/f5.png": {"hand": ["barbarians", "archers", "mega-minion", "fireball"], "elixir_hud": 1},
+  "20261211_111730_79267_tower_up_enemy_left/f5.png": {"hand": ["fireball", "unknown", "giant", "skeletons"], "elixir_hud": 6},
+  "20261211_111946_15459_tower_up_ally_right/f5.png": {"hand": ["archers", "valkyrie", "giant", "skeletons"], "elixir_hud": 10},
+  "20261211_112252_01658_hand_unknown_slot0/f5.png": {"hand": ["archers", "skeletons", "giant", "fireball"], "elixir_hud": 6},
+  "20261211_112505_34066_guard_modified/f5.png": {"hand": ["barbarians", "cannon", "giant", "fireball"], "elixir_hud": 9},
+  "20261211_112920_88871_guard_modified/f5.png": {"hand": ["archers", "fireball", "mega-minion", "barbarians"], "elixir_hud": 10},
+  "20261211_113127_16059_hand_unknown_slot1/f5.png": {"hand": ["cannon", "archers", "barbarians", "valkyrie"], "elixir_hud": 4},
+  "20261211_113557_86361_guard_modified/f5.png": {"hand": ["cannon", "fireball", "mega-minion", "archers"], "elixir_hud": 10},
+  "20261211_113914_83060_hand_unknown_slot1/f5.png": {"hand": ["valkyrie", "skeletons", "barbarians", "archers"], "elixir_hud": 10},
+  "20261211_114249_98471_hand_unknown_slot1/f5.png": {"hand": ["valkyrie", "cannon", "fireball", "barbarians"], "elixir_hud": 5},
+  "20261211_114802_11559_guard_modified/f5.png": {"hand": ["cannon", "fireball", "skeletons", "giant"], "elixir_hud": 10},
+  "20261211_115213_62061_guard_modified/f5.png": {"hand": ["fireball", "valkyrie", "giant", "archers"], "elixir_hud": 10},
+  "20261211_115731_80570_guard_modified/f5.png": {"hand": ["giant", "cannon", "archers", "fireball"], "elixir_hud": 10},
+  "20261211_114500_29062_hand_unknown_slot1/f3.png": {"hand": ["valkyrie", "mega-minion", "archers", "barbarians"], "elixir_hud": 10, "state_ts": 2821.163, "tower_hp": {"ally_left": 2352, "ally_right": 2352, "enemy_left": 2030, "enemy_right": 2030}, "tower_hp_max": {"ally_left": 2352, "ally_right": 2352, "enemy_left": 2030, "enemy_right": 2030}},
+  "20261211_114500_29062_hand_unknown_slot1/f4.png": {"hand": ["valkyrie", "mega-minion", "archers", "barbarians"], "elixir_hud": 10, "state_ts": 2825.565, "tower_hp": {"ally_left": 2352, "ally_right": 1730, "enemy_left": 2030, "enemy_right": 2030}, "tower_hp_max": {"ally_left": 2352, "ally_right": 2352, "enemy_left": 2030, "enemy_right": 2030}},
+  "20261211_114500_29062_hand_unknown_slot1/f5.png": {"hand": ["valkyrie", "mega-minion", "archers", "barbarians"], "elixir_hud": 10, "state_ts": 2829.063, "tower_hp": {"ally_left": 2352, "ally_right": 665, "enemy_left": 2030, "enemy_right": 2030}, "tower_hp_max": {"ally_left": 2352, "ally_right": 2352, "enemy_left": 2030, "enemy_right": 2030}}
+}

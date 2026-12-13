@@ -36,7 +36,17 @@ from ai_bot.policy.deck_memory import DeckMemory  # noqa: E402
 from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
 from ai_bot.vision.hand import HandRecognizer  # noqa: E402
+from ai_bot.vision.hand_filter import HandStabilizer  # noqa: E402
+from ai_bot.policy.base import get_card_cost  # noqa: E402
+from ai_bot.state.card_db import canon  # noqa: E402
+from ai_bot.state.own_cycle import OwnCycleTracker  # noqa: E402
+from ai_bot.tools.anomaly_dump import AnomalyDumper  # noqa: E402
+from ai_bot.tools.play_verifier import PendingPlay, PlayVerifier  # noqa: E402
 from ai_bot.vision.towers import TowerEstimator  # noqa: E402
+from ai_bot.state.elixir_filter import ElixirFilter  # noqa: E402
+from ai_bot.vision.timer import BattleClock, elixir_rate_for  # noqa: E402
+from ai_bot.policy.params import UniversalParams  # noqa: E402
+from ai_bot.tools.cooldown import cooldown_for  # noqa: E402
 
 BATTLE_INDICATOR_CLASSES = {
     "king-tower",
@@ -115,14 +125,59 @@ def main() -> None:
             str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
         ],
     )
+    parser.add_argument("--deck-prior", choices=["on", "off"], default="on",
+                        help="Сузить распознавание руки до 8 карт current_deck из configs/collection.json (при смене колоды — авто-откат)")
+    parser.add_argument("--verify-plays", choices=["on", "off"], default="on",
+                        help="Проверять по эликсиру, что розыгрыш прошёл; безопасный однократный повтор тапа")
+    parser.add_argument("--dump-anomalies", choices=["on", "off"], default="on",
+                        help="Сбрасывать кадры в ai_bot/logs/anomalies при аномалиях распознавания (для разметки/разбора)")
+    parser.add_argument("--elixir-filter", choices=["on", "off"], default="off",
+                        help="Фильтровать эликсир моделью регенерации (подтверждения берутся из --verify-plays)")
+    parser.add_argument("--tower-missing-sec", type=float, default=0.0,
+                        help="Башня разрушена, если не видна N секунд (0 = старый счёт по кадрам; пробуйте 4.0)")
+    parser.add_argument("--tower-monotonic", choices=["on", "off"], default="off",
+                        help="Игнорировать единичный рост HP башни")
+    parser.add_argument("--params", default=None, help="universal: JSON с параметрами (поля UniversalParams)")
+    parser.add_argument("--defense-cooldown", type=float, default=None,
+                        help="universal: отдельная пауза для защитных карт (пробуйте 0.4)")
+    parser.add_argument("--deck-from-collection", choices=["on", "off"], default="off",
+                        help="universal: знать свою колоду из configs/collection.json с первой секунды")
+    parser.add_argument("--score-aware", choices=["on", "off"], default="off",
+                        help="universal: беречь преимущество и рисковать при отставании в конце боя")
+    parser.add_argument("--opp-count-copies", choices=["on", "off"], default="off",
+                        help="Считать вторую одновременную копию юнита врага новым розыгрышем")
+    parser.add_argument("--stream-fps", type=int, default=30, help="FPS видеопотока с планшета (меньше = меньше нагрузка на CPU)")
+    parser.add_argument("--ui-fps", type=int, default=60, help="Частота перерисовки окна бота")
+    parser.add_argument("--strict-result", choices=["on", "off"], default="off",
+                        help="Не учиться и не адаптироваться на боях с сомнительным результатом")
+    parser.add_argument("--read-timer", choices=["on", "off"], default="off",
+                        help="Читать часы боя с экрана (кадр 600x1000), иначе считать от первого кадра")
     args = parser.parse_args()
+    battle_clock = BattleClock() if args.read_timer == "on" else None
 
     cal = TabletCalibration.load(args.calibration)
     detector = ArenaDetector(args.weights, conf=args.conf, imgsz=args.imgsz)
-    hand_rec = HandRecognizer(args.templates)
-    tracker = OpponentTracker()
+    def _slug(name: str) -> str:
+        return canon(name) or name.lower()
+
+    hand_rec = HandRecognizer(args.templates, normalize=_slug)
+    deck_cards: list[str] = []
+    if args.deck_prior == "on":
+        try:
+            _cfg = json.loads((ROOT / "ai_bot" / "configs" / "collection.json").read_text(encoding="utf-8"))
+            deck_cards = [str(c) for c in _cfg.get("current_deck", [])]
+        except (OSError, ValueError):
+            deck_cards = []
+    deck_allowed = deck_cards if len(deck_cards) == 8 else None
+    if deck_allowed:
+        print(f"[DECK PRIOR] колода из collection.json: {', '.join(deck_allowed)}")
+    hand_stab = HandStabilizer()
+    own_cycle = OwnCycleTracker(deck=deck_allowed, normalize=_slug)
+    anomaly = AnomalyDumper(ROOT / "ai_bot" / "logs" / "anomalies") if args.dump_anomalies == "on" else None
+    tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
     vel_tracker = UnitVelocityTracker()
-    tower_est = TowerEstimator()
+    tower_est = TowerEstimator(missing_sec=args.tower_missing_sec or None, monotonic=args.tower_monotonic == "on")
+    elixir_filter = ElixirFilter() if args.elixir_filter == "on" else None
     if args.policy == "neural":
         print(f"Загрузка нейросети: {args.checkpoint}")
         policy = NeuralPolicy(
@@ -133,12 +188,41 @@ def main() -> None:
         )
     elif args.policy == "universal":
         print(f"Активирована универсальная политика {UNIVERSAL_VERSION} (любая колода + OpponentTracker)")
-        policy = UniversalPolicy()
+        u_params = UniversalParams.load(args.params) if args.params else UniversalParams()
+        u_deck = None
+        if args.deck_from_collection == "on":
+            _col = json.loads((ROOT / "ai_bot" / "configs" / "collection.json").read_text(encoding="utf-8"))
+            u_deck = [str(c) for c in _col.get("current_deck", [])]
+            if len(u_deck) != 8:
+                print(f"[DECK] в current_deck не 8 карт ({len(u_deck)}), колода не передана")
+                u_deck = None
+        policy = UniversalPolicy(params=u_params, deck=u_deck, score_aware=args.score_aware == "on")
+        print(f"[PARAMS] hash={u_params.digest()}")
     elif args.policy == "tactical":
         print("Активирована гибридная самообучающаяся политика SmartTacticalPolicy + OnlineNeural")
         policy = SmartTacticalPolicy()
     else:
         policy = RuleBasedPolicy()
+
+    is_universal = args.policy == "universal"
+    params_hash = policy.params.digest() if is_universal else None
+    attack_cd = defense_cd = args.cooldown
+    if is_universal:
+        if policy.params.cooldown_attack is not None:
+            attack_cd = policy.params.cooldown_attack
+        defense_cd = attack_cd
+        if policy.params.cooldown_defense is not None:
+            defense_cd = policy.params.cooldown_defense
+        if args.defense_cooldown is not None:
+            defense_cd = args.defense_cooldown
+    elif args.params or args.defense_cooldown is not None or args.deck_from_collection == "on":
+        print("[WARN] --params, --defense-cooldown и --deck-from-collection действуют только для universal")
+
+    verifier = None
+    if args.verify_plays == "on":
+        verifier = PlayVerifier()
+        # очередь нужна, только если следующая карта может уйти раньше проверки предыдущей
+        verifier.use_queue = min(attack_cd, defense_cd) <= verifier.check_after_sec
 
     move_eval = MoveEvaluator()
     deck_mem = DeckMemory(ROOT / "ai_bot" / "models" / "deck_stats.json")
@@ -177,7 +261,10 @@ def main() -> None:
                     "meta": {
                         "policy": args.policy,
                         "policy_version": p_ver,
-                        "tactical_params": getattr(policy, "params", None),
+                        "tactical_params": None if is_universal else getattr(policy, "params", None),
+                        "params_hash": params_hash,
+                        "params": asdict(policy.params) if is_universal else None,
+                        "cooldowns": {"attack": attack_cd, "defense": defense_cd},
                         "adapt_enabled": _tac.ADAPT_PARAMS_ENABLED,
                         "learned_bonus_scale": _tac.LEARNED_BONUS_SCALE,
                         "online_override": _tac.ONLINE_OVERRIDE_ENABLED,
@@ -214,10 +301,16 @@ def main() -> None:
             return bool(shared["paused"] or shared["dry_run"])
 
     def _on_battle_finished(won: bool) -> None:
+        if verifier is not None:
+            print(f"[VERIFY] розыгрыши за сессию: ok={verifier.ok} failed={verifier.failed} unknown={verifier.unknown}")
         if log_file is not None:
-            log_file.write(json.dumps({"battle_result": {"won": won, "ts": time.time()}}, ensure_ascii=False) + "\n")
+            log_file.write(json.dumps({"battle_result": {"won": won, "ts": time.time(), "params_hash": params_hash, **menu_auto.last_result,
+                                                         "policy_version": UNIVERSAL_VERSION if is_universal else args.policy}}, ensure_ascii=False) + "\n")
             log_file.flush()
         scores = move_eval.flush_battle(time.perf_counter())
+        if args.strict_result == "on" and menu_auto.last_result.get("uncertain"):
+            online_learner.discard_battle()
+            return
         deck_h = deck_mem.finish_battle(won)
         online_learner.finish_battle_async(won, move_scores=scores, deck_hash=deck_h)
         if hasattr(policy, "adapt_after_battle"):
@@ -233,6 +326,7 @@ def main() -> None:
 
     def ai_worker(bridge: TabletBridge) -> None:
         last_action_ts = 0.0
+        last_frame_ts = -1.0
         was_in_battle = False
         battle_start_ts = 0.0
         last_seen_battle_ts = 0.0
@@ -245,7 +339,13 @@ def main() -> None:
                 time.sleep(0.35)
                 continue
 
-            frame, ts = bridge.get_frame(copy=True)
+            # Декодер публикует новый массив на каждый кадр. Потребители здесь только читают его.
+            frame, ts = bridge.get_frame(copy=False)
+            if ts <= last_frame_ts:
+                # После остановки видеопотока старый кадр не должен обновлять трекеры или давать ходы.
+                stop_event.wait(0.05)
+                continue
+            last_frame_ts = ts
             # Если мы явно в лобби или на экране OK — не тратим GPU на 2xYOLO
             is_end_or_lobby = (menu_auto is not None) and (
                 menu_auto.is_post_battle_ok(frame) or menu_auto.is_lobby(frame)
@@ -259,27 +359,41 @@ def main() -> None:
                 infer_ms = (time.perf_counter() - t0) * 1000.0
 
             elixir = read_ally_elixir(frame, cal)
-            hand = hand_rec.recognize(frame, cal)
+            frame_verdict = None
+            raw_hand = hand_rec.recognize(frame, cal, allowed=deck_allowed)
             if is_end_or_lobby:
                 raw_battle = False
                 in_battle = False
             else:
-                raw_battle = is_in_battle(units, elixir, hand)
+                raw_battle = is_in_battle(units, elixir, raw_hand)
                 if raw_battle:
                     last_seen_battle_ts = ts
                 # Гистерезис 2.5с: не сбрасываем бой из-за случайного кадра без башни
-                in_battle = raw_battle or (was_in_battle and (ts - last_seen_battle_ts < 2.5))
+                in_battle = raw_battle or (was_in_battle and (ts - last_seen_battle_ts < 6.0))
 
             if in_battle and not was_in_battle:
                 tracker.reset()
                 vel_tracker.reset()
                 tower_est.reset()
+                if elixir_filter is not None:
+                    elixir_filter.reset()
                 move_eval.reset_battle()
                 online_learner.reset_battle()
                 pending_plays.clear()
+                hand_stab.reset()
+                own_cycle.reset()
+                if verifier is not None:
+                    verifier.pending = None
+                if anomaly is not None:
+                    anomaly.reset()
                 battle_start_ts = ts
+                if battle_clock is not None:
+                    battle_clock.reset()
                 print("[STATE] Обнаружен активный бой — трекеры сброшены.")
             was_in_battle = in_battle
+            # В бою политика видит стабилизированную руку (голосование 2 из 3 + удержание), вне боя — сырую
+            hand = hand_stab.update(raw_hand, ts) if in_battle else raw_hand
+            next_card = own_cycle.update(hand) if in_battle else None
 
             if in_battle:
                 vel_tracker.update(ts, units)
@@ -292,6 +406,11 @@ def main() -> None:
                 elixir_rate = 2
             else:
                 elixir_rate = 3
+            overtime = False
+            clock = battle_clock.update(frame, ts) if battle_clock is not None and in_battle else None
+            if clock is not None:
+                time_left_sec, overtime, elapsed_battle = clock
+                elixir_rate = elixir_rate_for(elapsed_battle)
 
             # Добавляем ещё не появившихся (в анимации деплоя) своих юнитов в состояние,
             # чтобы нейросеть знала о задержке появления и не дублировала постановку
@@ -299,17 +418,25 @@ def main() -> None:
             pending_plays[:] = [(exp, u) for exp, u in pending_plays if exp > now_perf]
             all_units = list(units) + [u for _, u in pending_plays]
 
-            towers = tower_est.update(frame, units, raw_boxes) if in_battle else TowerState()
+            towers = tower_est.update(frame, units, raw_boxes, now=time.perf_counter()) if in_battle else TowerState()
             if in_battle and elapsed_battle > 10.0 and menu_auto is not None:
                 menu_auto.mark_battle_active(towers)
             opp = tracker.update(ts, units, elixir_rate=elixir_rate) if in_battle else OpponentEstimate()
 
+            # elixir остаётся сырым (верификатор, аномалии), политика видит state_elixir
+            state_elixir = elixir
+            if elixir_filter is not None and in_battle:
+                state_elixir = round(elixir_filter.update(elixir, time.perf_counter(), elixir_rate), 2)
+
             state = CanonicalState(
                 timestamp=ts,
                 time_left_sec=time_left_sec,
+                overtime=overtime,
+                battle_elapsed_sec=round(elapsed_battle, 2),
                 elixir_rate=elixir_rate,
-                ally_elixir=elixir,
+                ally_elixir=state_elixir,
                 hand=hand,
+                next_card=next_card,
                 towers=towers,
                 units=all_units,
                 opponent=opp,
@@ -320,21 +447,55 @@ def main() -> None:
                 is_paused = shared["paused"]
                 is_auto_menu = shared["auto_menu"]
 
+            if verifier is not None and in_battle and not is_paused and verifier.pending is not None:
+                pend = verifier.pending
+                raw_slot_card = raw_hand[pend.slot] if pend.slot < len(raw_hand) else None
+                verdict = verifier.check(time.perf_counter(), elixir, raw_slot_card)
+                if verdict is not None:
+                    frame_verdict = {"card": pend.card, "verdict": verdict}
+                if verdict == "ok" and elixir_filter is not None:
+                    elixir_filter.on_play(pend.cost, pend.ts)
+                    state_elixir = state.ally_elixir = round(elixir_filter.value, 2)
+                if verdict == "retry" and not is_dry:
+                    print(f"[VERIFY] {pend.card}: эликсир не упал и карта в слоте -> повторяю тап один раз")
+                    bridge.play_card(slot=pend.slot, tile_x=pend.x, tile_y=pend.y, mode=args.play_mode)
+                    hand_stab.notify_played(pend.slot, time.perf_counter())
+                    last_action_ts = time.perf_counter()
+                    if elixir_filter is not None:
+                        elixir_filter.expect_play(pend.cost, pend.ts)
+                elif verdict == "failed":
+                    print(f"[VERIFY] {pend.card}: розыгрыш не прошёл даже после повтора")
+                    hand_stab.unblock(pend.slot)
+                elif verdict == "unknown":
+                    hand_stab.unblock(pend.slot)
+
             if in_battle and not is_paused:
                 move_eval.update(state)
 
             action = Action(slot=None)
+            guard_flag = False
             cur_move_id: int | None = None
+            decision_ms = None
+            frame_to_decision_ms = None
             now = time.perf_counter()
             if not in_battle and not is_paused and not is_dry:
                 if online_learner.is_training():
                     online_learner.wait_until_idle(timeout=15.0)
                 menu_auto.step_outside_battle(bridge, frame, do_rewards_and_upgrade=is_auto_menu)
-            elif in_battle and not is_paused and (now - last_action_ts >= args.cooldown):
+            elif in_battle and not is_paused and (now - last_action_ts >= min(attack_cd, defense_cd)):
                 deck_mem.observe_hand(state.hand)
                 if deck_mem.current_hash and deck_mem.current_hash != online_learner.deck_hash:
                     online_learner.switch_deck(deck_mem.current_hash)
+                decision_start = time.perf_counter()
                 action = policy.select_action(state)
+                decision_end = time.perf_counter()
+                decision_ms = round((decision_end - decision_start) * 1000.0, 1)
+                frame_to_decision_ms = round((decision_end - ts) * 1000.0, 1)
+                if action.slot is not None and now - last_action_ts < cooldown_for(
+                        getattr(policy, "last_role", "general"), attack_cd, defense_cd):
+                    action = Action(slot=None)
+                _raw_a = getattr(policy, "last_raw_action", action)
+                guard_flag = bool(getattr(policy, "last_sanitized_changed", False)) and _raw_a.slot is not None
                 if action.slot is not None:
                     card_name = state.hand[action.slot]
                     deck_mem.record_play(card_name)
@@ -351,6 +512,23 @@ def main() -> None:
                             tile_y=action.tile_y,
                             mode=args.play_mode,
                         )
+                        hand_stab.notify_played(action.slot, time.perf_counter())
+                        tap_ts = time.perf_counter()
+                        if verifier is not None:
+                            verifier.register(
+                                PendingPlay(
+                                    ts=tap_ts,
+                                    slot=action.slot,
+                                    card=card_name,
+                                    cost=float(get_card_cost(card_name)),
+                                    elixir_before=elixir,
+                                    rate=elixir_rate,
+                                    x=action.tile_x,
+                                    y=action.tile_y,
+                                )
+                            )
+                        if elixir_filter is not None:
+                            elixir_filter.expect_play(float(get_card_cost(card_name)), tap_ts)
                         deploy_sec = CARD_DEPLOY_SEC.get(card_name.lower(), DEFAULT_DEPLOY_SEC)
                         pending_plays.append(
                             (
@@ -378,17 +556,42 @@ def main() -> None:
                     json.dumps(
                         {
                             "state": asdict(state),
+                            "elixir_raw": elixir,
+                            "raw_hand": raw_hand,
+                            "role": getattr(policy, "last_role", None),
+                            "verify": frame_verdict,
+                            "thermal": {"zone": thermal.zone, "gpu": thermal.temps.gpu, "cpu": thermal.temps.cpu},
+                            "game_mode": getattr(policy, "last_mode", None),
+                            "opp_events": tracker.events[:],
                             "action": asdict(action),
                             "raw_action": asdict(raw_act),
                             "guard_modified": bool(getattr(policy, "last_sanitized_changed", False)),
                             "value_est": getattr(policy, "last_value", None),
                             "confidence": getattr(policy, "last_confidence", None),
                             "infer_ms": round(infer_ms, 1),
+                            "decision_ms": decision_ms,
+                            "frame_to_decision_ms": frame_to_decision_ms,
                             "pending_count": len(pending_plays),
                         },
                         ensure_ascii=False,
                     )
                     + "\n"
+                )
+
+            tracker.events.clear()
+
+            if anomaly is not None and not is_paused:
+                anomaly.observe(
+                    ts,
+                    frame,
+                    hand,
+                    elixir,
+                    asdict(towers) if in_battle else None,
+                    elixir_rate=elixir_rate,
+                    guard_modified=guard_flag,
+                    in_battle=in_battle,
+                    extra={"raw_hand": raw_hand, "hand": hand, "next_card": next_card, "elixir": elixir,
+                           "opp_elixir": opp.elixir, "time_left": round(time_left_sec, 1)},
                 )
 
             val_est = getattr(policy, "last_value", None)
@@ -417,7 +620,7 @@ def main() -> None:
             time.sleep(base_sleep + extra)
 
     try:
-        with TabletBridge(max_size=1000, max_fps=30, calibration_path=args.calibration) as bridge:
+        with TabletBridge(max_size=1000, max_fps=max(1, args.stream_fps), calibration_path=args.calibration) as bridge:
             print(f"Бот подключён к {bridge.device.serial} | policy={args.policy} | режим={'DRY-RUN' if args.dry_run else 'LIVE'}")
             print("Горячие клавиши в окне: [P] пауза, [D] dry/live, [G] сетка 18x32, [Q] выход.")
 
@@ -517,7 +720,7 @@ def main() -> None:
                             except OSError:
                                 ext_cmd = None
 
-                    key = cv2.waitKey(16) & 0xFF
+                    key = cv2.waitKey(max(1, 1000 // max(1, args.ui_fps))) & 0xFF
                     click_act = ui_click["action"]
                     ui_click["action"] = None
                     if key == ord("q") or click_act == "quit" or ext_cmd == "quit":

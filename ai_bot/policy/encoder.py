@@ -233,6 +233,15 @@ def encode_state(
     return spatial, global_vec, mask
 
 
+def encode_action_id(action: Action) -> int:
+    """Канонический индекс клетки, содержащей точку розыгрыша."""
+    if action.slot is None or not 0 <= action.slot < 4:
+        return 0
+    tx = max(0, min(ARENA_WIDTH_TILES - 1, int(action.tile_x)))
+    ty = max(0, min(ARENA_HEIGHT_TILES - 1, int(action.tile_y)))
+    return 1 + (action.slot * ARENA_HEIGHT_TILES + ty) * ARENA_WIDTH_TILES + tx
+
+
 def decode_action_id(action_id: int) -> Action:
     """Переводит индекс [0..2304] в канонический Action (slot, tile_x, tile_y)."""
     if action_id <= 0:

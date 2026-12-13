@@ -78,11 +78,15 @@ def sample_balanced_deck(
     return None
 
 
-def sample_decks(names: Iterable[str], n: int, seed: int, info: InfoFn = card) -> list[tuple[str, ...]]:
+def sample_decks(
+    names: Iterable[str], n: int, seed: int, info: InfoFn = card, *,
+    exclude: Iterable[tuple[str, ...]] = (),
+    archetype_filter: str | None = None,
+) -> list[tuple[str, ...]]:
     rnd = random.Random(seed)
     pool = list(names)
     out: list[tuple[str, ...]] = []
-    seen: set[frozenset[str]] = set()
+    seen = {frozenset(deck) for deck in exclude}
     guard = 0
     while len(out) < n and guard < n * 20:
         guard += 1
@@ -93,5 +97,7 @@ def sample_decks(names: Iterable[str], n: int, seed: int, info: InfoFn = card) -
         if key in seen:
             continue
         seen.add(key)
+        if archetype_filter is not None and archetype([info(name) for name in d]) != archetype_filter:
+            continue
         out.append(d)
     return out

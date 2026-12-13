@@ -50,6 +50,7 @@ class UnitVelocityTracker:
                             vy=hu.vy,
                             hp_ratio=hu.hp_ratio,
                             confidence=round(hu.confidence * 0.85, 3),
+                            is_ghost=True,
                         )
                     )
                     alive_held.append((exp_ts, hu, st))

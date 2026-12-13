@@ -12,7 +12,7 @@ import numpy as np
 import royalegym
 import torch
 
-from ai_bot.policy.encoder import NUM_ACTIONS, encode_state
+from ai_bot.policy.encoder import NUM_ACTIONS, encode_action_id, encode_state
 from ai_bot.policy.network import ClashActorCritic
 from ai_bot.training.deck_gen import sample_decks
 from ai_bot.state.schema import (
@@ -44,7 +44,7 @@ DECK_POOL: list[tuple[str, ...]] = [
 DEFAULT_TWINK_PROB = 0.20
 ANY_DECK_COUNT = 160
 HOLDOUT_DECK_COUNT = 48
-HOLDOUT_SEED = 987_654  # колоды для оценки не пересекаются с обучающими (другой seed генератора)
+HOLDOUT_SEED = 987_654
 
 COLLECTION_PATH = Path(__file__).resolve().parents[1] / "configs" / "collection.json"
 SPELL_NAMES = {"Fireball", "Arrows", "Zap", "Log", "Snowball", "Rocket", "Lightning", "Poison", "Giant Snowball", "Freeze", "Tornado", "Earthquake", "Barbarian Barrel", "Royal Delivery"}
@@ -93,6 +93,8 @@ def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 
     troops = [c for c in unlocked if c not in SPELL_NAMES]
     for _ in range(n_random if len(troops) >= 6 else 0):
         k = min(len(spells), rnd.choice((1, 2, 2)))
+        if len(troops) < 8 - k:
+            continue
         deck = rnd.sample(spells, k) + rnd.sample(troops, 8 - k)
         decks.append(tuple(deck))
 
@@ -132,6 +134,7 @@ def build_deck_curriculum(
     engine: royalegym.RustEngine,
     twink_prob: float | None = None,
     holdout: bool = False,
+    holdout_archetype: str | None = None,
 ) -> royalegym.DeckCurriculumStateMutator | None:
     """Строит DeckCurriculumStateMutator, фильтруя только колоды, чьи карты есть в текущем RustEngine.
 
@@ -144,18 +147,22 @@ def build_deck_curriculum(
     def _valid(deck: tuple[str, ...]) -> bool:
         return len(set(deck)) == 8 and all(name in valid_names for name in deck)
 
-    if holdout:
-        pool = [d for d in sample_decks(_engine_card_names(valid_names), HOLDOUT_DECK_COUNT, HOLDOUT_SEED) if _valid(d)]
-        if not pool:
-            return None
-        return royalegym.DeckCurriculumStateMutator(deck=pool[0], pool=pool, p=0.0, mirror_p=0.0, seat="blue")
-
     if twink_prob is None:
         twink_prob = DEFAULT_TWINK_PROB
     current, col_decks = _collection_decks(valid_names)
     legacy = [tuple(to_engine_name(c, valid_names) for c in d) for d in DECK_POOL]
     any_decks = sample_decks(_engine_card_names(valid_names), ANY_DECK_COUNT, seed=1)
     valid_pool = [d for d in legacy + col_decks + any_decks if _valid(d)]
+    if holdout:
+        exclude = [*valid_pool, current] if current else valid_pool
+        pool = sample_decks(
+            _engine_card_names(valid_names), HOLDOUT_DECK_COUNT, HOLDOUT_SEED, exclude=exclude,
+            archetype_filter=holdout_archetype,
+        )
+        if not pool:
+            raise ValueError("Не удалось собрать отложенные колоды RoyaleSim")
+        return royalegym.DeckCurriculumStateMutator(deck=pool[0], pool=pool, p=0.0, mirror_p=0.0)
+
     if not valid_pool:
         return None
     if current and _valid(current):
@@ -173,6 +180,15 @@ def build_deck_curriculum(
     )
 
 
+def canonical_action_to_sim(action_id: int) -> int:
+    """Разворачивает строку Y для TileActionParser, сохраняя слот и X."""
+    if action_id <= 0:
+        return 0
+    slot, tile = divmod(action_id - 1, ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES)
+    ty, tx = divmod(tile, ARENA_WIDTH_TILES)
+    return 1 + (slot * ARENA_HEIGHT_TILES + ARENA_HEIGHT_TILES - 1 - ty) * ARENA_WIDTH_TILES + tx
+
+
 def battle_state_to_canonical_for_team(
     st,
     id_to_name: dict[int, str],
@@ -182,7 +198,7 @@ def battle_state_to_canonical_for_team(
 ) -> CanonicalState:
     """
     Переводит BattleState из RoyaleSim в CanonicalState от лица указанной команды (team=0 blue, team=1 red).
-    Для team=1 (red) координаты Y отзеркаливаются, чтобы «мы» всегда были снизу (y=17..32), а враг сверху (y=0..15).
+    Для team=1 (red) поле поворачивается на 180°, чтобы свои башни были снизу.
     """
     p_ally = st.players[team]
     p_enemy = st.players[1 - team]
@@ -195,8 +211,9 @@ def battle_state_to_canonical_for_team(
         ally_left=_ratio(p_ally.tower_hp[1], p_ally.tower_max_hp[1]),
         ally_right=_ratio(p_ally.tower_hp[2], p_ally.tower_max_hp[2]),
         enemy_king=_ratio(p_enemy.tower_hp[0], p_enemy.tower_max_hp[0]),
-        enemy_left=_ratio(p_enemy.tower_hp[1], p_enemy.tower_max_hp[1]),
-        enemy_right=_ratio(p_enemy.tower_hp[2], p_enemy.tower_max_hp[2]),
+        # TowerSlot задаётся со стороны владельца. С нашей стороны левый фланг врага — его правый.
+        enemy_left=_ratio(p_enemy.tower_hp[2], p_enemy.tower_max_hp[2]),
+        enemy_right=_ratio(p_enemy.tower_hp[1], p_enemy.tower_max_hp[1]),
     )
 
     units: list[UnitEntity] = []
@@ -224,16 +241,17 @@ def battle_state_to_canonical_for_team(
 
     hand_names = [id_to_name.get(cid, "unknown") for cid in p_ally.hand[:4]]
     next_name = id_to_name.get(p_ally.next_card, None)
-    rem_ticks = max(0, st.regular_ticks - st.tick)
-    time_left_sec = rem_ticks * (st.tick_ms / 1000.0)
+    phase_end = st.regular_ticks + (st.overtime_ticks if st.overtime else 0)
+    tick_seconds = st.tick_ms / 1000.0
+    elapsed = st.tick * tick_seconds
 
     opp_elx = p_enemy.elixir_milli / 1000.0
     if domain_randomization and rng is not None:
         opp_elx = float(np.clip(opp_elx + rng.normal(0.0, 0.6), 0.0, 10.0))
 
     return CanonicalState(
-        timestamp=st.tick * (st.tick_ms / 1000.0),
-        time_left_sec=time_left_sec,
+        timestamp=elapsed,
+        time_left_sec=max(0, phase_end - st.tick) * tick_seconds,
         elixir_rate=max(1, int(round(st.elixir_rate))),
         ally_elixir=p_ally.elixir_milli / 1000.0,
         hand=hand_names,
@@ -241,6 +259,8 @@ def battle_state_to_canonical_for_team(
         towers=towers,
         units=units,
         opponent=OpponentEstimate(elixir=opp_elx),
+        overtime=st.overtime,
+        battle_elapsed_sec=elapsed,
     )
 
 
@@ -302,18 +322,7 @@ def make_selfplay_opponent(
                 torch.from_numpy(can_mask).unsqueeze(0).to(device),
                 deterministic=False,
             )
-        can_act = int(act_t.item())
-        if can_act <= 0:
-            return 0
-        # Переводим обратно в индекс TileActionParser (y_sim = 31 - y_can)
-        idx = can_act - 1
-        plane = ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES
-        slot = idx // plane
-        rem = idx % plane
-        ty_can = rem // ARENA_WIDTH_TILES
-        tx = rem % ARENA_WIDTH_TILES
-        ty_sim = (ARENA_HEIGHT_TILES - 1) - ty_can
-        return 1 + slot * plane + ty_sim * ARENA_WIDTH_TILES + tx
+        return canonical_action_to_sim(int(act_t.item()))
 
     return royalegym.CallableOpponent(_fn)
 
@@ -322,21 +331,16 @@ def make_policy_opponent(
     engine: royalegym.RustEngine,
     id_to_name: dict[int, str],
     policy,
+    *,
+    team: int = 1,
 ) -> royalegym.CallableOpponent:
-    """Создаёт соперника (team=1, red), управляемого любой Policy (SmartTacticalPolicy / UniversalPolicy)."""
+    """Подключает тактическую политику к указанной стороне RoyaleSim."""
 
     def _fn(obs: dict, mask: np.ndarray) -> int:
         st = engine.state()
-        can = battle_state_to_canonical_for_team(st, id_to_name, team=1)
-        act = policy.select_action(can)
-        if act.slot is None:
-            return 0
-        tx = max(0, min(ARENA_WIDTH_TILES - 1, int(round(act.tile_x))))
-        ty_can = max(0, min(ARENA_HEIGHT_TILES - 1, int(round(act.tile_y))))
-        ty_sim = (ARENA_HEIGHT_TILES - 1) - ty_can
-        plane = ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES
-        sim_aid = 1 + int(act.slot) * plane + ty_sim * ARENA_WIDTH_TILES + tx
-        if mask is not None and sim_aid < len(mask) and not mask[sim_aid]:
+        can = battle_state_to_canonical_for_team(st, id_to_name, team=team)
+        sim_aid = canonical_action_to_sim(encode_action_id(policy.select_action(can)))
+        if mask is not None and not mask[sim_aid]:
             return 0
         return sim_aid
 

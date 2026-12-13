@@ -12,22 +12,9 @@ from ai_bot.training.selfplay import (
     SelfPlayPool,
     battle_state_to_canonical_for_team,
     build_deck_curriculum,
+    canonical_action_to_sim,
     make_selfplay_opponent,
 )
-
-
-def _canonical_action_to_sim(action_id: int) -> int:
-    """Переводит канонический action_id (y=0 верх, y=31 низ) в индекс TileActionParser RoyaleSim (y=0 низ)."""
-    if action_id <= 0:
-        return 0
-    idx = action_id - 1
-    plane = ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES
-    slot = idx // plane
-    rem = idx % plane
-    ty_can = rem // ARENA_WIDTH_TILES
-    tx = rem % ARENA_WIDTH_TILES
-    ty_sim = (ARENA_HEIGHT_TILES - 1) - ty_can
-    return 1 + slot * plane + ty_sim * ARENA_WIDTH_TILES + tx
 
 
 class SimToRealEnv(gym.Env):
@@ -139,7 +126,7 @@ class SimToRealEnv(gym.Env):
         return self._encode_current(sim_obs), info
 
     def step(self, action: int):
-        sim_action = _canonical_action_to_sim(int(action))
+        sim_action = canonical_action_to_sim(int(action))
         sim_obs, reward, terminated, truncated, info = self._base_env.step(sim_action)
         return self._encode_current(sim_obs), float(reward), bool(terminated), bool(truncated), info
 

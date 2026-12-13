@@ -8,7 +8,9 @@ import torch
 
 from ai_bot.policy.base import NON_UNIT_CLASSES, Policy, get_card_cost, sanitize_action
 from ai_bot.policy.encoder import decode_action_id, encode_state
+from ai_bot.policy.encoder_v2 import decode_action_v2, encode_state_v2
 from ai_bot.policy.network import ClashActorCritic
+from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2
 from ai_bot.policy.guards import naked_tank_slots
 from ai_bot.policy.sampling import factored_pick
 from ai_bot.policy.roles import AIR, ANTI_TANK_THREAT, DEF_BUILDING, FRAGILE_SHOOTER, HEAVY, SUPPORT, WINCON
@@ -37,10 +39,16 @@ class NeuralPolicy(Policy):
         self.tank_guard_elixir = tank_guard_elixir  # 0 = выкл.; иначе не ставить «голый» Giant ниже этого эликсира
 
         ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
-        hidden = int(ckpt.get("hidden", 64))
-        self.model = ClashActorCritic(hidden=hidden).to(self.device)
-        self.model.load_state_dict(ckpt["model_state_dict"])
-        self.model.eval()
+        self.arch = str(ckpt.get("arch", "v1"))
+        if self.arch == "v2":
+            self.model: ClashActorCritic | UniversalClashNet = build_model_v2(ckpt.get("model_config") or ckpt).to(self.device)
+            self.model.load_state_dict(ckpt["model_state_dict"])
+            self.model.eval()
+        else:
+            hidden = int(ckpt.get("hidden", 64))
+            self.model = ClashActorCritic(hidden=hidden).to(self.device)
+            self.model.load_state_dict(ckpt["model_state_dict"])
+            self.model.eval()
         self.last_value: float = 0.0
         self.last_confidence: float = 0.0
         self.last_raw_action: Action = Action(slot=None)
@@ -48,7 +56,36 @@ class NeuralPolicy(Policy):
         self.deck_memory = None  # DeckMemory: бонус на исследование ещё не сыгранных карт колоды
 
     @torch.inference_mode()
+    def _select_action_v2(self, state: CanonicalState) -> Action:
+        obs_np = encode_state_v2(state)
+        if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():
+            obs_np["slot_mask"][0] = False
+        obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs_np.items()}
+        pos_temp = self.tile_temperature if self.tile_temperature is not None else self.temperature
+        card_act, pos_act, _, value = self.model.act(
+            obs_t,
+            deterministic=self.deterministic,
+            temperature=max(0.1, self.temperature),
+            pos_temperature=max(0.05, pos_temp),
+        )
+        c_id = int(card_act.item())
+        p_id = int(pos_act.item())
+        self.last_value = float(value.item())
+        self.last_confidence = 1.0
+        raw_action = decode_action_v2(c_id, p_id)
+        final_action = sanitize_action(raw_action, state)
+        self.last_raw_action = raw_action
+        self.last_sanitized_changed = (
+            raw_action.slot != final_action.slot
+            or abs(raw_action.tile_x - final_action.tile_x) > 0.2
+            or abs(raw_action.tile_y - final_action.tile_y) > 0.2
+        )
+        return final_action
+
+    @torch.inference_mode()
     def select_action(self, state: CanonicalState) -> Action:
+        if self.arch == "v2":
+            return self._select_action_v2(state)
         spatial, global_vec, mask = encode_state(state)
         # Не даём эликсиру сгорать на 10: при >= 9.0 принудительно запрещаем WAIT, если есть доступная карта
         if state.ally_elixir >= 9.0 and mask[1:].any():

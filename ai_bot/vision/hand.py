@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import cv2
@@ -13,8 +14,15 @@ from ai_bot.bridge.calibration import TabletCalibration
 class HandRecognizer:
     """Распознаёт 4 карты в руке по базе всех официальных карт + локальным шаблонам с планшета."""
 
-    def __init__(self, templates_dir: str | Path | None = None, crop_size: tuple[int, int] = (48, 54)) -> None:
+    def __init__(
+        self,
+        templates_dir: str | Path | None = None,
+        crop_size: tuple[int, int] = (48, 54),
+        normalize: Callable[[str], str] | None = None,
+    ) -> None:
         self.crop_size = crop_size
+        self._norm = normalize or (lambda s: s.lower())
+        self._norm_names: list[str] = []
         self.templates: dict[str, np.ndarray] = {}
         self._names: list[str] = []
         self._matrix: np.ndarray | None = None  # (N_cards, D) нормированные векторы
@@ -47,48 +55,106 @@ class HandRecognizer:
                     self.templates[path.stem] = self._prep_vec(img)
 
         self._names = list(self.templates.keys())
+        self._norm_names = [self._norm(n) for n in self._names]
         self._matrix = np.stack([self.templates[n] for n in self._names], axis=0) if self._names else None
 
-    def extract_slot_crops(self, frame: np.ndarray, cal: TabletCalibration) -> list[np.ndarray]:
+    def _slot_crop(
+        self, frame: np.ndarray, cal: TabletCalibration, slot: int, y_offset: float = 0.0,
+    ) -> np.ndarray:
         h, w = frame.shape[:2]
         half_w = int(round(w * 0.068))
         half_h = int(round(h * 0.048))
-        crops: list[np.ndarray] = []
-        for idx in range(len(cal.card_slots)):
-            cx, cy = cal.slot_to_pixels(idx, w, h)
-            x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
-            y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
-            crop = frame[y1:y2, x1:x2]
-            if crop.size == 0:
-                crops.append(np.zeros((self.crop_size[1], self.crop_size[0], 3), dtype=np.uint8))
-            else:
-                crops.append(cv2.resize(crop, self.crop_size))
-        return crops
+        cx, cy = cal.slot_to_pixels(slot, w, h)
+        cy += round(h * y_offset)
+        x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+        y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return np.zeros((self.crop_size[1], self.crop_size[0], 3), dtype=np.uint8)
+        return cv2.resize(crop, self.crop_size)
 
-    def recognize(self, frame: np.ndarray, cal: TabletCalibration, min_score: float = 0.36) -> list[str]:
+    def extract_slot_crops(self, frame: np.ndarray, cal: TabletCalibration) -> list[np.ndarray]:
+        return [self._slot_crop(frame, cal, slot) for slot in range(len(cal.card_slots))]
+
+    # Порог, ниже которого карту из колоды не принимаем, и условия «карта вне колоды» (смена колоды)
+    RESTRICTED_MIN_SCORE = 0.30
+    OUTSIDE_DECK_MIN_SCORE = 0.55
+    OUTSIDE_DECK_MARGIN = 0.15
+
+    def _allowed_mask(self, allowed: Collection[str]) -> np.ndarray:
+        wanted = {self._norm(a) for a in allowed}
+        return np.array([n in wanted for n in self._norm_names], dtype=bool)
+
+    def _lifted_card(
+        self, frame: np.ndarray, cal: TabletCalibration, slot: int, allowed: np.ndarray | None,
+    ) -> str:
+        # Выбранная карта приподнимается. Повторный поиск нужен только для слабого обычного совпадения.
+        crop = self._slot_crop(frame, cal, slot, y_offset=-0.018)
+        scores = self._prep_vec(crop) @ self._matrix.T
+        idx = int(scores.argmax())
+        second = np.partition(scores, -2)[-2] if scores.size >= 2 else -1.0
+        margin = self.OUTSIDE_DECK_MARGIN if allowed is not None and not allowed[idx] else 0.12
+        if scores[idx] >= 0.62 and scores[idx] - second >= margin:
+            return self._names[idx]
+        return "unknown"
+
+    def recognize(
+        self,
+        frame: np.ndarray,
+        cal: TabletCalibration,
+        min_score: float = 0.36,
+        allowed: Collection[str] | None = None,
+    ) -> list[str]:
+        """Распознаёт 4 слота. `allowed` — карты текущей колоды: сужает выбор со ~121 шаблона до 8.
+
+        Если лучший шаблон ВНЕ колоды заметно уверенней лучшего внутри (колоду сменили) — доверяем ему.
+        """
         crops = self.extract_slot_crops(frame, cal)
         if self._matrix is None:
             return [f"slot_{i}" for i in range(len(crops))]
 
         vecs = np.stack([self._prep_vec(c) for c in crops], axis=0)  # (4, D)
         scores = vecs @ self._matrix.T  # (4, N_cards) — мгновенная косинусная корреляция (NCC)
-        best_idx = scores.argmax(axis=1)
-        best_scores = scores[np.arange(len(crops)), best_idx]
+        mask = self._allowed_mask(allowed) if allowed else None
+        if mask is not None and not mask.any():
+            mask = None
+        masked = np.where(mask[None, :], scores, -1.0) if mask is not None else None
+
         result: list[str] = []
-        for row_i, (crop, idx, sc) in enumerate(zip(crops, best_idx, best_scores)):
+        for row_i, crop in enumerate(crops):
+            row = scores[row_i]
+            u_idx = int(row.argmax())
+            u_sc = float(row[u_idx])
+            idx, sc, pool = u_idx, u_sc, row
+            if masked is not None and not mask[u_idx]:
+                r_row = masked[row_i]
+                r_idx = int(r_row.argmax())
+                r_sc = float(r_row[r_idx])
+                outside_ok = u_sc >= self.OUTSIDE_DECK_MIN_SCORE and u_sc - r_sc >= self.OUTSIDE_DECK_MARGIN
+                if not outside_ok and r_sc >= self.RESTRICTED_MIN_SCORE:
+                    idx, sc, pool = r_idx, r_sc, r_row
+                    min_score_eff = self.RESTRICTED_MIN_SCORE
+                else:
+                    min_score_eff = min_score
+            else:
+                min_score_eff = min_score
+                if masked is not None:
+                    pool = masked[row_i]
+
             # Пустой тёмно-синий слот во время анимации прилёта карты имеет низкий контраст (std < 22)
             gray_std = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std())
-            sc_f = float(sc)
-            if gray_std < 22.0 or sc_f < min_score:
+            if gray_std < 22.0:
                 result.append("unknown")
-            elif sc_f < 0.45 and scores.shape[1] >= 2:
-                # Для карт из общей базы (card_templates_all) в сером виде скор ~0.36..0.45:
-                # принимаем, если есть уверенный отрыв от второго кандидата
-                part = np.partition(scores[row_i], -2)
-                if sc_f - float(part[-2]) >= 0.04:
-                    result.append(self._names[int(idx)])
+            elif sc < min_score_eff:
+                result.append(self._lifted_card(frame, cal, row_i, mask))
+            elif sc < 0.45 and pool.shape[0] >= 2:
+                # Серые (недоступные по эликсиру) карты дают скор ~0.36..0.45:
+                # принимаем, только если есть уверенный отрыв от второго кандидата
+                part = np.partition(pool, -2)
+                if sc - float(part[-2]) >= 0.04:
+                    result.append(self._names[idx])
                 else:
-                    result.append("unknown")
+                    result.append(self._lifted_card(frame, cal, row_i, mask))
             else:
-                result.append(self._names[int(idx)])
+                result.append(self._names[idx])
         return result

@@ -1,0 +1,411 @@
+"""UniversalClashNet (v2): Entity Transformer + Multi-Scale Spatial UNet + Card-Conditioned Factored Actor-Critic.
+
+Ключевые свойства:
+  1. Полное рецептивное поле по всей арене 32x18 (Self-Attention по сущностям + Multi-Scale UNet).
+  2. Эквивариантность к перестановке 4 слотов руки (единый CardEncoder и общая голова).
+  3. Обобщение на любую колоду из 143+ карт (24 стата из CardDB + ID-эмбеддинг с dropout).
+  4. Факторизованная политика: card_head (5: WAIT + 4 слота) -> pos_head(slot) (576 клеток).
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Categorical
+
+from ai_bot.policy.encoder_v2 import (
+    CARD_FEAT_DIM,
+    CARD_VOCAB_SIZE,
+    ENTITY_FEAT_DIM,
+    GLOBAL_DIM_V2,
+    HAND_FEAT_DIM_V2,
+    NUM_POSITIONS,
+    SPATIAL_CHANNELS_V2,
+)
+from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES
+
+
+class _ResBlock2d(nn.Module):
+    def __init__(self, channels: int, groups: int = 8) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.gn1 = nn.GroupNorm(groups, channels)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.gn2 = nn.GroupNorm(groups, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.gn1(self.conv1(x)))
+        h = self.gn2(self.conv2(h))
+        return F.silu(x + h)
+
+
+class _FiLMBlock2d(nn.Module):
+    """ResBlock с модуляцией глобальным контекстом (Feature-wise Linear Modulation)."""
+
+    def __init__(self, channels: int, cond_dim: int, groups: int = 8) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.gn1 = nn.GroupNorm(groups, channels)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.gn2 = nn.GroupNorm(groups, channels)
+        self.film = nn.Linear(cond_dim, channels * 2)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        gamma, beta = self.film(cond).chunk(2, dim=-1)
+        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
+        beta = beta.unsqueeze(-1).unsqueeze(-1)
+        h = F.silu(self.gn1(self.conv1(x)) * (1.0 + gamma) + beta)
+        h = self.gn2(self.conv2(h))
+        return F.silu(x + h)
+
+
+class UniversalClashNet(nn.Module):
+    """Универсальная нейросеть v2 для игры на любой колоде и арене."""
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        n_heads: int = 4,
+        n_layers: int = 3,
+        spatial_channels: int = 96,
+        id_dropout: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_layers = n_layers
+        self.spatial_channels = spatial_channels
+        self.id_dropout = id_dropout
+
+        # Общий эмбеддинг ID карт (с dropout при обучении для опоры на числовые статы)
+        self.card_id_emb = nn.Embedding(CARD_VOCAB_SIZE, d_model, padding_idx=0)
+        nn.init.normal_(self.card_id_emb.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.card_id_emb.weight[0].zero_()
+
+        # Проекции токенов в общее пространство d_model
+        self.global_proj = nn.Sequential(
+            nn.Linear(GLOBAL_DIM_V2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.hand_proj = nn.Sequential(
+            nn.Linear(HAND_FEAT_DIM_V2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.entity_proj = nn.Sequential(
+            nn.Linear(ENTITY_FEAT_DIM, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+
+        # Типы токенов: 0=global, 1=hand_slot (общий для всех 4!), 2=next_card, 3=entity
+        self.token_type_emb = nn.Embedding(4, d_model)
+
+        # Entity + Hand + Global Transformer (46 токенов)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 4,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=n_layers, enable_nested_tensor=False)
+        self.post_norm = nn.LayerNorm(d_model)
+
+        # Предвычисленная координатная сетка (CoordConv): 2 канала (y, x) в [-1, 1]
+        ys = torch.linspace(-1.0, 1.0, ARENA_HEIGHT_TILES).view(1, 1, ARENA_HEIGHT_TILES, 1).expand(1, 1, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+        xs = torch.linspace(-1.0, 1.0, ARENA_WIDTH_TILES).view(1, 1, 1, ARENA_WIDTH_TILES).expand(1, 1, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+        self.register_buffer("coord_grid", torch.cat([ys, xs], dim=1), persistent=False)
+
+        # Multi-Scale Spatial UNet-lite: 32x18 -> 16x9 -> 8x5 -> 16x9 -> 32x18
+        c = spatial_channels
+        c_mid = min(c + 32, 160)
+        self.sp_stem = nn.Sequential(
+            nn.Conv2d(SPATIAL_CHANNELS_V2 + 2, c, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, c),
+            nn.SiLU(),
+            _ResBlock2d(c),
+        )
+        self.down1 = nn.Sequential(
+            nn.Conv2d(c, c_mid, kernel_size=3, stride=2, padding=1, bias=False),  # 16x9
+            nn.GroupNorm(8, c_mid),
+            nn.SiLU(),
+            _ResBlock2d(c_mid),
+        )
+        self.down2 = nn.Sequential(
+            nn.Conv2d(c_mid, c_mid, kernel_size=3, stride=2, padding=1, bias=False),  # 8x5
+            nn.GroupNorm(8, c_mid),
+            nn.SiLU(),
+        )
+        self.bottleneck = _FiLMBlock2d(c_mid, d_model)
+        self.up1_merge = nn.Sequential(
+            nn.Conv2d(c_mid * 2, c, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, c),
+            nn.SiLU(),
+        )
+        self.up2_merge = nn.Sequential(
+            nn.Conv2d(c * 2, c, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, c),
+            nn.SiLU(),
+            _FiLMBlock2d(c, d_model),
+        )
+
+        # Сводка пространственной карты для головы карт и Value
+        self.sp_pool_proj = nn.Sequential(
+            nn.Linear(c * 2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+
+        # Голова выбора карты: WAIT (из global + sp_pool) + 4 слота (общий вес -> эквивариантность!)
+        self.wait_head = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+        self.slot_score_head = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+
+        # Card-Conditioned голова позиций: токен слота -> динамический фильтр 1x1 по spatial_feat
+        self.slot_to_query = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, c + 1),  # веса (c,) + bias (1,)
+        )
+        # Дополнительное пространственное уточнение (компактный контекст 16 каналов -> в 5x меньше VRAM)
+        self.pos_ctx_proj = nn.Sequential(
+            nn.Conv2d(c, 16, kernel_size=1, bias=False),
+            nn.GroupNorm(4, 16),
+            nn.SiLU(),
+        )
+        self.pos_refine = nn.Sequential(
+            nn.Conv2d(17, 24, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(4, 24),
+            nn.SiLU(),
+            nn.Conv2d(24, 1, kernel_size=1),
+        )
+
+        # Value Head
+        self.value_head = nn.Sequential(
+            nn.Linear(d_model * 3, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+
+    def _embed_card_ids(self, card_ids: torch.Tensor) -> torch.Tensor:
+        emb = self.card_id_emb(card_ids.clamp(0, CARD_VOCAB_SIZE - 1))
+        if self.training and self.id_dropout > 0.0:
+            keep = (torch.rand(card_ids.shape, device=card_ids.device) >= self.id_dropout).unsqueeze(-1)
+            emb = emb * keep.to(emb.dtype)
+        return emb
+
+    def forward(
+        self,
+        spatial: torch.Tensor,
+        global_vec: torch.Tensor,
+        entities: torch.Tensor,
+        entity_card_ids: torch.Tensor,
+        entity_mask: torch.Tensor,
+        hand: torch.Tensor,
+        hand_card_ids: torch.Tensor,
+        slot_mask: torch.Tensor | None = None,
+        pos_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Возвращает:
+          - card_logits: (B, 5) [WAIT, slot0..3]
+          - pos_logits: (B, 4, 576) логиты клеток для каждого из 4 слотов
+          - value: (B,)
+        """
+        B = spatial.shape[0]
+        device = spatial.device
+
+        # 1. Собираем последовательность токенов: [global (1), hand (4), next (1), entities (M)]
+        g_tok = self.global_proj(global_vec).unsqueeze(1) + self.token_type_emb(
+            torch.zeros((B, 1), dtype=torch.long, device=device)
+        )
+        h_tok = self.hand_proj(hand) + self._embed_card_ids(hand_card_ids)
+        h_types = torch.tensor([1, 1, 1, 1, 2], dtype=torch.long, device=device).unsqueeze(0).expand(B, 5)
+        h_tok = h_tok + self.token_type_emb(h_types)
+
+        e_tok = self.entity_proj(entities) + self._embed_card_ids(entity_card_ids) + self.token_type_emb(
+            torch.full((B, entities.shape[1]), 3, dtype=torch.long, device=device)
+        )
+
+        tokens = torch.cat([g_tok, h_tok, e_tok], dim=1)  # (B, 6 + M, d)
+        prefix_valid = torch.ones((B, 6), dtype=torch.bool, device=device)
+        key_padding_mask = ~torch.cat([prefix_valid, entity_mask], dim=1)  # True = игнорировать
+
+        t_out = self.post_norm(self.transformer(tokens, src_key_padding_mask=key_padding_mask))
+        g_out = t_out[:, 0]  # (B, d)
+        hand_out = t_out[:, 1:5]  # (B, 4, d)
+        ent_out = t_out[:, 6:]  # (B, M, d)
+
+        # Маскированное среднее по сущностям для критика
+        em_f = entity_mask.to(ent_out.dtype).unsqueeze(-1)
+        ent_pool = (ent_out * em_f).sum(dim=1) / em_f.sum(dim=1).clamp(min=1.0)
+
+        # 2. Multi-scale Spatial UNet-lite с глобальной FiLM-модуляцией
+        coord = self.coord_grid.expand(B, -1, -1, -1).to(dtype=spatial.dtype)
+        s0 = self.sp_stem(torch.cat([spatial, coord], dim=1))  # (B, c, 32, 18)
+        s1 = self.down1(s0)  # (B, c_mid, 16, 9)
+        s2 = self.down2(s1)  # (B, c_mid, 8, 5)
+        s2 = self.bottleneck(s2, g_out)
+
+        u1 = F.interpolate(s2, size=s1.shape[-2:], mode="bilinear", align_corners=False)
+        u1 = self.up1_merge(torch.cat([u1, s1], dim=1))  # (B, c, 16, 9)
+        u2 = F.interpolate(u1, size=s0.shape[-2:], mode="bilinear", align_corners=False)
+        sp_feat = self.up2_merge[0](torch.cat([u2, s0], dim=1))
+        sp_feat = self.up2_merge[1](sp_feat)
+        sp_feat = self.up2_merge[2](sp_feat)
+        sp_feat = self.up2_merge[3](sp_feat, g_out)  # (B, c, 32, 18)
+
+        # Пространственное резюме (mean + max pooling)
+        sp_avg = sp_feat.mean(dim=(2, 3))
+        sp_max = sp_feat.amax(dim=(2, 3))
+        sp_pool = self.sp_pool_proj(torch.cat([sp_avg, sp_max], dim=1))  # (B, d)
+
+        # 3. Голова выбора карты (WAIT + 4 слота, эквивариантна к перестановке слотов)
+        wait_logit = self.wait_head(torch.cat([g_out, sp_pool], dim=-1))  # (B, 1)
+        sp_pool_exp = sp_pool.unsqueeze(1).expand(-1, 4, -1)
+        slot_logits = self.slot_score_head(torch.cat([hand_out, sp_pool_exp], dim=-1)).squeeze(-1)  # (B, 4)
+        card_logits = torch.cat([wait_logit, slot_logits], dim=1)  # (B, 5)
+
+        if slot_mask is not None:
+            card_logits = card_logits.masked_fill(~slot_mask.bool(), -1e4)
+
+        # 4. Card-Conditioned голова позиций: (B, 4, 32, 18)
+        q_all = self.slot_to_query(hand_out)  # (B, 4, c + 1)
+        q_w = q_all[:, :, :-1]  # (B, 4, c)
+        q_b = q_all[:, :, -1:]  # (B, 4, 1)
+        # Скалярное произведение каждого слота с картой арены
+        coarse_map = torch.einsum("bsc,bchw->bshw", q_w, sp_feat) / (self.spatial_channels ** 0.5)
+        coarse_map = coarse_map + q_b.unsqueeze(-1)  # (B, 4, 32, 18)
+
+        # Уточняющая 2D-свёртка (общая для всех 4 слотов)
+        sp_ctx = self.pos_ctx_proj(sp_feat)
+        sp_exp = sp_ctx.unsqueeze(1).expand(-1, 4, -1, -1, -1).reshape(B * 4, 16, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+        cm_flat = coarse_map.reshape(B * 4, 1, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+        delta_map = self.pos_refine(torch.cat([sp_exp, cm_flat], dim=1)).reshape(B, 4, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+        pos_logits = (coarse_map + delta_map).reshape(B, 4, NUM_POSITIONS)
+
+        if pos_mask is not None:
+            pm = pos_mask.bool().reshape(B, 4, NUM_POSITIONS)
+            # Если у слота вообще нет разрешённых клеток, оставляем нули, чтобы softmax не дал NaN
+            any_valid = pm.any(dim=-1, keepdim=True)
+            safe_pm = torch.where(any_valid, pm, torch.ones_like(pm))
+            pos_logits = pos_logits.masked_fill(~safe_pm, -1e4)
+
+        # 5. Value Head
+        value = self.value_head(torch.cat([g_out, ent_pool, sp_pool], dim=-1)).squeeze(-1)
+        return card_logits, pos_logits, value
+
+    def forward_dict(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.forward(
+            spatial=obs["spatial"],
+            global_vec=obs["global_vec"],
+            entities=obs["entities"],
+            entity_card_ids=obs["entity_card_ids"],
+            entity_mask=obs["entity_mask"],
+            hand=obs["hand"],
+            hand_card_ids=obs["hand_card_ids"],
+            slot_mask=obs.get("slot_mask"),
+            pos_mask=obs.get("pos_mask"),
+        )
+
+    @torch.inference_mode()
+    def act(
+        self,
+        obs: dict[str, torch.Tensor],
+        deterministic: bool = False,
+        temperature: float = 1.0,
+        pos_temperature: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Возвращает (card_act, pos_act, total_log_prob, value)."""
+        card_logits, pos_logits, value = self.forward_dict(obs)
+
+        if deterministic:
+            card_act = card_logits.argmax(dim=-1)
+            card_dist = Categorical(logits=card_logits)
+            card_lp = card_dist.log_prob(card_act)
+        else:
+            c_logits = card_logits / max(1e-3, temperature)
+            card_dist = Categorical(logits=c_logits)
+            card_act = card_dist.sample()
+            card_lp = card_dist.log_prob(card_act)
+
+        B = card_act.shape[0]
+        slot_idx = (card_act - 1).clamp(min=0, max=3)
+        sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]  # (B, 576)
+
+        if deterministic:
+            pos_act = sel_pos_logits.argmax(dim=-1)
+            pos_dist = Categorical(logits=sel_pos_logits)
+            pos_lp = pos_dist.log_prob(pos_act)
+        else:
+            p_logits = sel_pos_logits / max(1e-3, pos_temperature)
+            pos_dist = Categorical(logits=p_logits)
+            pos_act = pos_dist.sample()
+            pos_lp = pos_dist.log_prob(pos_act)
+
+        played = card_act > 0
+        pos_act = torch.where(played, pos_act, torch.zeros_like(pos_act))
+        total_lp = torch.where(played, card_lp + pos_lp, card_lp)
+        return card_act, pos_act, total_lp, value
+
+    def evaluate_actions(
+        self,
+        obs: dict[str, torch.Tensor],
+        card_act: torch.Tensor,
+        pos_act: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Вычисляет (total_log_prob, total_entropy, value, card_logits, pos_logits) для PPO."""
+        card_logits, pos_logits, value = self.forward_dict(obs)
+
+        card_dist = Categorical(logits=card_logits)
+        card_lp = card_dist.log_prob(card_act)
+        card_ent = card_dist.entropy()
+
+        B = card_act.shape[0]
+        slot_idx = (card_act - 1).clamp(min=0, max=3)
+        sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]
+        pos_dist = Categorical(logits=sel_pos_logits)
+        pos_lp = pos_dist.log_prob(pos_act)
+        pos_ent = pos_dist.entropy()
+
+        played = card_act > 0
+        total_lp = torch.where(played, card_lp + pos_lp, card_lp)
+        total_ent = torch.where(played, card_ent + 0.5 * pos_ent, card_ent)
+        return total_lp, total_ent, value, card_logits, pos_logits
+
+    def config_dict(self) -> dict:
+        return {
+            "arch": "v2",
+            "d_model": self.d_model,
+            "n_heads": self.n_heads,
+            "n_layers": self.n_layers,
+            "spatial_channels": self.spatial_channels,
+            "id_dropout": self.id_dropout,
+        }
+
+
+def build_model_v2(cfg: dict | None = None) -> UniversalClashNet:
+    cfg = cfg or {}
+    return UniversalClashNet(
+        d_model=int(cfg.get("d_model", 128)),
+        n_heads=int(cfg.get("n_heads", 4)),
+        n_layers=int(cfg.get("n_layers", 3)),
+        spatial_channels=int(cfg.get("spatial_channels", 96)),
+        id_dropout=float(cfg.get("id_dropout", 0.15)),
+    )

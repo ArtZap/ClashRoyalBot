@@ -76,8 +76,11 @@ def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
 class TowerEstimator:
     """Устойчиво отслеживает HP всех 6 башен (медианный фильтр против перекрытий + быстрое обнуление руин)."""
 
-    def __init__(self, missing_frames_to_destroy: int = 16) -> None:
+    def __init__(self, missing_frames_to_destroy: int = 16, missing_sec: float | None = None,
+                 monotonic: bool = False) -> None:
         self.missing_limit = missing_frames_to_destroy
+        self.missing_sec = missing_sec  # None = старый счёт по кадрам
+        self.monotonic = monotonic
         self.reset()
 
     def reset(self) -> None:
@@ -91,12 +94,23 @@ class TowerEstimator:
         }
         self._ever_seen = {k: False for k in self.hp}
         self._missing = {k: 0 for k in self.hp}
+        self._missing_time = {k: 0.0 for k in self.hp}
+        self._rise_confirm = {k: 0 for k in self.hp}
+        self._last_ts: float | None = None
         self._hist: dict[str, deque[float]] = {k: deque(maxlen=7) for k in self.hp}
 
     def _push_hp(self, key: str, fill: float | None) -> None:
         if fill is None:
             return
         clipped = round(float(np.clip(fill, 0.0, 1.0)), 3)
+        # HP башни не растёт: рост принимаем только после 3 подряд чтений (значит, ошибались раньше)
+        if self.monotonic and self._hist[key]:
+            if clipped > self.hp[key] + 0.05:
+                self._rise_confirm[key] += 1
+                if self._rise_confirm[key] < 3:
+                    return
+                self._hist[key].clear()
+            self._rise_confirm[key] = 0
         if not hasattr(self, "_drop_confirm"):
             self._drop_confirm: dict[str, int] = {}
         if self._hist[key] and clipped < self.hp.get(key, 1.0) - 0.08:
@@ -118,7 +132,12 @@ class TowerEstimator:
         frame: np.ndarray,
         units: list[UnitEntity],
         raw_boxes: list[tuple[int, int, int, int, str, str, float]],
+        now: float | None = None,
     ) -> TowerState:
+        by_time = self.missing_sec is not None and now is not None
+        # Разрыв между кадрами ограничен 5 с, чтобы пауза цикла не «сносила» башню
+        dt = min(5.0, max(0.0, now - self._last_ts)) if by_time and self._last_ts is not None else 0.0
+        self._last_ts = now
         seen_tower_body: set[str] = set()
         seen_enemy_king_bar = False
 
@@ -157,9 +176,17 @@ class TowerEstimator:
             for key in ("ally_left", "ally_right", "enemy_left", "enemy_right"):
                 if key not in seen_tower_body:
                     self._missing[key] += 1
-                    if self._missing[key] >= self.missing_limit:
+                    # первый кадр без башни время не накапливает
+                    if self._missing[key] > 1:
+                        self._missing_time[key] += dt
+                    gone = (self._missing_time[key] >= self.missing_sec if by_time
+                            else self._missing[key] >= self.missing_limit)
+                    if gone:
                         self.hp[key] = 0.0
                         self._hist[key].clear()
+
+        for key in seen_tower_body:
+            self._missing_time[key] = 0.0
 
         # Фолбэк для вражеского Короля: запускаем ТОЛЬКО если уже сломана хотя бы 1 принцесса врага
         # (у неактивированного короля полоски HP вообще нет, иначе фон крыши читался как 69%!)

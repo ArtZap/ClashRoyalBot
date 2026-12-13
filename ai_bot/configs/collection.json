@@ -1,5 +1,5 @@
 {
- "_comment": "Карты твинка ghost #VCQ9UJG2V (обновлено из royaletracker). current_deck — текущая колода, unlocked — открытые, upcoming — вероятные ближайшие (ранние арены). Обновить: python update_profile.py VCQ9UJG2V и попросить пересобрать.",
+ "_comment": "Карты твинка ghost #VCQ9UJG2V (обновлено 11.12.2026, 1079 кубков).",
  "current_deck": [
   "Giant",
   "Mega Minion",
@@ -8,7 +8,7 @@
   "Skeletons",
   "Cannon",
   "Fireball",
-  "Musketeer"
+  "Archers"
  ],
  "unlocked": [
   "Archers",
@@ -22,6 +22,7 @@
   "Goblin Cage",
   "Goblin Hut",
   "Goblins",
+  "Inferno Tower",
   "Knight",
   "Mega Minion",
   "Mini P.E.K.K.A",
@@ -43,7 +44,6 @@
   "Bats",
   "Minion Horde",
   "Royal Giant",
-  "Inferno Tower",
   "Tesla",
   "Bomb Tower",
   "Mortar",

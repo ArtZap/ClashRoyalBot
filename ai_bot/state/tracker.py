@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 
+from ai_bot.state import card_db
 from ai_bot.state.schema import OpponentEstimate, UnitEntity
 
 # Базовая стоимость карт в эликсире (будем расширять по мере нужды)
@@ -182,6 +183,10 @@ ANYWHERE_CARDS: set[str] = INSTANT_SPELLS | LONG_SPELLS | {"miner", "goblin-barr
 BASE_ELIXIR_PER_SEC = 1.0 / 2.8
 
 
+# Карты, у которых число юнитов растёт без нового розыгрыша (распад, предсмертный спавн, общие имена)
+NO_COPY_COUNT = {"golem", "lava-hound", "elixir-golem", "goblin-cage", "battle-ram", "barbarians", "knight", "archers"}
+
+
 class OpponentTracker:
     """Оценивает эликсир и цикл соперника по подтверждённым вражеским юнитам (макс. 8 карт)."""
 
@@ -191,7 +196,12 @@ class OpponentTracker:
         respawn_gap_sec: float = 2.5,
         min_conf: float = 0.65,
         confirm_frames: int = 4,
+        count_copies: bool = False,
     ) -> None:
+        self._count_copies = count_copies
+        self._copies: dict[str, int] = {}
+        self._extra_hits: dict[str, int] = {}
+        self.events: list[dict] = []  # для лога боя, забирает run_bot
         self.elixir: float = initial_elixir
         self._last_ts: float | None = None
         self._respawn_gap_sec = respawn_gap_sec
@@ -211,6 +221,21 @@ class OpponentTracker:
         self._pending_miss.clear()
         self._seen_order.clear()
         self._cycle.clear()
+        self._copies.clear()
+        self._extra_hits.clear()
+        self.events.clear()
+
+    def _register_play(self, card: str, ts: float) -> None:
+        cost = CARD_ELIXIR_COST[card]
+        if cost - self.elixir > 0.5:
+            # оценка была занижена; обрезка на нуле поднимает её на величину недостачи
+            self.events.append({"ts": ts, "type": "elixir_deficit", "card": card, "deficit": round(cost - self.elixir, 2)})
+        self.elixir = max(0.0, self.elixir - cost)
+        if card not in self._seen_order:
+            self._seen_order.append(card)
+        if card in self._cycle:
+            self._cycle.remove(card)
+        self._cycle.append(card)
 
     @staticmethod
     def _normalize_card(raw_name: str) -> str:
@@ -225,8 +250,10 @@ class OpponentTracker:
         units: list[UnitEntity],
         elixir_rate: int = 1,
     ) -> OpponentEstimate:
+        frame_dt = 0.0
         if self._last_ts is not None and timestamp > self._last_ts:
-            dt = min(timestamp - self._last_ts, 2.0)
+            frame_dt = timestamp - self._last_ts
+            dt = min(frame_dt, 10.0)  # медленный цикл не должен терять регенерацию
             self.elixir = min(10.0, self.elixir + dt * BASE_ELIXIR_PER_SEC * elixir_rate)
         self._last_ts = timestamp
 
@@ -239,14 +266,18 @@ class OpponentTracker:
         # Запоминаем координаты наших юнитов (чтобы не засчитывать своего юнита за врага при 1-кадровой путанице team)
         ally_pos: dict[str, list[tuple[float, float]]] = {}
         for u in units:
+            if u.is_ghost:
+                continue
             if u.team == "ally":
                 cname = self._normalize_card(u.name)
                 ally_pos.setdefault(cname, []).append((u.x, u.y))
 
         # Ищем уверенные вражеские карты (строгие пороги против фантомов YOLO)
         enemy_cards_now: set[str] = set()
+        seen_units: dict[str, int] = {}
         for u in units:
-            if u.team != "enemy":
+            # Экстраполированные «призраки» velocity-tracker не доказательство розыгрыша карты врагом
+            if u.team != "enemy" or u.is_ghost:
                 continue
             name = self._normalize_card(u.name)
             # Частая путаница YOLO: пушка -> cannon-cart, обычный варвар -> elite-barbarians
@@ -296,6 +327,7 @@ class OpponentTracker:
 
             if u.confidence >= req_conf:
                 enemy_cards_now.add(name)
+                seen_units[name] = seen_units.get(name, 0) + 1
 
         # Мягкий сброс: терпим 1 пропущенный кадр YOLO, сбрасываем при 2 пропусках подряд
         for card in list(self._pending_hits.keys()):
@@ -330,15 +362,27 @@ class OpponentTracker:
                 continue
 
             last_alive = self._last_alive_ts.get(card, -1e9)
+            # Сколько розыгрышей этой карты видно одновременно (0 = не считаем)
+            info = card_db.load_db().get(card) if self._count_copies else None
+            copies = 0
+            if info is not None and info.kind != "spell" and card not in NO_COPY_COUNT and card not in suppressed_tokens:
+                copies = -(-seen_units[card] // max(1, info.count))
+
             # Новый розыгрыш = карты не было на поле минимум respawn_gap_sec
-            if timestamp - last_alive > self._respawn_gap_sec:
-                cost = CARD_ELIXIR_COST[card]
-                self.elixir = max(0.0, self.elixir - cost)
-                if not is_known:
-                    self._seen_order.append(card)
-                if card in self._cycle:
-                    self._cycle.remove(card)
-                self._cycle.append(card)
+            # при редких кадрах пауза «карты не было» не может быть короче пропуска одного кадра
+            if timestamp - last_alive > max(self._respawn_gap_sec, 2.5 * min(frame_dt, 5.0)):
+                self._register_play(card, timestamp)
+                self._copies[card] = copies
+                self._extra_hits[card] = 0
+            elif copies > self._copies.get(card, 0) > 0:
+                # одновременно видно больше копий, чем раньше: 3 кадра подряд против двойных боксов
+                self._extra_hits[card] = self._extra_hits.get(card, 0) + 1
+                if self._extra_hits[card] >= 3:
+                    self._register_play(card, timestamp)
+                    self._copies[card] = copies
+                    self._extra_hits[card] = 0
+            else:
+                self._extra_hits[card] = 0
             self._last_alive_ts[card] = timestamp
 
         # Точный цикл Clash Royale: 4 последние сыгранные карты — в откате (вне руки),

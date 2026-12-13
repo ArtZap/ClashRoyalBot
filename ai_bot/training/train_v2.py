@@ -1,0 +1,740 @@
+"""Пайплайн обучения UniversalClashNet v2: Параллельный BC Warmstart -> Critic Warmup -> League Self-Play PPO.
+
+Рассчитан на Colab Pro (L4/A100, 8-12 vCPU) и локальные smoke-тесты (MX450).
+Примеры запуска:
+  # 1. Быстрый локальный smoke-тест (BC + PPO)
+  python -m ai_bot.training.train_v2 --mode full --num-envs 4 --bc-episodes 40 --bc-epochs 4 \
+    --warmup-steps 2048 --total-steps 8192 --rollout-steps 256 --eval-episodes 8
+
+  # 2. Боевой прогон на Colab Pro (L4/A100)
+  python -m ai_bot.training.train_v2 --mode full --num-envs 10 --bc-episodes 1200 --bc-epochs 12 \
+    --warmup-steps 65536 --total-steps 10000000 --rollout-steps 256 --batch-size 512 \
+    --out-dir /content/drive/MyDrive/ClashRoyale/v2_run1
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import multiprocessing as mp
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import royalegym
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ai_bot.policy.encoder_v2 import (  # noqa: E402
+    NUM_POSITIONS,
+    encode_action_v2,
+    encode_state_v2,
+    factored_to_flat_action_id,
+    merge_sim_mask_v2,
+)
+from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2  # noqa: E402
+from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
+from ai_bot.policy.universal import UniversalPolicy  # noqa: E402
+from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES  # noqa: E402
+from ai_bot.training.selfplay import (  # noqa: E402
+    battle_state_to_canonical_for_team,
+    build_deck_curriculum,
+    canonical_action_to_sim,
+    make_policy_opponent,
+)
+from ai_bot.training.vec_env_v2 import SubprocClashVecEnv  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 1. Параллельный сбор датасета и BC Warmstart (Behavioral Cloning)
+# ---------------------------------------------------------------------------
+
+def _bc_worker(args: tuple) -> dict[str, np.ndarray]:
+    worker_id, episodes, seed, any_decks, twink_prob, wait_keep_prob = args
+    import ai_bot.training.selfplay as _sp
+
+    _sp.ANY_DECK_COUNT = any_decks
+    _sp.DEFAULT_TWINK_PROB = twink_prob
+
+    rng = np.random.default_rng(seed + worker_id * 7919)
+    teacher = UniversalPolicy()
+    engine = royalegym.RustEngine()
+    mutator = build_deck_curriculum(engine, holdout=False)
+    basic_opps = [
+        royalegym.DefendOpponent(),
+        royalegym.PushOpponent(),
+        royalegym.PatientOpponent(),
+        royalegym.RandomLegalOpponent(),
+    ]
+    base_env = royalegym.ClashGymEnv(engine=engine, opponent=basic_opps[0], state_mutator=mutator)
+    eng = base_env.parallel.engine
+    cards = eng.cards() if callable(eng.cards) else eng.cards
+    id_to_name = {c.card_id: c.name for c in cards}
+    tact_opp = SmartTacticalPolicy()
+    univ_opp = UniversalPolicy()
+
+    buckets: dict[str, list[np.ndarray]] = {
+        "spatial": [],
+        "global_vec": [],
+        "entities": [],
+        "entity_card_ids": [],
+        "entity_mask": [],
+        "hand": [],
+        "hand_card_ids": [],
+        "slot_mask": [],
+        "pos_mask": [],
+        "card_act": [],
+        "pos_act": [],
+    }
+    wins = 0
+
+    for ep in range(episodes):
+        r = float(rng.random())
+        if r < 0.45:
+            base_env.opponent = make_policy_opponent(eng, id_to_name, univ_opp)
+        elif r < 0.70:
+            base_env.opponent = make_policy_opponent(eng, id_to_name, tact_opp)
+        else:
+            base_env.opponent = basic_opps[int(rng.integers(0, len(basic_opps)))]
+
+        sim_obs, _ = base_env.reset(seed=int(rng.integers(1, 2_000_000_000)))
+        done = False
+        ep_buf: list[tuple[dict[str, np.ndarray], int, int]] = []
+        info: dict = {}
+
+        while not done:
+            st = eng.state()
+            can_clean = battle_state_to_canonical_for_team(st, id_to_name, team=0)
+            act = teacher.select_action(can_clean)
+            c_act, p_act = encode_action_v2(act)
+
+            can_noisy = battle_state_to_canonical_for_team(st, id_to_name, team=0, rng=rng, domain_randomization=True)
+            obs = encode_state_v2(can_noisy, rng=rng, pos_noise_std=0.20, unit_drop_prob=0.03)
+            sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_obs.get("action_mask"))
+            obs["slot_mask"] = sm
+            obs["pos_mask"] = pm
+
+            if c_act > 0:
+                slot = c_act - 1
+                ty, tx = divmod(p_act, ARENA_WIDTH_TILES)
+                if not (sm[c_act] and pm[slot, ty, tx]):
+                    c_act, p_act = 0, 0
+
+            if c_act > 0 or rng.random() < wait_keep_prob:
+                ep_buf.append((obs, c_act, p_act))
+
+            sim_aid = canonical_action_to_sim(factored_to_flat_action_id(c_act, p_act))
+            sim_obs, _, term, trunc, info = base_env.step(sim_aid)
+            done = bool(term or trunc)
+
+        # Берём все победы + 30% равных/проигранных против universal/tactical, чтобы знать и защиту
+        outcome = int(info.get("outcome", 0))
+        if outcome > 0:
+            wins += 1
+            keep = True
+        else:
+            keep = rng.random() < 0.25
+
+        if keep:
+            for obs, c_act, p_act in ep_buf:
+                for k in ("spatial", "global_vec", "entities", "entity_card_ids", "entity_mask", "hand", "hand_card_ids", "slot_mask", "pos_mask"):
+                    buckets[k].append(obs[k])
+                buckets["card_act"].append(np.int64(c_act))
+                buckets["pos_act"].append(np.int64(p_act))
+
+    base_env.close()
+    if not buckets["card_act"]:
+        return {}
+    out = {k: np.stack(v, axis=0) for k, v in buckets.items()}
+    out["_wins"] = np.array([wins], dtype=np.int64)
+    return out
+
+
+def _soft_spatial_loss(
+    pos_logits: torch.Tensor,
+    pos_targets: torch.Tensor,
+    pos_masks: torch.Tensor,
+    sigma: float = 0.75,
+) -> torch.Tensor:
+    """Мягкий пространственный cross-entropy (3x3 гауссиана вокруг цели внутри разрешённой маски)."""
+    B = pos_logits.shape[0]
+    device = pos_logits.device
+    ty = (pos_targets // ARENA_WIDTH_TILES).unsqueeze(1).float()  # (B, 1)
+    tx = (pos_targets % ARENA_WIDTH_TILES).unsqueeze(1).float()  # (B, 1)
+
+    grid_y = torch.arange(ARENA_HEIGHT_TILES, device=device, dtype=torch.float32).repeat_interleave(ARENA_WIDTH_TILES).unsqueeze(0)
+    grid_x = torch.arange(ARENA_WIDTH_TILES, device=device, dtype=torch.float32).repeat(ARENA_HEIGHT_TILES).unsqueeze(0)
+
+    dist2 = (grid_y - ty).pow(2) + (grid_x - tx).pow(2)
+    weights = torch.exp(-dist2 / (2.0 * sigma * sigma)) * (dist2 <= 2.1).float()
+    weights = weights * pos_masks.float()
+    # Если маска отрезала всю окрестность, откатываемся к one-hot
+    w_sum = weights.sum(dim=-1, keepdim=True)
+    one_hot = F.one_hot(pos_targets, num_classes=NUM_POSITIONS).float()
+    target_dist = torch.where(w_sum > 1e-6, weights / w_sum.clamp(min=1e-6), one_hot)
+
+    log_probs = F.log_softmax(pos_logits, dim=-1)
+    return -(target_dist * log_probs).sum(dim=-1).mean()
+
+
+def run_bc_warmstart(
+    model: UniversalClashNet,
+    save_path: Path,
+    device: torch.device,
+    num_workers: int = 8,
+    episodes: int = 400,
+    epochs: int = 10,
+    batch_size: int = 256,
+    lr: float = 8e-4,
+    any_decks: int = 400,
+    twink_prob: float = 0.05,
+    seed: int = 42,
+    use_amp: bool = False,
+) -> UniversalClashNet:
+    t0 = time.perf_counter()
+    workers = max(1, min(num_workers, episodes))
+    per_w = [episodes // workers + (1 if i < episodes % workers else 0) for i in range(workers)]
+    tasks = [(i, per_w[i], seed, any_decks, twink_prob, 0.14) for i in range(workers)]
+
+    print(f"[BC] Сбор {episodes} матчей UniversalPolicy на {workers} воркерах (any_decks={any_decks})...")
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=workers) as pool:
+        parts = [p for p in pool.map(_bc_worker, tasks) if p]
+
+    keys = [k for k in parts[0].keys() if not k.startswith("_")]
+    data = {k: np.concatenate([p[k] for p in parts], axis=0) for k in keys}
+    total_wins = int(sum(int(p["_wins"][0]) for p in parts))
+    n = len(data["card_act"])
+    play_frac = float((data["card_act"] > 0).mean())
+    print(f"[BC] Собрано {n:,} сэмплов (побед учителя: {total_wins}/{episodes}, доля PLAY: {100*play_frac:.1f}%) за {time.perf_counter()-t0:.1f}с")
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n)
+    val_n = max(1, int(0.1 * n))
+    val_idx, tr_idx = perm[:val_n], perm[val_n:]
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    best_vloss = float("inf")
+    best_sd = None
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        rng.shuffle(tr_idx)
+        tr_losses = []
+        for s in range(0, len(tr_idx), batch_size):
+            b = tr_idx[s : s + batch_size]
+            obs_b = {k: torch.from_numpy(data[k][b]).to(device, non_blocking=True) for k in keys if k not in ("card_act", "pos_act")}
+            c_y = torch.from_numpy(data["card_act"][b]).to(device, non_blocking=True)
+            p_y = torch.from_numpy(data["pos_act"][b]).to(device, non_blocking=True)
+
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                card_logits, pos_logits, _ = model.forward_dict(obs_b)
+                card_loss = F.cross_entropy(card_logits, c_y)
+
+                played = c_y > 0
+                if played.any():
+                    idx_p = played.nonzero(as_tuple=False).squeeze(-1)
+                    slots_p = c_y[idx_p] - 1
+                    sel_pos_logits = pos_logits[idx_p, slots_p]
+                    sel_pos_masks = obs_b["pos_mask"][idx_p, slots_p].reshape(-1, NUM_POSITIONS)
+                    pos_loss = _soft_spatial_loss(sel_pos_logits, p_y[idx_p], sel_pos_masks, sigma=0.75)
+                else:
+                    pos_loss = torch.zeros((), device=device)
+
+                loss = card_loss + 1.0 * pos_loss
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            tr_losses.append(float(loss.item()))
+        sched.step()
+
+        model.eval()
+        vl_sum, c_ok, p_ok, p_tot, vn = 0.0, 0, 0, 0, 0
+        with torch.inference_mode():
+            for s in range(0, len(val_idx), batch_size):
+                b = val_idx[s : s + batch_size]
+                obs_b = {k: torch.from_numpy(data[k][b]).to(device, non_blocking=True) for k in keys if k not in ("card_act", "pos_act")}
+                c_y = torch.from_numpy(data["card_act"][b]).to(device, non_blocking=True)
+                p_y = torch.from_numpy(data["pos_act"][b]).to(device, non_blocking=True)
+
+                card_logits, pos_logits, _ = model.forward_dict(obs_b)
+                cl = F.cross_entropy(card_logits, c_y)
+                c_ok += int((card_logits.argmax(dim=-1) == c_y).sum().item())
+
+                played = c_y > 0
+                if played.any():
+                    idx_p = played.nonzero(as_tuple=False).squeeze(-1)
+                    slots_p = c_y[idx_p] - 1
+                    sel_pos_logits = pos_logits[idx_p, slots_p]
+                    sel_pos_masks = obs_b["pos_mask"][idx_p, slots_p].reshape(-1, NUM_POSITIONS)
+                    pl = _soft_spatial_loss(sel_pos_logits, p_y[idx_p], sel_pos_masks, sigma=0.75)
+                    pred_p = sel_pos_logits.argmax(dim=-1)
+                    # Считаем попадание в пределах 1.5 клетки (тактически эквивалентная позиция)
+                    dy = (pred_p // ARENA_WIDTH_TILES) - (p_y[idx_p] // ARENA_WIDTH_TILES)
+                    dx = (pred_p % ARENA_WIDTH_TILES) - (p_y[idx_p] % ARENA_WIDTH_TILES)
+                    p_ok += int(((dx * dx + dy * dy) <= 2).sum().item())
+                    p_tot += int(len(idx_p))
+                else:
+                    pl = torch.zeros((), device=device)
+
+                vl_sum += float((cl + pl).item()) * len(b)
+                vn += len(b)
+
+        vloss = vl_sum / max(1, vn)
+        print(
+            f"[BC] ep {ep:2d}/{epochs} | tr_loss={np.mean(tr_losses):.3f} | val_loss={vloss:.3f} | "
+            f"card_acc={100*c_ok/max(1,vn):.1f}% | pos@1tile={100*p_ok/max(1,p_tot):.1f}%"
+        )
+        if vloss < best_vloss:
+            best_vloss = vloss
+            best_sd = copy.deepcopy({k: v.cpu() for k, v in model.state_dict().items()})
+
+    if best_sd is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_sd.items()})
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "arch": "v2",
+            "model_config": model.config_dict(),
+            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+            "source": "bc_universal_v2",
+        },
+        str(save_path),
+    )
+    print(f"[BC] Сохранено -> {save_path} (всего {time.perf_counter()-t0:.1f}с)")
+    return model
+
+
+# ---------------------------------------------------------------------------
+# 2. Независимая оценка на holdout-колодах с перестановкой сторон
+# ---------------------------------------------------------------------------
+
+@torch.inference_mode()
+def evaluate_holdout_v2(
+    model: UniversalClashNet,
+    device: torch.device,
+    episodes: int = 24,
+    seed_base: int = 26000,
+    deck_mode: str = "holdout",
+) -> tuple[float, int, int, int]:
+    """Оценка модели против UniversalPolicy на незнакомых колодах (blue + red)."""
+    model.eval()
+    engine = royalegym.RustEngine()
+    mutator = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
+    env = royalegym.ClashGymEnv(engine=engine, opponent=royalegym.DefendOpponent(), state_mutator=mutator)
+    eng = env.parallel.engine
+    cards = eng.cards() if callable(eng.cards) else eng.cards
+    id_to_name = {c.card_id: c.name for c in cards}
+    env.opponent = make_policy_opponent(eng, id_to_name, UniversalPolicy())
+
+    w = l = d = 0
+    for ep in range(episodes):
+        sim_obs, _ = env.reset(seed=seed_base + ep)
+        done = False
+        info: dict = {}
+        while not done:
+            can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=0)
+            obs = encode_state_v2(can)
+            sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_obs.get("action_mask"))
+            obs["slot_mask"] = sm
+            obs["pos_mask"] = pm
+            obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(device) for k, v in obs.items()}
+            c_act, p_act, _, _ = model.act(obs_t, deterministic=True)
+            sim_aid = canonical_action_to_sim(factored_to_flat_action_id(int(c_act.item()), int(p_act.item())))
+            sim_obs, _, term, trunc, info = env.step(sim_aid)
+            done = bool(term or trunc)
+        out = int(info.get("outcome", 0))
+        if out > 0:
+            w += 1
+        elif out < 0:
+            l += 1
+        else:
+            d += 1
+    env.close()
+    return 100.0 * w / max(1, episodes), w, l, d
+
+
+# ---------------------------------------------------------------------------
+# 3. Векторный League Self-Play PPO
+# ---------------------------------------------------------------------------
+
+def _factored_kl(
+    card_logits: torch.Tensor,
+    pos_logits: torch.Tensor,
+    ref_card_logits: torch.Tensor,
+    ref_pos_logits: torch.Tensor,
+    slot_mask: torch.Tensor,
+    pos_mask: torch.Tensor,
+    card_act: torch.Tensor,
+) -> torch.Tensor:
+    log_pc = F.log_softmax(card_logits, dim=-1)
+    log_rc = F.log_softmax(ref_card_logits, dim=-1)
+    pc = log_pc.exp()
+    kl_c = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc)).sum(dim=-1).clamp(min=0.0)
+
+    played = card_act > 0
+    if played.any():
+        idx = played.nonzero(as_tuple=False).squeeze(-1)
+        slots = card_act[idx] - 1
+        pl = pos_logits[idx, slots]
+        rpl = ref_pos_logits[idx, slots]
+        pm = pos_mask[idx, slots].reshape(-1, NUM_POSITIONS)
+        log_pp = F.log_softmax(pl, dim=-1)
+        log_rp = F.log_softmax(rpl, dim=-1)
+        pp = log_pp.exp()
+        kl_p_sel = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0)
+        kl_p = torch.zeros_like(kl_c)
+        kl_p[idx] = kl_p_sel
+    else:
+        kl_p = torch.zeros_like(kl_c)
+    return (kl_c + 0.5 * kl_p).mean()
+
+
+def run_ppo(
+    model: UniversalClashNet,
+    out_dir: Path,
+    device: torch.device,
+    args: argparse.Namespace,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best_path = out_dir / "policy_v2_best.pt"
+    latest_path = out_dir / "policy_v2_latest.pt"
+
+    ref_model = copy.deepcopy(model).to(device).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    vec_env = SubprocClashVecEnv(
+        num_envs=args.num_envs,
+        seed=args.seed,
+        domain_randomization=True,
+        deck_mode="train",
+        any_decks=args.any_decks,
+        twink_prob=args.twink_prob,
+        model_config=model.config_dict(),
+    )
+
+    # Self-play лига прошлых чекпоинтов (на CPU для отправки воркерам)
+    league: deque[dict[str, torch.Tensor]] = deque(maxlen=8)
+    init_cpu_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    league.append(init_cpu_sd)
+    vec_env.update_selfplay_weights(init_cpu_sd)
+
+    obs = vec_env.reset()
+    obs_keys = list(obs.keys())
+    N = args.num_envs
+    T = args.rollout_steps
+    amp_dtype = torch.bfloat16 if (args.amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    print(f"[PPO] Старт: num_envs={N}, rollout={T} ({N*T} шагов/итер), device={device}, amp={amp_dtype}")
+
+    def _collect_batch(cur_obs: dict[str, np.ndarray]):
+        model.eval()
+        buf_obs = {k: np.empty((T, N, *cur_obs[k].shape[1:]), dtype=cur_obs[k].dtype) for k in obs_keys}
+        buf_c = np.empty((T, N), dtype=np.int64)
+        buf_p = np.empty((T, N), dtype=np.int64)
+        buf_lp = np.empty((T, N), dtype=np.float32)
+        buf_val = np.empty((T, N), dtype=np.float32)
+        buf_rew = np.empty((T, N), dtype=np.float32)
+        buf_done = np.empty((T, N), dtype=np.float32)
+        ep_outcomes: dict[str, list[int]] = {}
+
+        for t in range(T):
+            for k in obs_keys:
+                buf_obs[k][t] = cur_obs[k]
+            obs_t = {k: torch.from_numpy(cur_obs[k]).to(device, non_blocking=True) for k in obs_keys}
+            with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                c_t, p_t, lp_t, v_t = model.act(obs_t, deterministic=False)
+            c_np = c_t.cpu().numpy()
+            p_np = p_t.cpu().numpy()
+            buf_c[t] = c_np
+            buf_p[t] = p_np
+            buf_lp[t] = lp_t.float().cpu().numpy()
+            buf_val[t] = v_t.float().cpu().numpy()
+
+            cur_obs, rews, dones, infos = vec_env.step(c_np, p_np)
+            buf_rew[t] = rews
+            buf_done[t] = dones.astype(np.float32)
+            for info in infos:
+                if "outcome" in info:
+                    okind = str(info.get("opp_kind", "other"))
+                    ep_outcomes.setdefault(okind, []).append(int(info["outcome"]))
+
+        obs_t = {k: torch.from_numpy(cur_obs[k]).to(device, non_blocking=True) for k in obs_keys}
+        with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+            _, _, last_v = model.forward_dict(obs_t)
+        next_val = last_v.float().cpu().numpy()
+
+        adv = np.zeros((T, N), dtype=np.float32)
+        last_gae = np.zeros(N, dtype=np.float32)
+        for t in reversed(range(T)):
+            non_term = 1.0 - buf_done[t]
+            nv = next_val if t == T - 1 else buf_val[t + 1]
+            delta = buf_rew[t] + args.gamma * nv * non_term - buf_val[t]
+            last_gae = delta + args.gamma * args.gae_lambda * non_term * last_gae
+            adv[t] = last_gae
+        ret = adv + buf_val
+
+        flat_obs = {k: buf_obs[k].reshape(T * N, *buf_obs[k].shape[2:]) for k in obs_keys}
+        batch = {
+            "obs": flat_obs,
+            "c": buf_c.reshape(-1),
+            "p": buf_p.reshape(-1),
+            "lp": buf_lp.reshape(-1),
+            "adv": adv.reshape(-1),
+            "ret": ret.reshape(-1),
+        }
+        return cur_obs, batch, ep_outcomes
+
+    # 3.1. Базовая оценка до PPO
+    wr0, w0, l0, d0 = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+    best_wr = wr0
+    print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D)")
+    torch.save(
+        {
+            "arch": "v2",
+            "model_config": model.config_dict(),
+            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+            "holdout_wr": wr0,
+            "step": 0,
+        },
+        str(best_path),
+    )
+
+    # 3.2. Critic Warmup (обучаем только value_head)
+    if args.warmup_steps > 0:
+        for p in model.parameters():
+            p.requires_grad_(False)
+        for p in model.value_head.parameters():
+            p.requires_grad_(True)
+        v_opt = torch.optim.Adam(model.value_head.parameters(), lr=1e-3)
+        w_done = 0
+        print(f"[WARMUP] Critic Warmup ({args.warmup_steps:,} шагов)...")
+        while w_done < args.warmup_steps:
+            obs, batch, _ = _collect_batch(obs)
+            w_done += T * N
+            model.train()
+            total_b = T * N
+            v_losses = []
+            for _ in range(args.ppo_epochs):
+                perm = np.random.permutation(total_b)
+                for s in range(0, total_b, args.batch_size):
+                    idx = perm[s : s + args.batch_size]
+                    obs_b = {k: torch.from_numpy(batch["obs"][k][idx]).to(device, non_blocking=True) for k in obs_keys}
+                    ret_b = torch.from_numpy(batch["ret"][idx]).to(device, non_blocking=True)
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                        _, _, val = model.forward_dict(obs_b)
+                        v_loss = F.smooth_l1_loss(val, ret_b)
+                    v_opt.zero_grad(set_to_none=True)
+                    v_loss.backward()
+                    nn.utils.clip_grad_norm_(model.value_head.parameters(), 1.0)
+                    v_opt.step()
+                    v_losses.append(float(v_loss.item()))
+            print(f"[WARMUP] {w_done:,}/{args.warmup_steps:,} | v_loss={np.mean(v_losses):.4f}")
+
+    # 3.3. Основной цикл League Self-Play PPO
+    for p in model.parameters():
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
+
+    steps = 0
+    next_eval = args.eval_interval
+    next_league = args.league_interval
+    t_start = time.perf_counter()
+    rng_py = np.random.default_rng(args.seed + 77)
+
+    try:
+        while steps < args.total_steps:
+            t_it = time.perf_counter()
+            obs, batch, ep_outcomes = _collect_batch(obs)
+            t_col = time.perf_counter() - t_it
+            steps += T * N
+
+            frac = min(1.0, steps / max(1, args.total_steps))
+            kl_beta = args.kl_start * (1.0 - frac) + args.kl_end * frac
+            # Линейный спад LR
+            cur_lr = args.lr * (1.0 - 0.7 * frac)
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+
+            # Постепенно сдвигаем спарринг в сторону selfplay + universal
+            if frac > 0.25:
+                vec_env.set_opp_probs({"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
+
+            adv = batch["adv"]
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+
+            model.train()
+            total_b = T * N
+            p_losses, v_losses, kl_vals, ent_vals = [], [], [], []
+            for _ in range(args.ppo_epochs):
+                perm = np.random.permutation(total_b)
+                for s in range(0, total_b, args.batch_size):
+                    idx = perm[s : s + args.batch_size]
+                    obs_b = {k: torch.from_numpy(batch["obs"][k][idx]).to(device, non_blocking=True) for k in obs_keys}
+                    c_b = torch.from_numpy(batch["c"][idx]).to(device, non_blocking=True)
+                    p_b = torch.from_numpy(batch["p"][idx]).to(device, non_blocking=True)
+                    old_lp = torch.from_numpy(batch["lp"][idx]).to(device, non_blocking=True)
+                    adv_b = torch.from_numpy(adv[idx]).to(device, non_blocking=True)
+                    ret_b = torch.from_numpy(batch["ret"][idx]).to(device, non_blocking=True)
+
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                        new_lp, ent, val, c_logits, p_logits = model.evaluate_actions(obs_b, c_b, p_b)
+                        ratio = (new_lp - old_lp).exp()
+                        surr1 = ratio * adv_b
+                        surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b
+                        policy_loss = -torch.min(surr1, surr2).mean()
+                        value_loss = F.smooth_l1_loss(val, ret_b)
+
+                        if kl_beta > 1e-6:
+                            with torch.inference_mode():
+                                ref_c, ref_p, _ = ref_model.forward_dict(obs_b)
+                            kl = _factored_kl(c_logits, p_logits, ref_c, ref_p, obs_b["slot_mask"], obs_b["pos_mask"], c_b)
+                        else:
+                            kl = torch.zeros((), device=device)
+
+                        loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean()
+
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                    opt.step()
+
+                    p_losses.append(float(policy_loss.item()))
+                    v_losses.append(float(value_loss.item()))
+                    kl_vals.append(float(kl.item()))
+                    ent_vals.append(float(ent.mean().item()))
+
+            dt_it = time.perf_counter() - t_it
+            sps = (T * N) / max(1e-6, dt_it)
+
+            if steps >= next_league:
+                next_league += args.league_interval
+                snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                league.append(snap)
+                # Раздаём разным воркерам разные снимки из лиги (PFSP-разнообразие)
+                for env_i in range(N):
+                    chosen = league[int(rng_py.integers(0, len(league)))]
+                    vec_env.update_selfplay_weights(chosen, env_indices=[env_i])
+
+            # Краткий лог каждой итерации
+            ep_str = " ".join(
+                f"{k}:{sum(o > 0 for o in v)}/{len(v)}" for k, v in sorted(ep_outcomes.items()) if v
+            )
+            print(
+                f"[PPO {steps:>9,}/{args.total_steps:,}] {sps:6.0f} sps (col {t_col:.2f}s) | "
+                f"pl={np.mean(p_losses):.3f} vl={np.mean(v_losses):.3f} ent={np.mean(ent_vals):.2f} kl={np.mean(kl_vals):.3f} | {ep_str}"
+            )
+
+            if steps >= next_eval or steps >= args.total_steps:
+                next_eval += args.eval_interval
+                wr, w, l, d = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+                elapsed_m = (time.perf_counter() - t_start) / 60.0
+                print(f"  [EVAL step={steps:,} | {elapsed_m:.1f}m] Holdout vs Universal: WR={wr:.1f}% ({w}W-{l}L-{d}D) [best={best_wr:.1f}%]")
+                payload = {
+                    "arch": "v2",
+                    "model_config": model.config_dict(),
+                    "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                    "holdout_wr": wr,
+                    "step": steps,
+                }
+                torch.save(payload, str(latest_path))
+                if wr > best_wr:
+                    best_wr = wr
+                    torch.save(payload, str(best_path))
+                    print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path}")
+    finally:
+        vec_env.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="UniversalClashNet v2: Parallel BC + League Self-Play PPO")
+    ap.add_argument("--mode", choices=["bc", "ppo", "full"], default="full")
+    ap.add_argument("--init-checkpoint", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=ROOT / "ai_bot" / "models" / "v2_run")
+    # Архитектура
+    ap.add_argument("--d-model", type=int, default=128)
+    ap.add_argument("--n-heads", type=int, default=4)
+    ap.add_argument("--n-layers", type=int, default=3)
+    ap.add_argument("--spatial-channels", type=int, default=96)
+    # BC
+    ap.add_argument("--bc-episodes", type=int, default=400)
+    ap.add_argument("--bc-epochs", type=int, default=10)
+    ap.add_argument("--bc-batch-size", type=int, default=256)
+    ap.add_argument("--bc-lr", type=float, default=8e-4)
+    # PPO
+    ap.add_argument("--num-envs", type=int, default=8)
+    ap.add_argument("--warmup-steps", type=int, default=32768)
+    ap.add_argument("--total-steps", type=int, default=2_000_000)
+    ap.add_argument("--rollout-steps", type=int, default=256)
+    ap.add_argument("--batch-size", type=int, default=512)
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--gamma", type=float, default=0.995)
+    ap.add_argument("--gae-lambda", type=float, default=0.95)
+    ap.add_argument("--clip-eps", type=float, default=0.15)
+    ap.add_argument("--ent-coef", type=float, default=0.01)
+    ap.add_argument("--kl-start", type=float, default=0.04)
+    ap.add_argument("--kl-end", type=float, default=0.0)
+    ap.add_argument("--eval-interval", type=int, default=100_000)
+    ap.add_argument("--league-interval", type=int, default=50_000)
+    ap.add_argument("--eval-episodes", type=int, default=24)
+    ap.add_argument("--any-decks", type=int, default=400)
+    ap.add_argument("--twink-prob", type=float, default=0.05)
+    ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    if args.init_checkpoint is not None and args.init_checkpoint.exists():
+        ckpt = torch.load(str(args.init_checkpoint), map_location=device, weights_only=False)
+        model = build_model_v2(ckpt.get("model_config") or ckpt).to(device)
+        model.load_state_dict(ckpt["model_state_dict"])
+        print(f"[INIT] Загружен v2 чекпоинт {args.init_checkpoint} ({sum(p.numel() for p in model.parameters()):,} params)")
+    else:
+        model = UniversalClashNet(
+            d_model=args.d_model,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+            spatial_channels=args.spatial_channels,
+        ).to(device)
+        print(f"[INIT] Создана UniversalClashNet v2 ({sum(p.numel() for p in model.parameters()):,} params)")
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    bc_path = args.out_dir / "policy_v2_bc.pt"
+
+    if args.mode in ("bc", "full") and args.init_checkpoint is None:
+        model = run_bc_warmstart(
+            model=model,
+            save_path=bc_path,
+            device=device,
+            num_workers=args.num_envs,
+            episodes=args.bc_episodes,
+            epochs=args.bc_epochs,
+            batch_size=args.bc_batch_size,
+            lr=args.bc_lr,
+            any_decks=args.any_decks,
+            twink_prob=args.twink_prob,
+            seed=args.seed,
+            use_amp=args.amp,
+        )
+
+    if args.mode in ("ppo", "full"):
+        run_ppo(model, args.out_dir, device, args)
+
+
+if __name__ == "__main__":
+    main()

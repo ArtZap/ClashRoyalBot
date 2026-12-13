@@ -25,12 +25,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ai_bot.policy.encoder import GLOBAL_DIM, NUM_ACTIONS, SPATIAL_CHANNELS, encode_state  # noqa: E402
+from ai_bot.policy.encoder import GLOBAL_DIM, NUM_ACTIONS, SPATIAL_CHANNELS, encode_action_id, encode_state  # noqa: E402
 from ai_bot.policy.network import ClashActorCritic  # noqa: E402
 from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
 from ai_bot.policy.universal import UniversalPolicy  # noqa: E402
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES  # noqa: E402
-from ai_bot.training.distill_tactical import _action_to_id, _find_engine  # noqa: E402
+from ai_bot.training.distill_tactical import _find_engine  # noqa: E402
 from ai_bot.training.selfplay import (  # noqa: E402
     SelfPlayPool,
     battle_state_to_canonical_for_team,
@@ -81,7 +81,7 @@ def distill_universal(
             info: dict = {}
             while not done:
                 can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=0, rng=rng, domain_randomization=True)
-                aid = _action_to_id(teacher.select_action(can))
+                aid = encode_action_id(teacher.select_action(can))
                 if not obs["action_mask"][aid]:
                     aid = 0
                 if aid > 0 or rng.random() < 0.22:
@@ -356,6 +356,7 @@ def main() -> None:
     ap.add_argument("--best-margin", type=float, default=0.03, help="Минимальный прирост нижней границы Уилсона для нового 'лучшего'")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    torch.manual_seed(args.seed)
     import ai_bot.training.selfplay as _selfplay  # noqa: E402
 
     _selfplay.ANY_DECK_COUNT = args.any_decks

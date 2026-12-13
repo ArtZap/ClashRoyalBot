@@ -15,9 +15,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ai_bot.policy.encoder import decode_action_id, encode_state
+from ai_bot.policy.encoder import decode_action_id, encode_action_id, encode_state
 from ai_bot.policy.network import ClashActorCritic
-from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, CanonicalState
+from ai_bot.state.schema import Action, CanonicalState
 
 
 @dataclass
@@ -31,14 +31,6 @@ class BattleStep:
     move_id: int | None = None
     time_left_sec: float = 0.0
     crown_diff: float = 0.0
-
-
-def _action_to_id(act: Action) -> int:
-    if act.slot is None or act.slot < 0:
-        return 0
-    tx = max(0, min(ARENA_WIDTH_TILES - 1, int(round(act.tile_x))))
-    ty = max(0, min(ARENA_HEIGHT_TILES - 1, int(round(act.tile_y))))
-    return 1 + act.slot * (ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES) + ty * ARENA_WIDTH_TILES + tx
 
 
 def _tower_sums(state: CanonicalState) -> tuple[float, float]:
@@ -165,7 +157,7 @@ class OnlineBattleLearner:
 
     def record_step(self, state: CanonicalState, action: Action, move_id: int | None = None) -> None:
         """Сохраняет 100% реальных ходов и каждый 6-й WAIT (для баланса классов)."""
-        aid = _action_to_id(action)
+        aid = encode_action_id(action)
         if aid == 0:
             self._wait_counter += 1
             if self._wait_counter % 6 != 0:
@@ -186,6 +178,11 @@ class OnlineBattleLearner:
                         crown_diff=a_cr - e_cr,
                     )
                 )
+
+    def discard_battle(self) -> None:
+        """Забыть шаги боя, чтобы они не попали в следующий."""
+        with self._lock:
+            self._steps.clear()
 
     def finish_battle_async(self, won: bool, move_scores: dict[int, float] | None = None, deck_hash: str | None = None) -> None:
         """Запускает фоновое дообучение по только что завершённому бою (с точными оценками ходов)."""
@@ -332,6 +329,9 @@ class NullOnlineLearner:
         return None
 
     def record_step(self, *args, **kwargs) -> None:
+        return None
+
+    def discard_battle(self) -> None:
         return None
 
     def finish_battle_async(self, *args, **kwargs) -> None:

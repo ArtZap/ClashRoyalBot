@@ -139,15 +139,21 @@ class ArenaDetector:
         if not existing:
             raise FileNotFoundError(f"Не найдены файлы весов детектора: {weight_paths}")
 
-        self.models: list[tuple[torch.nn.Module, dict[int, str]]] = []
+        self.models: list[tuple[torch.nn.Module, torch.Tensor]] = []
         for path in existing:
             ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
             model = (ckpt.get("ema") or ckpt["model"]).float().eval()
+            model.fuse(verbose=False)
             names = dict(model.names)
+            class_ids = torch.tensor(
+                [self.unit2idx.get(names.get(i, ""), i) for i in range(model.model[-1].nc)],
+                dtype=torch.float32,
+                device=self.device,
+            )
             model.to(self.device)
             if self.half:
                 model.half()
-            self.models.append((model, names))
+            self.models.append((model, class_ids))
 
     @torch.inference_mode()
     def detect(
@@ -173,7 +179,7 @@ class ArenaDetector:
         tensor /= 255.0
 
         all_preds: list[torch.Tensor] = []
-        for model, names in self.models:
+        for model, class_ids in self.models:
             out = model(tensor)
             pred = out[0] if isinstance(out, (tuple, list)) else out
             # pred: (1, 4 + nc, N) -> (N, 4 + nc), где последний канал = belong (enemy > 0.5)
@@ -181,20 +187,17 @@ class ArenaDetector:
             nc = p.shape[1] - 4
             boxes_xywh, cls_scores, bel_scores = p.split((4, nc - 1, 1), dim=1)
             confs, cls_ids = cls_scores.max(dim=1, keepdim=True)
-            mask = confs.squeeze(1) > self.conf
-            if not torch.any(mask):
+            selected = (confs.squeeze(1) > self.conf).nonzero(as_tuple=True)[0]
+            if selected.numel() == 0:
                 continue
 
-            boxes_xyxy = _xywh2xyxy(boxes_xywh[mask])
-            confs = confs[mask]
-            cls_ids = cls_ids[mask]
-            bels = (bel_scores[mask] > 0.5).float()
+            boxes_xyxy = _xywh2xyxy(boxes_xywh[selected])
+            confs = confs[selected]
+            cls_ids = cls_ids[selected]
+            bels = (bel_scores[selected] > 0.5).float()
 
             # Маппим локальный индекс класса модели в глобальный unit2idx
-            global_ids = torch.empty_like(cls_ids, dtype=torch.float32)
-            for i, cid in enumerate(cls_ids.squeeze(1).tolist()):
-                cname = names.get(int(cid), "")
-                global_ids[i, 0] = float(self.unit2idx.get(cname, int(cid)))
+            global_ids = class_ids[cls_ids]
 
             all_preds.append(torch.cat((boxes_xyxy, confs, global_ids, bels), dim=1))
 

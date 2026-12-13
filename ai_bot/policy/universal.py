@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from ai_bot.policy.base import Policy, get_card_cost, sanitize_action
+from ai_bot.policy.params import UniversalParams
 from ai_bot.state.card_db import (
     ALLY_SIDE_SPELLS,
     REMOTE_DEPLOY,
@@ -16,9 +17,9 @@ from ai_bot.state.card_db import (
     card as card_info,
     is_unit_name,
 )
-from ai_bot.state.schema import Action, CanonicalState, UnitEntity
+from ai_bot.state.schema import Action, CanonicalState, TowerState, UnitEntity
 
-POLICY_VERSION = "universal-v1"
+POLICY_VERSION = "universal-v4"
 
 # Базовое HP башни принцессы на 1-м уровне (в масштабе cards.json) для оценки добивания спеллом
 PRINCESS_TOWER_BASE_HP = 1400.0
@@ -29,25 +30,59 @@ def _dist(ax: float, ay: float, bx: float, by: float) -> float:
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
+def game_mode(towers: TowerState, margin: float = 0.05) -> str:
+    """'leading' | 'trailing' | 'even': по коронам, при равенстве по HP самой слабой башни."""
+    ours = (towers.enemy_left <= 0.0) + (towers.enemy_right <= 0.0)
+    theirs = (towers.ally_left <= 0.0) + (towers.ally_right <= 0.0)
+    if ours != theirs:
+        return "leading" if ours > theirs else "trailing"
+    enemy = min(h for h in (towers.enemy_left, towers.enemy_right, towers.enemy_king) if h > 0.0) if any((towers.enemy_left, towers.enemy_right, towers.enemy_king)) else 0.0
+    ally = min(h for h in (towers.ally_left, towers.ally_right, towers.ally_king) if h > 0.0) if any((towers.ally_left, towers.ally_right, towers.ally_king)) else 0.0
+    if abs(ally - enemy) <= margin:
+        return "even"
+    return "leading" if enemy < ally else "trailing"
+
+
 class UniversalPolicy(Policy):
     """Универсальная политика по ролям карт из CardDB + учёт state.opponent."""
 
-    def __init__(self) -> None:
+    def __init__(self, params: UniversalParams | None = None, deck: list[str] | None = None,
+                 score_aware: bool = False) -> None:
+        self.score_aware = score_aware
+        self.last_mode: str | None = None
+        self.params = params or UniversalParams()
+        self._known_deck = {canon(c) for c in deck or [] if canon(c)}
         self.last_value: float = 0.0
         self.last_confidence: float = 1.0
         self.last_raw_action: Action = Action(slot=None)
         self.last_sanitized_changed: bool = False
         self.last_role: str = "general"
 
-        self._seen_deck: set[str] = set()
+        self._seen_deck: set[str] = set(self._known_deck)
         self._last_ts: float = -1.0
+        self._last_battle_elapsed: float = 0.0
         self._last_time_left: float = 999.0
 
     def _update_deck_memory(self, state: CanonicalState) -> None:
+        if self._known_deck:
+            visible = {canon(c) for c in [*state.hand[:4], state.next_card] if c} - {"", "unknown", None}
+            if not visible:
+                return  # пустая рука не говорит ни о новом бое, ни о колоде
+            if visible - self._known_deck:
+                # на руках чужая карта: колода в collection.json устарела
+                self._known_deck = set()
+                self._seen_deck.clear()
         # Новый бой -> очищаем память о колоде
-        if state.timestamp + 5.0 < self._last_ts or state.time_left_sec > self._last_time_left + 15.0:
-            self._seen_deck.clear()
+        elapsed_reset = state.battle_elapsed_sec + 5.0 < self._last_battle_elapsed
+        legacy_clock_reset = (
+            state.battle_elapsed_sec == self._last_battle_elapsed == 0.0
+            and not state.overtime
+            and state.time_left_sec > self._last_time_left + 15.0
+        )
+        if state.timestamp + 5.0 < self._last_ts or elapsed_reset or legacy_clock_reset:
+            self._seen_deck = set(self._known_deck)
         self._last_ts = state.timestamp
+        self._last_battle_elapsed = state.battle_elapsed_sec
         self._last_time_left = state.time_left_sec
 
         for c in state.hand[:4]:
@@ -79,7 +114,7 @@ class UniversalPolicy(Policy):
                 continue
             info = card_info(slug)
             cost = info.cost or get_card_cost(slug, 4)
-            if state.ally_elixir >= cost + 0.15:
+            if state.ally_elixir >= cost + self.params.elixir_margin:
                 res.append((i, info))
         return res
 
@@ -152,7 +187,9 @@ class UniversalPolicy(Policy):
                 continue
             best_t = min((t for t in towers if 0.0 < t[2] <= thr), key=lambda t: t[2], default=None)
             if best_t is not None:
-                return self._commit(Action(slot=slot_i, tile_x=best_t[0], tile_y=best_t[1]), state, val=0.95, role="lethal")
+                act = self._commit(Action(slot=slot_i, tile_x=best_t[0], tile_y=best_t[1]), state, val=0.95, role="lethal")
+                if act.slot is not None:
+                    return act
         return None
 
     def _try_value_spell(
@@ -162,6 +199,7 @@ class UniversalPolicy(Policy):
         enemies: list[UnitEntity],
         allies: list[UnitEntity],
     ) -> Action | None:
+        enemies = [u for u in enemies if not u.is_ghost]
         if not enemies:
             return None
         alive_towers = [
@@ -297,6 +335,135 @@ class UniversalPolicy(Policy):
             ty = min(29.0, ty + 1.5)
         return tx, ty
 
+    @staticmethod
+    def _defenders_cover_lane(
+        towers: TowerState, threats: list[UnitEntity], allies: list[UnitEntity],
+    ) -> bool:
+        """Проверяет, хватит ли уже выставленных войск, пока враг ещё далеко от башни."""
+        front = max(threats, key=lambda unit: unit.y)
+        left = front.x < 9.0
+        tower_hp = towers.ally_left if left else towers.ally_right
+        active = [(unit, card_info(unit.name)) for unit in threats if not unit.is_ghost]
+        if tower_hp <= 0.20 or not 1 <= len(active) <= 4:
+            return False
+        if any((unit.x < 9.0) != left or not 15.0 <= unit.y <= 23.0 or info.kind != "troop"
+               for unit, info in active):
+            return False
+        cover = [
+            card_info(unit.name) for unit in allies
+            if not unit.is_ghost and unit.hp_ratio > 0.25 and unit.y >= 15.0
+            and _dist(unit.x, unit.y, front.x, front.y) < 6.0
+        ]
+        ground_dps = sum(info.dps_unit for info in cover if info.attacks_ground and not info.buildings_only)
+        dps = ground_dps
+        if any(info.flying for _, info in active):
+            air_dps = sum(info.dps_unit for info in cover if info.attacks_air and not info.buildings_only)
+            dps = min(ground_dps, air_dps)
+        remaining_hp = sum(max(info.hp_unit, 1.0) * unit.hp_ratio for unit, info in active)
+        time_budget = 3.25 if len(active) == 1 else 2.65
+        return dps > 0.0 and remaining_hp <= dps * time_budget
+
+    def _defend_siege(
+        self, state: CanonicalState, playable: list[tuple[int, CardInfo]],
+        allies: list[UnitEntity], enemies: list[UnitEntity],
+    ) -> Action | None:
+        """Отвечает на осаду с чужой половины, пока здание достаёт до нашей башни."""
+        for target in sorted(enemies, key=lambda unit: unit.y, reverse=True):
+            info = card_info(target.name)
+            if target.is_ghost or info.kind != "building" or not info.has("siege"):
+                continue
+            tower_x, tower_hp = (
+                (3.5, state.towers.ally_left) if target.x < 9.0 else (14.5, state.towers.ally_right)
+            )
+            if tower_hp <= 0.0 or _dist(target.x, target.y, tower_x, 25.5) > info.range_tiles + 1.0:
+                continue
+            if any(
+                not unit.is_ghost and unit.hp_ratio >= 0.25 and card_info(unit.name).kind == "troop"
+                and _dist(unit.x, unit.y, target.x, target.y) <= max(4.5, card_info(unit.name).range_tiles)
+                for unit in allies
+            ):
+                continue
+            candidates = [
+                (slot, defender) for slot, defender in playable
+                if defender.kind == "troop" and not defender.has("remote")
+                and (defender.attacks_ground or defender.buildings_only)
+            ]
+            if not candidates:
+                continue
+
+            def score(candidate: tuple[int, CardInfo]) -> float:
+                _, defender = candidate
+                health = min(defender.hp_unit, 750.0) / 200.0 if not defender.flying else 0.0
+                if info.slug == "mortar":
+                    health *= 0.65
+                damage = min(defender.dps_total, 180.0) / 70.0
+                return (health + damage + 0.5 * defender.has("ranged")) / max(1, defender.cost)
+
+            slot, _ = max(candidates, key=score)
+            x = max(2.5, min(15.5, target.x))
+            y = 17.5 if target.y < 17.0 else max(17.5, min(23.5, target.y + 1.0))
+            return self._commit(Action(slot, x, y), state, val=0.44, role="def_siege")
+        return None
+
+    def _intercept_urgent_rush(
+        self, state: CanonicalState, playable: list[tuple[int, CardInfo]],
+        allies: list[UnitEntity], enemies: list[UnitEntity],
+    ) -> Action | None:
+        """Перехватывает быстрый винкон до контакта с повреждённой башней."""
+        rushed = []
+        for unit in enemies:
+            if unit.is_ghost or unit.y < 13.75 or unit.hp_ratio < 0.12:
+                continue
+            info = card_info(unit.name)
+            if not (info.has("fast_win_con") and info.buildings_only):
+                continue
+            left = unit.x < 9.0
+            hp = state.towers.ally_left if left else state.towers.ally_right
+            tower_x = 3.5 if left else 14.5
+            gap = max(0.0, _dist(unit.x, unit.y, tower_x, 25.5) - 2.4 - max(0.5, info.range_tiles))
+            eta = gap / max(0.65, info.speed * 0.02)
+            if hp > 0.0 and eta <= 4.2:
+                rushed.append((eta, unit, info, hp))
+        if not rushed:
+            return None
+
+        eta, target, info, hp = min(rushed, key=lambda row: row[0])
+        if eta > 2.65 or hp > 0.72:
+            return None
+        nearby_building = False
+        for ally in allies:
+            if ally.is_ghost:
+                continue
+            distance = _dist(ally.x, ally.y, target.x, target.y)
+            defender = card_info(ally.name)
+            nearby_building |= distance < 5.0 and defender.kind == "building"
+            hits_target = defender.attacks_air if info.flying else defender.attacks_ground
+            if distance < 2.6 and ally.hp_ratio > 0.25 and not defender.buildings_only and hits_target and defender.dps_unit > 55:
+                return None
+        one_shot = {"fire-spirit", "ice-spirit", "electro-spirit", "heal-spirit"}
+        candidates = []
+        for slot, defender in playable:
+            if defender.has("def_building") and eta > 1.25:
+                if nearby_building:
+                    continue
+                x = 7.5 if target.x < 9.0 else 10.5
+                y = min(23.5, max(19.5, target.y + 1.5))
+                candidates.append((2.3 - 0.18 * defender.cost, slot, x, y))
+            elif (defender.kind == "troop" and not defender.buildings_only
+                  and (defender.attacks_air if info.flying else defender.attacks_ground)
+                  and defender.dps_unit > 30 and defender.slug not in one_shot):
+                x = max(2.5, min(15.5, target.x))
+                y = max(17.5, min(28.5, target.y + min(3.0, max(1.0, defender.range_tiles - 0.8))))
+                distance = _dist(x, y, target.x, target.y)
+                walk = max(0.0, distance - max(1.0, defender.range_tiles))
+                ready_in = 1.0 + walk / max(0.65, defender.speed * 0.02)
+                damage = min(defender.dps_total, 180.0) * max(0.45, min(2.0, eta - ready_in + 0.65))
+                candidates.append((damage / max(1, defender.cost) / 50.0, slot, x, y))
+        if not candidates:
+            return None
+        _, slot, x, y = max(candidates)
+        return self._commit(Action(slot, x, y), state, val=0.5, role="def_contact")
+
     def _defend(
         self,
         state: CanonicalState,
@@ -305,6 +472,9 @@ class UniversalPolicy(Policy):
         allies: list[UnitEntity],
         enemies: list[UnitEntity],
     ) -> Action:
+        if self._defenders_cover_lane(state.towers, threats, allies):
+            return self._commit(Action(slot=None), state, role="def_covered")
+
         left_th = [u for u in threats if u.x < 9.0]
         right_th = [u for u in threats if u.x >= 9.0]
 
@@ -319,9 +489,10 @@ class UniversalPolicy(Policy):
         is_left = l_score >= r_score
         front = max(focus, key=lambda u: u.y)
 
-        # Анти-оверкоммит
+        # Анти-оверкоммит (не ждём, если идёт угроза по зданиям вроде Giant / Hog Rider / Battle Ram)
+        has_bldg_threat = any(card_info(u.name).buildings_only for u in focus)
         defenders_near = [a for a in allies if a.y >= 16.0 and _dist(a.x, a.y, front.x, front.y) <= 5.5]
-        if len(defenders_near) >= 2 and state.ally_elixir < 4.8 and front.y < 23.0:
+        if not has_bldg_threat and len(defenders_near) >= 2 and state.ally_elixir < 4.8 and front.y < 23.0:
             return self._commit(Action(slot=None), state, val=0.1, role="def_wait")
 
         air_th = [u for u in focus if card_info(u.name).flying]
@@ -499,6 +670,10 @@ class UniversalPolicy(Policy):
         if act is not None:
             return act
 
+        urgent = self._intercept_urgent_rush(state, playable, allies, enemies)
+        if urgent is not None:
+            return urgent
+
         # 2. Выгодные заклинания (value + поддержка пуша)
         act = self._try_value_spell(state, playable, enemies, allies)
         if act is not None:
@@ -509,13 +684,22 @@ class UniversalPolicy(Policy):
         if threats:
             return self._defend(state, playable, threats, allies, enemies)
 
+        siege_defense = self._defend_siege(state, playable, allies, enemies)
+        if siege_defense is not None:
+            return siege_defense
+
+        p = self.params
+        mode = game_mode(state.towers, p.tiebreak_hp_margin) if self.score_aware else None
+        self.last_mode = mode
+        hold = mode == "leading" and (state.overtime or state.time_left_sec <= p.lead_hold_sec)  # только защита и цикл
+
         # 4. Поддержка идущего пуша и КОНТРАТАКА (на нашей половине чисто)
         ally_tanks = [
             a for a in allies
             if (card_info(a.name).has("slow_win_con") or card_info(a.name).has("tank")) and 10.0 <= a.y <= 25.5
         ]
         # 4a. Подставляем саппорт за спину нашему танку
-        if ally_tanks and state.ally_elixir >= 4.0:
+        if not hold and ally_tanks and state.ally_elixir >= self.params.support_min_elixir:
             tank = min(ally_tanks, key=lambda a: a.y)
             nearby_sup = [a for a in allies if a is not tank and _dist(a.x, a.y, tank.x, tank.y) <= 5.5]
             if len(nearby_sup) < 2:
@@ -537,22 +721,25 @@ class UniversalPolicy(Policy):
         # 4b. КОНТРАТАКА: наш выживший защитник подходит к мосту -> ставим винкон перед ним (или remote на башню)
         push_sup = [
             a for a in allies
-            if 15.5 <= a.y <= 23.0
-            and a.hp_ratio >= 0.35
+            if self.params.counter_y_min <= a.y <= self.params.counter_y_max
+            and a.hp_ratio >= self.params.counter_min_hp
             and card_info(a.name).kind == "troop"
-            and card_info(a.name).cost >= 3
+            and card_info(a.name).cost >= self.params.counter_min_cost
             and not card_info(a.name).has("win_con")
         ]
-        if push_sup and not ally_tanks:
+        if not hold and push_sup and not ally_tanks:
             wc_cands = [(slot_i, c) for slot_i, c in playable if c.has("win_con") and not c.has("siege")]
             if wc_cands:
                 lead = min(push_sup, key=lambda a: a.y)
                 lane_x = 3.5 if lead.x < 9.0 else 14.5
                 slot_i, c = wc_cands[0]
                 if c.has("remote"):
-                    tx = lane_x + (1.2 if c.slug == "miner" else 0.0)
-                    return self._commit(Action(slot=slot_i, tile_x=tx, tile_y=6.0), state, val=0.65, role="counterpush")
-                return self._commit(Action(slot=slot_i, tile_x=lane_x, tile_y=17.5), state, val=0.65, role="counterpush")
+                    lane_hp = state.towers.enemy_left if lane_x < 9.0 else state.towers.enemy_right
+                    if lane_hp > 0.0:
+                        tx = lane_x + (1.2 if c.slug == "miner" else 0.0)
+                        return self._commit(Action(slot=slot_i, tile_x=tx, tile_y=6.0), state, val=0.65, role="counterpush")
+                else:
+                    return self._commit(Action(slot=slot_i, tile_x=lane_x, tile_y=17.5), state, val=0.65, role="counterpush")
 
         # 4c. Прикрываем стоящий siege (X-Bow / Mortar)
         ally_siege = [a for a in allies if card_info(a.name).has("siege")]
@@ -572,33 +759,39 @@ class UniversalPolicy(Policy):
 
         # Elixir Collector — ставим когда безопасно и много эликсира
         for slot_i, c in playable:
-            if c.has("pump") and state.ally_elixir >= 8.0:
+            if c.has("pump") and state.ally_elixir >= self.params.pump_min_elixir:
                 return self._commit(Action(slot=slot_i, tile_x=9.0, tile_y=25.5), state, val=0.45, role="pump")
 
-        base_push = 7.0 if state.elixir_rate >= 2 else 8.5
-        if ctr_out or elx_adv >= 2.0:
-            base_push -= 1.0  # окно для наказания!
+        base_push = p.push_base_2x if state.elixir_rate >= 2 else p.push_base_1x
+        if ctr_out or elx_adv >= p.push_window_elixir_adv:
+            base_push -= p.push_window_discount  # окно для наказания!
         elif ctr_in_hand and state.elixir_rate == 1:
-            base_push = max(base_push, 9.2)  # у врага контрпик в руке -> копим на полный пуш
+            base_push = max(base_push, p.push_vs_counter)  # у врага контрпик в руке -> копим на полный пуш
+
+        if mode == "trailing" and (state.overtime or state.time_left_sec <= p.trail_push_sec):
+            base_push -= p.trail_push_discount
 
         lane_x = self._choose_attack_lane_x(state, enemies, archetype)
+        attack = [] if hold else playable
 
         # 5a. Быстрый винкон (Hog, Ram, Balloon, Royal Hogs, Wall Breakers): может давить чуть раньше
-        fast_wcs = [(slot_i, c) for slot_i, c in playable if c.has("fast_win_con")]
-        if fast_wcs and state.ally_elixir >= max(5.5, base_push - 1.5):
+        fast_wcs = [(slot_i, c) for slot_i, c in attack if c.has("fast_win_con")]
+        if fast_wcs and state.ally_elixir >= max(p.fast_push_min, base_push - p.fast_push_discount):
             slot_i, _ = fast_wcs[0]
             return self._commit(Action(slot=slot_i, tile_x=lane_x, tile_y=17.5), state, val=0.48, role="push_fast")
 
         # 5b. Удалённый винкон (Miner, Goblin Barrel, Graveyard, Goblin Drill)
-        rem_wcs = [(slot_i, c) for slot_i, c in playable if c.has("remote")]
-        if rem_wcs and state.ally_elixir >= max(rem_wcs[0][1].cost + 2.0, base_push - 1.5):
+        rem_wcs = [(slot_i, c) for slot_i, c in attack if c.has("remote")]
+        if rem_wcs and state.ally_elixir >= max(rem_wcs[0][1].cost + 2.0, base_push - p.fast_push_discount):
             slot_i, c = rem_wcs[0]
+            if state.towers.enemy_left <= 0.0 and state.towers.enemy_right <= 0.0:
+                return self._commit(Action(slot=slot_i, tile_x=9.0, tile_y=3.0), state, val=0.48, role="push_remote")
             tx = lane_x + (1.2 if c.slug == "miner" else 0.0)
             ty = 5.5 if c.slug == "graveyard" else 6.0
             return self._commit(Action(slot=slot_i, tile_x=tx, tile_y=ty), state, val=0.48, role="push_remote")
 
         # 5c. Медленный танк (Giant, Golem, Lava Hound, RG, E-Giant) — СТРОГО сзади за королём!
-        slow_wcs = [(slot_i, c) for slot_i, c in playable if c.has("slow_win_con")]
+        slow_wcs = [(slot_i, c) for slot_i, c in attack if c.has("slow_win_con")]
         if slow_wcs and state.ally_elixir >= base_push:
             slot_i, c = slow_wcs[0]
             # Royal Giant в 2x можно ставить сразу на мост, остальных — за короля чтобы накопить на саппорт
@@ -606,14 +799,14 @@ class UniversalPolicy(Policy):
             return self._commit(Action(slot=slot_i, tile_x=lane_x, tile_y=ty), state, val=0.5, role="push_slow")
 
         # 5d. Siege (X-Bow, Mortar) — к мосту со своей стороны при запасе на защиту
-        siege_wcs = [(slot_i, c) for slot_i, c in playable if c.has("siege")]
+        siege_wcs = [(slot_i, c) for slot_i, c in attack if c.has("siege")]
         if siege_wcs and state.ally_elixir >= max(siege_wcs[0][1].cost + 2.5, base_push):
             slot_i, _ = siege_wcs[0]
             tx = 4.0 if lane_x < 9.0 else 14.0
             return self._commit(Action(slot=slot_i, tile_x=tx, tile_y=18.2), state, val=0.48, role="push_siege")
 
         # 5e. Нет винкона в руке, но эликсир >= 8.8 -> прокручиваем дешёвого юнита за королём (без утечки!)
-        if state.ally_elixir >= 8.8:
+        if state.ally_elixir >= p.cycle_min_elixir:
             cyc = [
                 (slot_i, c) for slot_i, c in playable
                 if c.kind == "troop" and not c.has("win_con")

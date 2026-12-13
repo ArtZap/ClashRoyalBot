@@ -7,6 +7,7 @@ import time
 import numpy as np
 
 from ai_bot.bridge.tablet import TabletBridge
+from ai_bot.menu.result import doubts
 
 
 def _crop_norm(frame: np.ndarray, x1: float, y1: float, x2: float, y2: float) -> np.ndarray:
@@ -71,8 +72,22 @@ class MenuAutomator:
         self._last_step_ts = 0.0
         self._unknown_streak = 0
         self._pending_battle_result = False
+        self.last_result: dict = {}
         self._last_towers = None
         self.status_message = ""
+
+    def _dump_unknown_screen(self, frame: np.ndarray) -> None:
+        """Сохраняет кадр неизвестного экрана в ai_bot/logs (путь относительно пакета, без хардкода ОС)."""
+        try:
+            import cv2
+            from pathlib import Path
+
+            dump = Path(__file__).resolve().parents[1] / "logs" / "unknown_screen.png"
+            dump.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(dump), frame)
+            print(f"[WARN] Застрял на неизвестном экране! Скриншот сохранён в {dump}")
+        except Exception as exc:  # диагностика не должна ронять цикл меню
+            print(f"[WARN] Не удалось сохранить скриншот неизвестного экрана: {exc}")
 
     def mark_battle_active(self, towers) -> None:
         """Вызывается во время боя (>10с), чтобы точно засчитать ровно 1 исход и знать финальные башни."""
@@ -318,6 +333,7 @@ class MenuAutomator:
                         best_cyan = max(best_cyan, cy)
                     if ally_c > 0 or enemy_c > 0:
                         break
+                screen_ally, screen_enemy = ally_c, enemy_c
                 if ally_c == enemy_c and self._last_towers is not None:
                     t = self._last_towers
                     t_ally_c = 3 if t.enemy_king <= 0.05 else int(t.enemy_left <= 0.05) + int(t.enemy_right <= 0.05)
@@ -336,6 +352,11 @@ class MenuAutomator:
                     self.draws += 1
                     res_tag = "DRAW"
                     won_flag = None
+                why = doubts(screen_ally, screen_enemy, best_cyan, self._last_towers) if won_flag is not None else []
+                self.last_result = {"crowns": [ally_c, enemy_c], "screen_crowns": [screen_ally, screen_enemy],
+                                    "cyan": round(best_cyan, 4), "uncertain": bool(why), "doubts": why}
+                if why:
+                    print(f"[RESULT] сомнительный результат: {'; '.join(why)}")
                 self.status_message = (
                     f"Бой #{self.battles_finished} ({res_tag} {ally_c}:{enemy_c}) | W:{self.wins} L:{self.losses} D:{self.draws}"
                 )
@@ -366,6 +387,8 @@ class MenuAutomator:
 
         # Неизвестный экран (загрузка боя, сундук, выбор награды, всплывающее окно)
         self._unknown_streak += 1
+        if self._unknown_streak == 4:
+            self._dump_unknown_screen(frame)
         if self._unknown_streak == 1:
             # На 1-м цикле (~1.5с) просто ждём (часто это загрузка арены перед боем)
             self.status_message = "Жду загрузки экрана..."
@@ -376,15 +399,7 @@ class MenuAutomator:
             self._safe_tap(bridge, 0.50, 0.58, delay=0.8)
             return "tap_dialog"
 
-        # Watchdog: если застряли > 3 циклов — сохраняем скриншот для диагностики и жмём вкладку Бой + Back
-        if self._unknown_streak == 4:
-            import cv2
-            from pathlib import Path
-            dump = Path("/mnt/addmem/ClashRoyale/ai_bot/logs/unknown_screen.png")
-            dump.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(dump), frame)
-            print(f"[WARN] Застрял на неизвестном экране! Скриншот сохранён в {dump}")
-
+        # Watchdog: застряли > 4 циклов — жмём вкладку Бой (скриншот уже сохранён на 4-м цикле выше)
         # Если открыто модальное окно с красным крестиком справа сверху (карточка карты / окно события)
         if _red_badge_ratio(_crop_norm(frame, 0.87, 0.26, 0.95, 0.31)) > 0.20:
             self.status_message = "Закрываю модальное окно (крестик)"

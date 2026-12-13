@@ -14,10 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ai_bot.policy.encoder import encode_state  # noqa: E402
+from ai_bot.policy.encoder import encode_action_id, encode_state  # noqa: E402
 from ai_bot.policy.network import ClashActorCritic  # noqa: E402
 from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
-from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action  # noqa: E402
 from ai_bot.training.selfplay import battle_state_to_canonical_for_team  # noqa: E402
 from ai_bot.training.sim_env import SimToRealEnv  # noqa: E402
 
@@ -34,14 +33,6 @@ def _find_engine(obj, depth: int = 0):
         if res is not None:
             return res
     return None
-
-
-def _action_to_id(act: Action) -> int:
-    if act.slot is None or act.slot < 0:
-        return 0
-    tx = max(0, min(ARENA_WIDTH_TILES - 1, int(round(act.tile_x))))
-    ty = max(0, min(ARENA_HEIGHT_TILES - 1, int(round(act.tile_y))))
-    return 1 + act.slot * (ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES) + ty * ARENA_WIDTH_TILES + tx
 
 
 def main() -> None:
@@ -66,7 +57,7 @@ def main() -> None:
             while not done:
                 can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=0, rng=rng, domain_randomization=True)
                 act = pol.select_action(can)
-                aid = _action_to_id(act)
+                aid = encode_action_id(act)
                 if not obs["action_mask"][aid]:
                     aid = 0
                 if aid > 0 or rng.random() < 0.22:

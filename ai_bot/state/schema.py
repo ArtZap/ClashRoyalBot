@@ -24,6 +24,7 @@ class UnitEntity:
     confidence: float = 1.0
     vx: float = 0.0  # скорость по X (клеток/сек)
     vy: float = 0.0  # скорость по Y (клеток/сек, >0 = вниз к нашим башням)
+    is_ghost: bool = False  # True = юнит не виден в этом кадре, позиция экстраполирована (velocity-tracker)
 
 
 @dataclass(slots=True)
@@ -60,6 +61,8 @@ class CanonicalState:
     towers: TowerState = field(default_factory=TowerState)
     units: list[UnitEntity] = field(default_factory=list)
     opponent: OpponentEstimate = field(default_factory=OpponentEstimate)
+    overtime: bool = False
+    battle_elapsed_sec: float = 0.0
 
 
 @dataclass(slots=True)

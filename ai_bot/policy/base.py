@@ -127,7 +127,9 @@ def sanitize_action(action: Action, state: CanonicalState) -> Action:
                 0.0 < hp < 0.35 and ((x - tx) ** 2 + (y - ty) ** 2) ** 0.5 <= 3.2
                 for x, y, hp in tower_targets
             )
-            if not near_enemies and not near_low_tower:
+            # Призраки (экстраполяция при пропуске YOLO) не повод тратить заклинание: цель могла уже умереть
+            real_near = [u for u in near_enemies if not getattr(u, "is_ghost", False)]
+            if not real_near and not near_low_tower:
                 return Action(slot=None)
             # Не тратим тяжёлые заклинания (4+ эликсира) на 1-4 мелких скелетов/гоблинов, которых убьёт башня
             if info.has("spell_big") and not near_low_tower:
