@@ -107,6 +107,17 @@ def card_features_v2(card_name: str) -> np.ndarray:
     return arr
 
 
+# Запрещённые клетки на своей половине (углы реки, хитбокс короля, углы задней линии — 1 в 1 с RoyaleGym)
+_BLOCKED_OWN_TILES: tuple[tuple[int, int], ...] = (
+    (17, 0), (17, 17),
+    (28, 7), (28, 8), (28, 9),
+    (29, 7), (29, 8), (29, 9),
+    (30, 7), (30, 8), (30, 9),
+    (31, 0), (31, 1), (31, 2), (31, 3), (31, 4), (31, 5),
+    (31, 12), (31, 13), (31, 14), (31, 15), (31, 16), (31, 17),
+)
+
+
 def encode_state_v2(
     state: CanonicalState,
     rng: np.random.Generator | None = None,
@@ -274,7 +285,9 @@ def encode_state_v2(
             if is_anywhere:
                 pos_mask[i, 1:31, 0:18] = True
             else:
-                pos_mask[i, 17:31, 0:18] = True
+                pos_mask[i, 17:32, 0:18] = True
+                for by, bx in _BLOCKED_OWN_TILES:
+                    pos_mask[i, by, bx] = False
                 if t.enemy_left <= 0.0:
                     pos_mask[i, 11:17, 0:9] = True
                 if t.enemy_right <= 0.0:

@@ -425,9 +425,12 @@ def run_ppo(
     best_path = out_dir / "policy_v2_best.pt"
     latest_path = out_dir / "policy_v2_latest.pt"
 
-    ref_model = copy.deepcopy(model).to(device).eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    use_kl = (args.kl_start > 1e-6) or (args.kl_end > 1e-6)
+    ref_model = None
+    if use_kl:
+        ref_model = copy.deepcopy(model).to(device).eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
 
     init_opp_probs = {
         "selfplay": args.opp_selfplay,
@@ -438,7 +441,7 @@ def run_ppo(
     vec_env = SubprocClashVecEnv(
         num_envs=args.num_envs,
         seed=args.seed,
-        domain_randomization=True,
+        domain_randomization=(not args.no_dr),
         deck_mode="train",
         any_decks=args.any_decks,
         twink_prob=args.twink_prob,
@@ -494,7 +497,7 @@ def run_ppo(
                     for k in obs_keys
                 }
                 with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                    rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=0.85, pos_temperature=0.5)
+                    rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=1.0, pos_temperature=1.0)
                 rc_np = rc_t.cpu().numpy()
                 rp_np = rp_t.cpu().numpy()
                 for j, env_i in enumerate(sp_idx):
@@ -637,7 +640,7 @@ def run_ppo(
                         policy_loss = -torch.min(surr1, surr2).mean()
                         value_loss = F.smooth_l1_loss(val, ret_b)
 
-                        if kl_beta > 1e-6:
+                        if ref_model is not None and kl_beta > 1e-6:
                             with torch.inference_mode():
                                 ref_c, ref_p, _ = ref_model.forward_dict(obs_b)
                             kl = _factored_kl(c_logits, p_logits, ref_c, ref_p, obs_b["slot_mask"], obs_b["pos_mask"], c_b)
@@ -733,6 +736,7 @@ def main() -> None:
     ap.add_argument("--eval-episodes", type=int, default=24)
     ap.add_argument("--any-decks", type=int, default=400)
     ap.add_argument("--twink-prob", type=float, default=0.05)
+    ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
