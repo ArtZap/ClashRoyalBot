@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ai_bot.policy.encoder import encode_action_id  # noqa: E402
 from ai_bot.policy.encoder_v2 import (  # noqa: E402
     NUM_POSITIONS,
     encode_action_v2,
@@ -328,41 +329,54 @@ def evaluate_holdout_v2(
     seed_base: int = 26000,
     deck_mode: str = "holdout",
 ) -> tuple[float, int, int, int]:
-    """Оценка модели против UniversalPolicy на незнакомых колодах (blue + red)."""
+    """Симметричная оценка модели против UniversalPolicy на незнакомых колодах (Blue + Red, 2*episodes матчей)."""
     model.eval()
     engine = royalegym.RustEngine()
     mutator = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
-    env = royalegym.ClashGymEnv(engine=engine, opponent=royalegym.DefendOpponent(), state_mutator=mutator)
-    eng = env.parallel.engine
+    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator)
+    eng = par.engine
     cards = eng.cards() if callable(eng.cards) else eng.cards
     id_to_name = {c.card_id: c.name for c in cards}
-    env.opponent = make_policy_opponent(eng, id_to_name, UniversalPolicy())
+    univ = UniversalPolicy()
 
     w = l = d = 0
     for ep in range(episodes):
-        sim_obs, _ = env.reset(seed=seed_base + ep)
-        done = False
-        info: dict = {}
-        while not done:
-            can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=0)
-            obs = encode_state_v2(can)
-            sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_obs.get("action_mask"))
-            obs["slot_mask"] = sm
-            obs["pos_mask"] = pm
-            obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(device) for k, v in obs.items()}
-            c_act, p_act, _, _ = model.act(obs_t, deterministic=True)
-            sim_aid = canonical_action_to_sim(factored_to_flat_action_id(int(c_act.item()), int(p_act.item())))
-            sim_obs, _, term, trunc, info = env.step(sim_aid)
-            done = bool(term or trunc)
-        out = int(info.get("outcome", 0))
-        if out > 0:
-            w += 1
-        elif out < 0:
-            l += 1
-        else:
-            d += 1
-    env.close()
-    return 100.0 * w / max(1, episodes), w, l, d
+        for cand_team in (0, 1):
+            raw_obs, _ = par.reset(seed=seed_base + ep)
+            done = False
+            infos: dict = {}
+            while not done:
+                st = eng.state()
+                acts = {}
+                for t_idx, key in ((0, "blue"), (1, "red")):
+                    mask = raw_obs[key].get("action_mask")
+                    can = battle_state_to_canonical_for_team(st, id_to_name, team=t_idx)
+                    if t_idx == cand_team:
+                        obs = encode_state_v2(can)
+                        sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], mask)
+                        obs["slot_mask"] = sm
+                        obs["pos_mask"] = pm
+                        obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(device) for k, v in obs.items()}
+                        c_act, p_act, _, _ = model.act(obs_t, deterministic=True)
+                        aid = canonical_action_to_sim(factored_to_flat_action_id(int(c_act.item()), int(p_act.item())))
+                    else:
+                        aid = canonical_action_to_sim(encode_action_id(univ.select_action(can)))
+                    if mask is not None and not mask[aid]:
+                        aid = 0
+                    acts[key] = aid
+                raw_obs, _, terms, truncs, infos = par.step(acts)
+                done = bool(terms["blue"] or truncs["blue"])
+            blue_out = int(infos["blue"].get("outcome", 0))
+            cand_out = blue_out if cand_team == 0 else -blue_out
+            if cand_out > 0:
+                w += 1
+            elif cand_out < 0:
+                l += 1
+            else:
+                d += 1
+    par.close()
+    total = max(1, w + l + d)
+    return 100.0 * w / total, w, l, d
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +429,12 @@ def run_ppo(
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
+    init_opp_probs = {
+        "selfplay": args.opp_selfplay,
+        "universal": args.opp_universal,
+        "tactical": args.opp_tactical,
+        "bots": args.opp_bots,
+    }
     vec_env = SubprocClashVecEnv(
         num_envs=args.num_envs,
         seed=args.seed,
@@ -422,24 +442,26 @@ def run_ppo(
         deck_mode="train",
         any_decks=args.any_decks,
         twink_prob=args.twink_prob,
-        model_config=model.config_dict(),
+        opp_probs=init_opp_probs,
     )
 
-    # Self-play лига прошлых чекпоинтов (на CPU для отправки воркерам)
+    # Self-play лига прошлых чекпоинтов + GPU-модель для батчевого инференса оппонентов
     league: deque[dict[str, torch.Tensor]] = deque(maxlen=8)
-    init_cpu_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    league.append(init_cpu_sd)
-    vec_env.update_selfplay_weights(init_cpu_sd)
+    league.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+    opp_model = copy.deepcopy(model).to(device).eval()
+    for p in opp_model.parameters():
+        p.requires_grad_(False)
 
-    obs = vec_env.reset()
+    obs, red_obs_list = vec_env.reset()
     obs_keys = list(obs.keys())
     N = args.num_envs
     T = args.rollout_steps
     amp_dtype = torch.bfloat16 if (args.amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-    print(f"[PPO] Старт: num_envs={N}, rollout={T} ({N*T} шагов/итер), device={device}, amp={amp_dtype}")
+    print(f"[PPO] Старт v2.1: num_envs={N}, rollout={T} ({N*T} шагов/итер), opps={init_opp_probs}, device={device}, amp={amp_dtype}")
 
-    def _collect_batch(cur_obs: dict[str, np.ndarray]):
+    def _collect_batch(cur_obs: dict[str, np.ndarray], cur_red_list: list[dict[str, np.ndarray] | None]):
         model.eval()
+        opp_model.eval()
         buf_obs = {k: np.empty((T, N, *cur_obs[k].shape[1:]), dtype=cur_obs[k].dtype) for k in obs_keys}
         buf_c = np.empty((T, N), dtype=np.int64)
         buf_p = np.empty((T, N), dtype=np.int64)
@@ -462,7 +484,24 @@ def run_ppo(
             buf_lp[t] = lp_t.float().cpu().numpy()
             buf_val[t] = v_t.float().cpu().numpy()
 
-            cur_obs, rews, dones, infos = vec_env.step(c_np, p_np)
+            # GPU-батчевый инференс для всех selfplay-воркеров (~1-2 мс вместо 6с на CPU!)
+            red_c = np.zeros(N, dtype=np.int64)
+            red_p = np.zeros(N, dtype=np.int64)
+            sp_idx = [i for i, ro in enumerate(cur_red_list) if ro is not None]
+            if sp_idx:
+                red_batch = {
+                    k: torch.from_numpy(np.stack([cur_red_list[i][k] for i in sp_idx], axis=0)).to(device, non_blocking=True)
+                    for k in obs_keys
+                }
+                with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                    rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=0.85, pos_temperature=0.5)
+                rc_np = rc_t.cpu().numpy()
+                rp_np = rp_t.cpu().numpy()
+                for j, env_i in enumerate(sp_idx):
+                    red_c[env_i] = rc_np[j]
+                    red_p[env_i] = rp_np[j]
+
+            cur_obs, cur_red_list, rews, dones, infos = vec_env.step(c_np, p_np, red_c, red_p)
             buf_rew[t] = rews
             buf_done[t] = dones.astype(np.float32)
             for info in infos:
@@ -494,7 +533,7 @@ def run_ppo(
             "adv": adv.reshape(-1),
             "ret": ret.reshape(-1),
         }
-        return cur_obs, batch, ep_outcomes
+        return cur_obs, cur_red_list, batch, ep_outcomes
 
     # 3.1. Базовая оценка до PPO
     wr0, w0, l0, d0 = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
@@ -521,7 +560,7 @@ def run_ppo(
         w_done = 0
         print(f"[WARMUP] Critic Warmup ({args.warmup_steps:,} шагов)...")
         while w_done < args.warmup_steps:
-            obs, batch, _ = _collect_batch(obs)
+            obs, red_obs_list, batch, _ = _collect_batch(obs, red_obs_list)
             w_done += T * N
             model.train()
             total_b = T * N
@@ -555,21 +594,23 @@ def run_ppo(
 
     try:
         while steps < args.total_steps:
+            # Сэмплируем соперника из лиги на этот rollout (на GPU, мгновенно)
+            if len(league) > 1:
+                chosen_sd = league[int(rng_py.integers(0, len(league)))]
+                opp_model.load_state_dict({k: v.to(device, non_blocking=True) for k, v in chosen_sd.items()})
+
             t_it = time.perf_counter()
-            obs, batch, ep_outcomes = _collect_batch(obs)
+            obs, red_obs_list, batch, ep_outcomes = _collect_batch(obs, red_obs_list)
             t_col = time.perf_counter() - t_it
             steps += T * N
 
             frac = min(1.0, steps / max(1, args.total_steps))
-            kl_beta = args.kl_start * (1.0 - frac) + args.kl_end * frac
+            kl_frac = min(1.0, steps / max(1, args.kl_zero_step))
+            kl_beta = args.kl_start * (1.0 - kl_frac) + args.kl_end * kl_frac
             # Линейный спад LR
             cur_lr = args.lr * (1.0 - 0.7 * frac)
             for pg in opt.param_groups:
                 pg["lr"] = cur_lr
-
-            # Постепенно сдвигаем спарринг в сторону selfplay + universal
-            if frac > 0.25:
-                vec_env.set_opp_probs({"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
 
             adv = batch["adv"]
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
@@ -622,10 +663,6 @@ def run_ppo(
                 next_league += args.league_interval
                 snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 league.append(snap)
-                # Раздаём разным воркерам разные снимки из лиги (PFSP-разнообразие)
-                for env_i in range(N):
-                    chosen = league[int(rng_py.integers(0, len(league)))]
-                    vec_env.update_selfplay_weights(chosen, env_indices=[env_i])
 
             # Краткий лог каждой итерации
             ep_str = " ".join(
@@ -686,6 +723,11 @@ def main() -> None:
     ap.add_argument("--ent-coef", type=float, default=0.01)
     ap.add_argument("--kl-start", type=float, default=0.04)
     ap.add_argument("--kl-end", type=float, default=0.0)
+    ap.add_argument("--kl-zero-step", type=int, default=1_500_000, help="К какому шагу KL-штраф к старту уходит в kl_end")
+    ap.add_argument("--opp-selfplay", type=float, default=0.50)
+    ap.add_argument("--opp-universal", type=float, default=0.35)
+    ap.add_argument("--opp-tactical", type=float, default=0.15)
+    ap.add_argument("--opp-bots", type=float, default=0.0)
     ap.add_argument("--eval-interval", type=int, default=100_000)
     ap.add_argument("--league-interval", type=int, default=50_000)
     ap.add_argument("--eval-episodes", type=int, default=24)

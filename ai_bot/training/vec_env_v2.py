@@ -1,4 +1,9 @@
-"""Многопроцессная векторная среда для UniversalClashNet v2 (10x-20x ускорение сбора rollout'ов)."""
+"""Многопроцессная векторная среда v2.1 на ClashParallelEnv с GPU-батчевым Self-Play.
+
+Ключевое ускорение:
+  Воркеры НЕ запускают нейросеть на CPU. При selfplay воркер отдаёт obs_red в главный процесс,
+  который считает действия всех selfplay-оппонентов одним батчем на GPU за ~1-2 мс.
+"""
 
 from __future__ import annotations
 
@@ -8,45 +13,22 @@ from typing import Any
 
 import numpy as np
 import royalegym
-import torch
 
+from ai_bot.policy.encoder import encode_action_id
 from ai_bot.policy.encoder_v2 import (
-    decode_action_v2,
     encode_state_v2,
     factored_to_flat_action_id,
     merge_sim_mask_v2,
 )
-from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2
 from ai_bot.policy.tactical import SmartTacticalPolicy
 from ai_bot.policy.universal import UniversalPolicy
+from ai_bot.training.deck_gen import sample_decks
 from ai_bot.training.selfplay import (
+    _engine_card_names,
     battle_state_to_canonical_for_team,
     build_deck_curriculum,
     canonical_action_to_sim,
-    make_policy_opponent,
 )
-
-
-def _make_v2_selfplay_opponent(engine, id_to_name: dict[int, str], model: UniversalClashNet):
-    """Оппонент team=1 внутри воркера, играющий копией UniversalClashNet на CPU."""
-
-    class _V2SelfPlayOpp:
-        def act(self, obs, legal_mask, rng=None):
-            can = battle_state_to_canonical_for_team(engine.state(), id_to_name, team=1)
-            obs_np = encode_state_v2(can)
-            slot_m, pos_m = merge_sim_mask_v2(obs_np["slot_mask"], obs_np["pos_mask"], legal_mask)
-            obs_np["slot_mask"] = slot_m
-            obs_np["pos_mask"] = pos_m
-            obs_t = {k: torch.from_numpy(v).unsqueeze(0) for k, v in obs_np.items()}
-            with torch.inference_mode():
-                c_act, p_act, _, _ = model.act(obs_t, deterministic=False, temperature=0.85, pos_temperature=0.5)
-            aid = factored_to_flat_action_id(int(c_act.item()), int(p_act.item()))
-            sim_aid = canonical_action_to_sim(aid)
-            if legal_mask is not None and not legal_mask[sim_aid]:
-                return 0
-            return sim_aid
-
-    return _V2SelfPlayOpp()
 
 
 def _tower_hp_sum(towers) -> tuple[float, float, int, int]:
@@ -61,6 +43,38 @@ def _tower_hp_sum(towers) -> tuple[float, float, int, int]:
     return ally_hp, enemy_hp, ally_c, enemy_c
 
 
+def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: float):
+    """Создаёт мутатор колод с усиленной долей siege и cycle (слабых архетипов)."""
+    import ai_bot.training.selfplay as _sp
+
+    _sp.ANY_DECK_COUNT = any_decks
+    _sp.DEFAULT_TWINK_PROB = twink_prob
+    mut = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
+    if deck_mode == "holdout" or mut is None:
+        return mut
+
+    # Дополнительно подмешиваем siege и cycle колоды в обучающий пул (исключая holdout!)
+    cards = engine.cards() if callable(engine.cards) else engine.cards
+    valid_names = {c.name for c in cards}
+    pool_names = _engine_card_names(valid_names)
+    holdout_decks = set(
+        frozenset(d)
+        for d in sample_decks(pool_names, _sp.HOLDOUT_DECK_COUNT, _sp.HOLDOUT_SEED)
+    )
+    extra_siege = [
+        d for d in sample_decks(pool_names, 40, seed=7001, archetype_filter="siege")
+        if frozenset(d) not in holdout_decks
+    ]
+    extra_cycle = [
+        d for d in sample_decks(pool_names, 40, seed=7002, archetype_filter="cycle")
+        if frozenset(d) not in holdout_decks
+    ]
+    if hasattr(mut, "pool") and isinstance(mut.pool, list):
+        mut.pool.extend(extra_siege)
+        mut.pool.extend(extra_cycle)
+    return mut
+
+
 def _worker_loop(
     conn: Connection,
     worker_id: int,
@@ -69,88 +83,94 @@ def _worker_loop(
     deck_mode: str,
     any_decks: int,
     twink_prob: float,
-    model_config: dict | None,
+    init_opp_probs: dict[str, float],
 ) -> None:
-    # Воркер работает строго в 1 поток PyTorch, чтобы не конкурировать за ядра CPU
-    torch.set_num_threads(1)
-    import ai_bot.training.selfplay as _sp
-
-    _sp.ANY_DECK_COUNT = any_decks
-    _sp.DEFAULT_TWINK_PROB = twink_prob
-
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
-    mutator = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
+    mutator = _build_balanced_mutator(engine, deck_mode, any_decks, twink_prob)
+    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator)
+    eng = par.engine
+    cards = eng.cards() if callable(eng.cards) else eng.cards
+    id_to_name = {c.card_id: c.name for c in cards}
+
+    univ_pol = UniversalPolicy()
+    tact_pol = SmartTacticalPolicy()
     basic_opps = [
         royalegym.DefendOpponent(),
         royalegym.PushOpponent(),
         royalegym.PatientOpponent(),
         royalegym.RandomLegalOpponent(),
     ]
-    base_env = royalegym.ClashGymEnv(engine=engine, opponent=basic_opps[0], state_mutator=mutator)
-    eng = base_env.parallel.engine
-    cards = eng.cards() if callable(eng.cards) else eng.cards
-    id_to_name = {c.card_id: c.name for c in cards}
 
-    univ_pol = UniversalPolicy()
-    tact_pol = SmartTacticalPolicy()
-    sp_model: UniversalClashNet | None = None
-    sp_ready = False
-
-    opp_probs: dict[str, float] = {"universal": 0.45, "tactical": 0.25, "bots": 0.15, "selfplay": 0.15}
+    opp_probs = dict(init_opp_probs)
     cur_opp_kind = "universal"
+    cur_basic_opp = basic_opps[0]
+    last_raw_obs: dict[str, dict[str, np.ndarray]] = {}
+
     prev_ally_hp = 3.0
     prev_enemy_hp = 3.0
     prev_ally_c = 0
     prev_enemy_c = 0
 
     def _pick_opponent() -> str:
+        nonlocal cur_basic_opp
         kinds = list(opp_probs.keys())
-        weights = np.array([opp_probs[k] for k in kinds], dtype=np.float64)
-        if not sp_ready and "selfplay" in kinds:
-            weights[kinds.index("selfplay")] = 0.0
+        weights = np.array([max(0.0, float(opp_probs[k])) for k in kinds], dtype=np.float64)
         if weights.sum() <= 0:
             weights = np.ones_like(weights)
         weights /= weights.sum()
         kind = str(rng.choice(kinds, p=weights))
-        if kind == "universal":
-            base_env.opponent = make_policy_opponent(eng, id_to_name, univ_pol)
-        elif kind == "tactical":
-            base_env.opponent = make_policy_opponent(eng, id_to_name, tact_pol)
-        elif kind == "selfplay" and sp_model is not None and sp_ready:
-            base_env.opponent = _make_v2_selfplay_opponent(eng, id_to_name, sp_model)
-        else:
-            kind = "bots"
-            base_env.opponent = basic_opps[int(rng.integers(0, len(basic_opps)))]
+        if kind == "bots":
+            cur_basic_opp = basic_opps[int(rng.integers(0, len(basic_opps)))]
         return kind
 
-    def _encode(sim_obs: dict) -> tuple[dict[str, np.ndarray], Any]:
+    def _encode_team(team: int, sim_mask: np.ndarray | None, dr: bool) -> tuple[dict[str, np.ndarray], Any]:
         st = eng.state()
         can = battle_state_to_canonical_for_team(
             st,
             id_to_name,
-            team=0,
-            rng=rng,
-            domain_randomization=domain_randomization,
+            team=team,
+            rng=rng if dr else None,
+            domain_randomization=dr,
         )
         obs = encode_state_v2(
             can,
-            rng=rng if domain_randomization else None,
-            pos_noise_std=0.25 if domain_randomization else 0.0,
-            unit_drop_prob=0.04 if domain_randomization else 0.0,
+            rng=rng if dr else None,
+            pos_noise_std=0.25 if dr else 0.0,
+            unit_drop_prob=0.04 if dr else 0.0,
         )
-        sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_obs.get("action_mask"))
+        sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_mask)
         obs["slot_mask"] = sm
         obs["pos_mask"] = pm
         return obs, can
 
-    def _reset_ep() -> dict[str, np.ndarray]:
-        nonlocal cur_opp_kind, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
+    def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
+        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
         cur_opp_kind = _pick_opponent()
-        sim_obs, _ = base_env.reset(seed=int(rng.integers(1, 2_000_000_000)))
-        obs, can = _encode(sim_obs)
-        prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can.towers)
-        return obs
+        last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))
+        obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
+        prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
+        obs_red = None
+        if cur_opp_kind == "selfplay":
+            obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
+        return obs_blue, obs_red
+
+    def _compute_non_selfplay_red() -> int:
+        red_raw = last_raw_obs["red"]
+        red_mask = red_raw.get("action_mask")
+        if cur_opp_kind == "universal":
+            can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=1)
+            sim_aid = canonical_action_to_sim(encode_action_id(univ_pol.select_action(can)))
+            if red_mask is not None and not red_mask[sim_aid]:
+                return 0
+            return sim_aid
+        if cur_opp_kind == "tactical":
+            can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=1)
+            sim_aid = canonical_action_to_sim(encode_action_id(tact_pol.select_action(can)))
+            if red_mask is not None and not red_mask[sim_aid]:
+                return 0
+            return sim_aid
+        return int(cur_basic_opp.act(red_raw, red_mask, rng))
 
     try:
         while True:
@@ -158,28 +178,38 @@ def _worker_loop(
             if cmd == "reset":
                 conn.send(_reset_ep())
             elif cmd == "step":
-                card_act, pos_act = payload
-                flat_aid = factored_to_flat_action_id(int(card_act), int(pos_act))
-                sim_aid = canonical_action_to_sim(flat_aid)
-                sim_obs, _, term, trunc, info = base_env.step(sim_aid)
-                done = bool(term or trunc)
-                obs, can = _encode(sim_obs)
+                blue_c, blue_p, red_c, red_p = payload
+                blue_sim = canonical_action_to_sim(factored_to_flat_action_id(int(blue_c), int(blue_p)))
+                blue_mask = last_raw_obs["blue"].get("action_mask")
+                if blue_mask is not None and not blue_mask[blue_sim]:
+                    blue_sim = 0
 
-                ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(can.towers)
-                # Плотный симметричный shaping по урону и коронам
+                if cur_opp_kind == "selfplay":
+                    red_sim = canonical_action_to_sim(factored_to_flat_action_id(int(red_c), int(red_p)))
+                    red_mask = last_raw_obs["red"].get("action_mask")
+                    if red_mask is not None and not red_mask[red_sim]:
+                        red_sim = 0
+                else:
+                    red_sim = _compute_non_selfplay_red()
+
+                last_raw_obs, _, terms, truncs, infos = par.step({"blue": blue_sim, "red": red_sim})
+                done = bool(terms["blue"] or truncs["blue"])
+
+                obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
+                ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(can_blue.towers)
+
                 dmg_dealt = max(0.0, prev_enemy_hp - enemy_hp)
                 dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                 dc_ally = max(0, ally_c - prev_ally_c)
                 dc_enemy = max(0, enemy_c - prev_enemy_c)
                 reward = 0.45 * (dmg_dealt - dmg_taken) + 0.35 * (dc_ally - dc_enemy)
-                if can.ally_elixir >= 9.95:
+                if can_blue.ally_elixir >= 9.95:
                     reward -= 0.005
-
                 prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
 
                 ep_info: dict[str, Any] = {}
                 if done:
-                    outcome = int(info.get("outcome", 0))
+                    outcome = int(infos["blue"].get("outcome", 0))
                     if outcome > 0:
                         reward += 2.0
                     elif outcome < 0:
@@ -190,28 +220,26 @@ def _worker_loop(
                         "crowns_ally": ally_c,
                         "crowns_enemy": enemy_c,
                     }
-                    obs = _reset_ep()
+                    obs_blue, obs_red = _reset_ep()
+                else:
+                    obs_red = None
+                    if cur_opp_kind == "selfplay":
+                        obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
 
-                conn.send((obs, float(reward), done, ep_info))
+                conn.send((obs_blue, obs_red, float(reward), done, ep_info))
             elif cmd == "set_opp_probs":
                 opp_probs = dict(payload)
                 conn.send(True)
-            elif cmd == "set_selfplay_weights":
-                if sp_model is None:
-                    sp_model = build_model_v2(model_config).eval()
-                sp_model.load_state_dict(payload)
-                sp_ready = True
-                conn.send(True)
             elif cmd == "close":
-                base_env.close()
+                par.close()
                 conn.close()
                 break
     except EOFError:
-        base_env.close()
+        par.close()
 
 
 class SubprocClashVecEnv:
-    """Параллельная векторная среда для быстрого сбора опыта на N ядрах CPU."""
+    """Параллельная векторная среда v2.1 с GPU-батчевым self-play (без PyTorch в воркерах)."""
 
     def __init__(
         self,
@@ -221,9 +249,10 @@ class SubprocClashVecEnv:
         deck_mode: str = "train",
         any_decks: int = 400,
         twink_prob: float = 0.05,
-        model_config: dict | None = None,
+        opp_probs: dict[str, float] | None = None,
     ) -> None:
         self.num_envs = num_envs
+        init_probs = opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05}
         ctx = mp.get_context("spawn")
         self._conns: list[Connection] = []
         self._procs: list[mp.Process] = []
@@ -231,7 +260,7 @@ class SubprocClashVecEnv:
             parent_c, child_c = ctx.Pipe()
             p = ctx.Process(
                 target=_worker_loop,
-                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, model_config),
+                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs),
                 daemon=True,
             )
             p.start()
@@ -244,27 +273,40 @@ class SubprocClashVecEnv:
         keys = obs_list[0].keys()
         return {k: np.stack([o[k] for o in obs_list], axis=0) for k in keys}
 
-    def reset(self) -> dict[str, np.ndarray]:
+    def reset(self) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray] | None]]:
         for c in self._conns:
             c.send(("reset", None))
-        return self._stack_obs([c.recv() for c in self._conns])
+        blue_list, red_list = [], []
+        for c in self._conns:
+            ob, or_ = c.recv()
+            blue_list.append(ob)
+            red_list.append(or_)
+        return self._stack_obs(blue_list), red_list
 
     def step(
         self,
-        card_acts: np.ndarray,
-        pos_acts: np.ndarray,
-    ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, list[dict[str, Any]]]:
+        blue_c: np.ndarray,
+        blue_p: np.ndarray,
+        red_c: np.ndarray | None = None,
+        red_p: np.ndarray | None = None,
+    ) -> tuple[dict[str, np.ndarray], list[dict[str, np.ndarray] | None], np.ndarray, np.ndarray, list[dict[str, Any]]]:
+        if red_c is None:
+            red_c = np.zeros(self.num_envs, dtype=np.int64)
+        if red_p is None:
+            red_p = np.zeros(self.num_envs, dtype=np.int64)
         for i, c in enumerate(self._conns):
-            c.send(("step", (int(card_acts[i]), int(pos_acts[i]))))
-        obs_list, rews, dones, infos = [], [], [], []
+            c.send(("step", (int(blue_c[i]), int(blue_p[i]), int(red_c[i]), int(red_p[i]))))
+        blue_list, red_list, rews, dones, infos = [], [], [], [], []
         for c in self._conns:
-            o, r, d, info = c.recv()
-            obs_list.append(o)
+            ob, or_, r, d, info = c.recv()
+            blue_list.append(ob)
+            red_list.append(or_)
             rews.append(r)
             dones.append(d)
             infos.append(info)
         return (
-            self._stack_obs(obs_list),
+            self._stack_obs(blue_list),
+            red_list,
             np.array(rews, dtype=np.float32),
             np.array(dones, dtype=np.bool_),
             infos,
@@ -275,13 +317,6 @@ class SubprocClashVecEnv:
             c.send(("set_opp_probs", probs))
         for c in self._conns:
             c.recv()
-
-    def update_selfplay_weights(self, state_dict_cpu: dict[str, torch.Tensor], env_indices: list[int] | None = None) -> None:
-        idxs = env_indices if env_indices is not None else list(range(self.num_envs))
-        for i in idxs:
-            self._conns[i].send(("set_selfplay_weights", state_dict_cpu))
-        for i in idxs:
-            self._conns[i].recv()
 
     def close(self) -> None:
         for c in self._conns:

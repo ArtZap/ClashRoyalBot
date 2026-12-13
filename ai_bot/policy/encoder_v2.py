@@ -272,13 +272,13 @@ def encode_state_v2(
             is_spell = (info.kind == "spell") if info else False
             is_anywhere = (is_spell and slug not in ALLY_SIDE_SPELLS) or (slug in REMOTE_DEPLOY)
             if is_anywhere:
-                pos_mask[i, 1:31, 1:17] = True
+                pos_mask[i, 1:31, 0:18] = True
             else:
-                pos_mask[i, 17:30, 1:17] = True
+                pos_mask[i, 17:31, 0:18] = True
                 if t.enemy_left <= 0.0:
-                    pos_mask[i, 11:17, 1:9] = True
+                    pos_mask[i, 11:17, 0:9] = True
                 if t.enemy_right <= 0.0:
-                    pos_mask[i, 11:17, 9:17] = True
+                    pos_mask[i, 11:17, 9:18] = True
             if pos_mask[i].any():
                 slot_mask[i + 1] = True
 
