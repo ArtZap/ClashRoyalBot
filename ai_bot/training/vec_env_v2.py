@@ -145,9 +145,10 @@ class _FormsAndLevelsMutator:
         levels = None
         tower_levels = None
         if self._level_spread > 0:
-            # Минимум 11 ур. гарантированно валиден для всех редкостей (Common..Legendary, Champion и Evo/Hero)
-            lo = 11
-            hi = min(15, 11 + self._level_spread)
+            # Минимум 12 ур.: в RoyaleSim 0.1.67 некоторые спавны/абилки (Monk, Evo Ghost) берут level-1,
+            # поэтому lo=12 гарантирует level-1 >= 11 (валидно для всех редкостей, включая Champion)
+            lo = 12
+            hi = min(15, 12 + self._level_spread)
             levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
             tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]
 
