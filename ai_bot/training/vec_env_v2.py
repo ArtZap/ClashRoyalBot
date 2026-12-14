@@ -62,11 +62,11 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
         for d in sample_decks(pool_names, _sp.HOLDOUT_DECK_COUNT, _sp.HOLDOUT_SEED)
     )
     extra_siege = [
-        d for d in sample_decks(pool_names, 40, seed=7001, archetype_filter="siege")
+        d for d in sample_decks(pool_names, 100, seed=7001, archetype_filter="siege")
         if frozenset(d) not in holdout_decks
     ]
     extra_cycle = [
-        d for d in sample_decks(pool_names, 40, seed=7002, archetype_filter="cycle")
+        d for d in sample_decks(pool_names, 100, seed=7002, archetype_filter="cycle")
         if frozenset(d) not in holdout_decks
     ]
     if hasattr(mut, "pool") and isinstance(mut.pool, list):
@@ -136,8 +136,8 @@ def _worker_loop(
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
-            pos_noise_std=0.25 if dr else 0.0,
-            unit_drop_prob=0.04 if dr else 0.0,
+            pos_noise_std=0.15 if dr else 0.0,
+            unit_drop_prob=0.02 if dr else 0.0,
         )
         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_mask)
         obs["slot_mask"] = sm
@@ -198,22 +198,23 @@ def _worker_loop(
                 obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
                 ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(can_blue.towers)
 
+                # Win-focused reward: победа (±1.0) доминирует, shaping — лишь лёгкая подсказка (в 9x слабее)
                 dmg_dealt = max(0.0, prev_enemy_hp - enemy_hp)
                 dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                 dc_ally = max(0, ally_c - prev_ally_c)
                 dc_enemy = max(0, enemy_c - prev_enemy_c)
-                reward = 0.45 * (dmg_dealt - dmg_taken) + 0.35 * (dc_ally - dc_enemy)
+                reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                 if can_blue.ally_elixir >= 9.95:
-                    reward -= 0.005
+                    reward -= 0.001
                 prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
 
                 ep_info: dict[str, Any] = {}
                 if done:
                     outcome = int(infos["blue"].get("outcome", 0))
                     if outcome > 0:
-                        reward += 2.0
+                        reward += 1.0
                     elif outcome < 0:
-                        reward -= 2.0
+                        reward -= 1.0
                     ep_info = {
                         "outcome": outcome,
                         "opp_kind": cur_opp_kind,
