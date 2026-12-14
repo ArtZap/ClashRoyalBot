@@ -346,6 +346,7 @@ def run_neural_distillation(
     domain_randomization: bool = True,
     enable_forms: bool = True,
     level_spread: int = 0,
+    teacher_ignore_abilities: bool = False,
     seed: int = 42,
     use_amp: bool = False,
 ) -> UniversalClashNet:
@@ -353,7 +354,7 @@ def run_neural_distillation(
     t0 = time.perf_counter()
     t_ckpt = torch.load(str(teacher_checkpoint), map_location=device, weights_only=False)
     t_sd = t_ckpt["model_state_dict"]
-    teacher_has_abilities = any(k.startswith("ability_head.") for k in t_sd)
+    teacher_has_abilities = (not teacher_ignore_abilities) and any(k.startswith("ability_head.") for k in t_sd)
     teacher = build_model_v2(t_ckpt.get("model_config") or t_ckpt).to(device).eval()
     teacher.load_state_dict(t_sd)
     for p in teacher.parameters():
@@ -898,18 +899,26 @@ def run_ppo(
     wr0, w0, l0, d0, arch0 = evaluate_holdout_v2(
         model, device, episodes=args.eval_episodes, seed_base=26000, enable_forms=args.enable_forms
     )
-    best_wr = wr0
-    print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D) | {arch0}")
-    torch.save(
-        {
-            "arch": "v2",
-            "model_config": model.config_dict(),
-            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
-            "holdout_wr": wr0,
-            "step": 0,
-        },
-        str(best_path),
-    )
+    prev_best_wr = -1.0
+    if best_path.exists():
+        try:
+            prev_ckpt = torch.load(str(best_path), map_location="cpu", weights_only=False)
+            prev_best_wr = float(prev_ckpt.get("holdout_wr", -1.0))
+        except Exception:
+            prev_best_wr = -1.0
+    best_wr = max(wr0, prev_best_wr)
+    print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D) [prev_best={prev_best_wr:.1f}%] | {arch0}")
+    if wr0 >= prev_best_wr:
+        torch.save(
+            {
+                "arch": "v2",
+                "model_config": model.config_dict(),
+                "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                "holdout_wr": wr0,
+                "step": 0,
+            },
+            str(best_path),
+        )
 
     # 3.2. Critic Warmup (обучаем только value_head)
     if args.warmup_steps > 0:
@@ -1124,6 +1133,7 @@ def main() -> None:
     ap.add_argument("--distill-temp", type=float, default=2.0, help="Температура soft-target для card_logits (возвращает живую энтропию ~0.18-0.22)")
     ap.add_argument("--distill-pos-temp", type=float, default=1.5, help="Температура soft-target для pos_logits")
     ap.add_argument("--distill-wait-keep", type=float, default=0.25, help="Доля WAIT-шагов, сохраняемых при дистилляции")
+    ap.add_argument("--teacher-ignore-abilities", action="store_true", help="Игнорировать ability_head учителя (маскировать слоты 5..7), если учитель не учился со способностями")
     # PPO
     ap.add_argument("--num-envs", type=int, default=8)
     ap.add_argument("--warmup-steps", type=int, default=32768)
@@ -1201,6 +1211,7 @@ def main() -> None:
                 domain_randomization=(not args.no_dr),
                 enable_forms=args.enable_forms,
                 level_spread=args.level_spread,
+                teacher_ignore_abilities=args.teacher_ignore_abilities,
                 seed=args.seed,
                 use_amp=args.amp,
             )
