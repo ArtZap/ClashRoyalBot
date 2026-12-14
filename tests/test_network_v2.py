@@ -52,9 +52,33 @@ class TestNetworkV2(unittest.TestCase):
         with torch.inference_mode():
             c1, p1, v1 = model.forward_dict(o1)
             c2, p2, v2 = model.forward_dict(o2)
-        self.assertLess((c1[0, [0, 3, 2, 1, 4]] - c2[0]).abs().max().item(), 1e-4)
+        self.assertLess((c1[0, [0, 3, 2, 1, 4, 5, 6, 7]] - c2[0]).abs().max().item(), 1e-4)
         self.assertLess((p1[0, [2, 1, 0, 3]] - p2[0]).abs().max().item(), 1e-4)
         self.assertLess((v1 - v2).abs().max().item(), 1e-4)
+
+    def test_v2_checkpoint_upgrade_to_v3(self) -> None:
+        torch.manual_seed(1)
+        m = UniversalClashNet(d_model=64, n_heads=4, n_layers=2, spatial_channels=48).eval()
+        # Имитируем старый v2 state_dict (16/26/32 входов, без ability_head)
+        old_sd = {}
+        for k, v in m.state_dict().items():
+            if k.startswith("ability_head."):
+                continue
+            if k == "global_proj.0.weight":
+                old_sd[k] = v[:, :16].clone()
+            elif k == "hand_proj.0.weight":
+                old_sd[k] = v[:, :26].clone()
+            elif k == "entity_proj.0.weight":
+                old_sd[k] = v[:, :32].clone()
+            else:
+                old_sd[k] = v.clone()
+        m2 = UniversalClashNet(d_model=64, n_heads=4, n_layers=2, spatial_channels=48).eval()
+        m2.load_state_dict(old_sd, strict=True)
+        obs = {k: torch.from_numpy(v).unsqueeze(0) for k, v in encode_state_v2(_sample_state()).items()}
+        with torch.inference_mode():
+            c, p, val = m2.forward_dict(obs)
+        self.assertEqual(tuple(c.shape), (1, 8))
+        self.assertFalse(torch.isnan(c).any() or torch.isnan(p).any() or torch.isnan(val).any())
 
     def test_sim_mask_int8_merge_and_evaluate(self) -> None:
         obs = encode_state_v2(_sample_state())

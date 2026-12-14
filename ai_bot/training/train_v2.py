@@ -406,7 +406,7 @@ def _factored_kl(
     pc = log_pc.exp()
     kl_c = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc)).sum(dim=-1).clamp(min=0.0)
 
-    played = card_act > 0
+    played = (card_act >= 1) & (card_act <= 4)
     if played.any():
         idx = played.nonzero(as_tuple=False).squeeze(-1)
         slots = card_act[idx] - 1
@@ -455,6 +455,8 @@ def run_ppo(
         any_decks=args.any_decks,
         twink_prob=args.twink_prob,
         opp_probs=init_opp_probs,
+        enable_forms=args.enable_forms,
+        level_spread=args.level_spread,
     )
 
     # Self-play лига прошлых чекпоинтов + GPU-модель для батчевого инференса оппонентов
@@ -790,6 +792,8 @@ def main() -> None:
     ap.add_argument("--eval-episodes", type=int, default=24)
     ap.add_argument("--any-decks", type=int, default=400)
     ap.add_argument("--twink-prob", type=float, default=0.05)
+    ap.add_argument("--enable-forms", action="store_true", help="Включить Evo (45), Heroes (18) и 3 кнопки способностей (ability_buttons)")
+    ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 11 (для игры на любой арене)")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)

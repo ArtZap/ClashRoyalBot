@@ -20,6 +20,7 @@ from ai_bot.policy.encoder_v2 import (
     ENTITY_FEAT_DIM,
     GLOBAL_DIM_V2,
     HAND_FEAT_DIM_V2,
+    NUM_ABILITY_BUTTONS,
     NUM_POSITIONS,
     SPATIAL_CHANNELS_V2,
 )
@@ -165,7 +166,7 @@ class UniversalClashNet(nn.Module):
             nn.SiLU(),
         )
 
-        # Голова выбора карты: WAIT (из global + sp_pool) + 4 слота (общий вес -> эквивариантность!)
+        # Голова выбора карты: WAIT + 4 слота (эквивариантно) + 3 кнопки способностей чемпионов/героев
         self.wait_head = nn.Sequential(
             nn.Linear(d_model * 2, d_model),
             nn.SiLU(),
@@ -175,6 +176,11 @@ class UniversalClashNet(nn.Module):
             nn.Linear(d_model * 2, d_model),
             nn.SiLU(),
             nn.Linear(d_model, 1),
+        )
+        self.ability_head = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, NUM_ABILITY_BUTTONS),
         )
 
         # Card-Conditioned голова позиций: токен слота -> динамический фильтр 1x1 по spatial_feat
@@ -276,11 +282,13 @@ class UniversalClashNet(nn.Module):
         sp_max = sp_feat.amax(dim=(2, 3))
         sp_pool = self.sp_pool_proj(torch.cat([sp_avg, sp_max], dim=1))  # (B, d)
 
-        # 3. Голова выбора карты (WAIT + 4 слота, эквивариантна к перестановке слотов)
-        wait_logit = self.wait_head(torch.cat([g_out, sp_pool], dim=-1))  # (B, 1)
+        # 3. Голова выбора действия: [WAIT, slot0..3, ability0..2] (8 логитов)
+        g_sp = torch.cat([g_out, sp_pool], dim=-1)
+        wait_logit = self.wait_head(g_sp)  # (B, 1)
         sp_pool_exp = sp_pool.unsqueeze(1).expand(-1, 4, -1)
         slot_logits = self.slot_score_head(torch.cat([hand_out, sp_pool_exp], dim=-1)).squeeze(-1)  # (B, 4)
-        card_logits = torch.cat([wait_logit, slot_logits], dim=1)  # (B, 5)
+        ability_logits = self.ability_head(g_sp)  # (B, 3)
+        card_logits = torch.cat([wait_logit, slot_logits, ability_logits], dim=1)  # (B, 8)
 
         if slot_mask is not None:
             card_logits = card_logits.masked_fill(~slot_mask.bool(), -1e4)
@@ -359,7 +367,7 @@ class UniversalClashNet(nn.Module):
             pos_act = pos_dist.sample()
             pos_lp = pos_dist.log_prob(pos_act)
 
-        played = card_act > 0
+        played = (card_act >= 1) & (card_act <= 4)
         pos_act = torch.where(played, pos_act, torch.zeros_like(pos_act))
         total_lp = torch.where(played, card_lp + pos_lp, card_lp)
         return card_act, pos_act, total_lp, value
@@ -385,11 +393,29 @@ class UniversalClashNet(nn.Module):
         pos_lp = pos_dist.log_prob(pos_act)
         pos_ent = pos_dist.entropy()
 
-        played = card_act > 0
+        played = (card_act >= 1) & (card_act <= 4)
         total_lp = torch.where(played, card_lp + pos_lp, card_lp)
         # Малый вес pos_ent_weight (0.05) не размывает точные позиции и не перекашивает PLAY vs WAIT
         total_ent = torch.where(played, card_ent + pos_ent_weight * pos_ent, card_ent)
         return total_lp, total_ent, value, card_logits, pos_logits
+
+    def load_state_dict(self, state_dict, strict: bool = True, **kwargs):
+        """Бесшовный апгрейд весов v2 -> v3 (Evo/Heroes/Abilities/Levels): новые столбцы = 0, ability_head сохраняет init."""
+        sd = dict(state_dict)
+        cur = self.state_dict()
+        for key in ("global_proj.0.weight", "hand_proj.0.weight", "entity_proj.0.weight"):
+            if key in sd and key in cur and sd[key].shape[0] == cur[key].shape[0] and sd[key].shape[1] < cur[key].shape[1]:
+                pad = torch.zeros(
+                    sd[key].shape[0],
+                    cur[key].shape[1] - sd[key].shape[1],
+                    dtype=sd[key].dtype,
+                    device=sd[key].device,
+                )
+                sd[key] = torch.cat([sd[key], pad], dim=1)
+        for key in cur:
+            if key.startswith("ability_head.") and key not in sd:
+                sd[key] = cur[key].to(dtype=next(iter(sd.values())).dtype)
+        return super().load_state_dict(sd, strict=strict, **kwargs)
 
     def config_dict(self) -> dict:
         return {

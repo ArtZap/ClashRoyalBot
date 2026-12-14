@@ -20,15 +20,17 @@ from ai_bot.state.card_db import (
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, CanonicalState
 
 SPATIAL_CHANNELS_V2 = 16
-GLOBAL_DIM_V2 = 16
+GLOBAL_DIM_V2 = 26  # 16 базовых + king_active + 3 * (available, cost, cooldown)
 CARD_FEAT_DIM = 24
 HAND_SLOTS_V2 = 5  # 4 карты в руке + 1 next_card
-HAND_FEAT_DIM_V2 = CARD_FEAT_DIM + 2  # статы карты + affordable + elixir_deficit
+HAND_FEAT_DIM_V2 = CARD_FEAT_DIM + 4  # статы карты + affordable + deficit + is_evo_ready + is_hero
 MAX_ENTITIES = 40  # 6 башен + до 34 юнитов
-ENTITY_META_DIM = 8  # x, y, vx, vy, hp_ratio, is_ally, is_tower, is_king_or_ghost
-ENTITY_FEAT_DIM = ENTITY_META_DIM + CARD_FEAT_DIM  # 32
+ENTITY_META_DIM = 12  # x, y, vx, vy, hp_ratio, is_ally, is_tower, is_king_or_ghost, is_evolved, is_hero, is_ability_active, level_norm
+ENTITY_FEAT_DIM = ENTITY_META_DIM + CARD_FEAT_DIM  # 36
 CARD_VOCAB_SIZE = 256  # 0 = unknown/pad, 1..255 = стабильные ID из card_db
 NUM_POSITIONS = ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES  # 576
+NUM_ABILITY_BUTTONS = 3
+NUM_CARD_ACTIONS = 1 + 4 + NUM_ABILITY_BUTTONS  # 8: [WAIT, slot0..3, ability0..2]
 
 # Координаты 6 башен в канонической сетке (x, y)
 TOWER_LAYOUT: tuple[tuple[str, bool, bool, float, float], ...] = (
@@ -150,7 +152,7 @@ def encode_state_v2(
             spatial[14 if is_ally else 15, iy, ix] = hp_c
 
     # 2. Юниты на арене -> пространственная карта + список сущностей
-    filtered_units: list[tuple[float, float, float, float, float, float, bool, bool, str, int, np.ndarray]] = []
+    filtered_units: list[tuple] = []
     for u in state.units:
         slug = canon(u.name)
         if not slug or slug in NON_UNIT_CLASSES:
@@ -200,7 +202,11 @@ def encode_state_v2(
         # Приоритет для отбора, если на поле > 34 юнитов (ближе к нашим башням + выше HP)
         urgency = hp_w + (uy / ARENA_HEIGHT_TILES if t_off == 1 else (1.0 - uy / ARENA_HEIGHT_TILES))
         filtered_units.append(
-            (urgency, ux, uy, float(u.vx), float(u.vy), hp_r, u.team == "ally", bool(u.is_ghost), slug, cid, cfeat)
+            (
+                urgency, ux, uy, float(u.vx), float(u.vy), hp_r, u.team == "ally", bool(u.is_ghost),
+                bool(u.is_evolved), bool(u.is_hero), bool(u.is_ability_active), int(u.level),
+                cid, cfeat,
+            )
         )
 
     np.clip(spatial, 0.0, 4.0, out=spatial)
@@ -210,7 +216,7 @@ def encode_state_v2(
         filtered_units.sort(key=lambda item: item[0], reverse=True)
         filtered_units = filtered_units[:max_units]
 
-    for i, (_, ux, uy, vx, vy, hp_r, is_ally, is_ghost, _, cid, cfeat) in enumerate(filtered_units):
+    for i, (_, ux, uy, vx, vy, hp_r, is_ally, is_ghost, is_evo, is_hero, is_ab_act, lvl, cid, cfeat) in enumerate(filtered_units):
         slot_idx = len(TOWER_LAYOUT) + i
         entities[slot_idx, 0] = ux / ARENA_WIDTH_TILES
         entities[slot_idx, 1] = uy / ARENA_HEIGHT_TILES
@@ -220,17 +226,33 @@ def encode_state_v2(
         entities[slot_idx, 5] = 1.0 if is_ally else 0.0
         entities[slot_idx, 6] = 0.0  # is_tower
         entities[slot_idx, 7] = 1.0 if is_ghost else 0.0
+        entities[slot_idx, 8] = 1.0 if is_evo else 0.0
+        entities[slot_idx, 9] = 1.0 if is_hero else 0.0
+        entities[slot_idx, 10] = 1.0 if is_ab_act else 0.0
+        entities[slot_idx, 11] = float(np.clip((lvl - 11.0) / 5.0, -2.0, 2.0))
         entities[slot_idx, ENTITY_META_DIM:] = cfeat
         entity_card_ids[slot_idx] = cid
         entity_mask[slot_idx] = True
 
-    # 3. Глобальный вектор (16)
+    # 3. Глобальный вектор (26: 16 базовых + king_active + 3 кнопки способностей)
     ally_crowns = (1.0 if t.enemy_left <= 0.0 else 0.0) + (1.0 if t.enemy_right <= 0.0 else 0.0)
     if t.enemy_king <= 0.0:
         ally_crowns = 3.0
     enemy_crowns = (1.0 if t.ally_left <= 0.0 else 0.0) + (1.0 if t.ally_right <= 0.0 else 0.0)
     if t.ally_king <= 0.0:
         enemy_crowns = 3.0
+
+    ab_feats: list[float] = []
+    ab_avail_flags: list[bool] = []
+    for k in range(NUM_ABILITY_BUTTONS):
+        if k < len(state.abilities):
+            avail, ab_cost, cd_sec, _ = state.abilities[k]
+            can_use = bool(avail) and (state.ally_elixir + 0.05 >= float(ab_cost))
+            ab_feats.extend([1.0 if can_use else 0.0, min(float(ab_cost), 5.0) / 5.0, min(max(0.0, float(cd_sec)), 30.0) / 30.0])
+            ab_avail_flags.append(can_use)
+        else:
+            ab_feats.extend([0.0, 0.0, 0.0])
+            ab_avail_flags.append(False)
 
     global_vec = np.array(
         [
@@ -250,15 +272,19 @@ def encode_state_v2(
             ally_crowns / 3.0,
             enemy_crowns / 3.0,
             (ally_crowns - enemy_crowns) / 3.0,
+            1.0 if state.king_active else 0.0,
+            *ab_feats,
         ],
         dtype=np.float32,
     )
 
-    # 4. Рука (4 карты + 1 next_card) и факторизованные маски действий
+    # 4. Рука (4 карты + 1 next_card) и факторизованные маски действий (8: WAIT + 4 слота + 3 ability)
     hand = np.zeros((HAND_SLOTS_V2, HAND_FEAT_DIM_V2), dtype=np.float32)
     hand_card_ids = np.zeros((HAND_SLOTS_V2,), dtype=np.int64)
-    slot_mask = np.zeros((5,), dtype=np.bool_)
+    slot_mask = np.zeros((NUM_CARD_ACTIONS,), dtype=np.bool_)
     slot_mask[0] = True  # WAIT всегда разрешён
+    for k, can_use in enumerate(ab_avail_flags):
+        slot_mask[5 + k] = can_use
     pos_mask = np.zeros((4, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES), dtype=np.bool_)
 
     hand_cards = [state.hand[i] if i < len(state.hand) else "unknown" for i in range(4)]
@@ -276,6 +302,8 @@ def encode_state_v2(
         hand[i, :CARD_FEAT_DIM] = cfeat
         hand[i, CARD_FEAT_DIM] = affordable
         hand[i, CARD_FEAT_DIM + 1] = deficit
+        hand[i, CARD_FEAT_DIM + 2] = 1.0 if (i < len(state.hand_evo_ready) and state.hand_evo_ready[i]) else 0.0
+        hand[i, CARD_FEAT_DIM + 3] = 1.0 if (i < len(state.hand_is_hero) and state.hand_is_hero[i]) else 0.0
         hand_card_ids[i] = card_vocab_id(slug)
 
         if i < 4 and state.ally_elixir >= cost + 0.15:
@@ -313,22 +341,28 @@ def merge_sim_mask_v2(
     pos_mask: np.ndarray,
     sim_mask: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Сливает каноническую маску с плоской маской RoyaleGym (2305, перевёрнутый Y)."""
-    if sim_mask is None or len(sim_mask) != 1 + 4 * NUM_POSITIONS:
+    """Сливает каноническую маску с плоской маской RoyaleGym (2305 или 2308 с ability_buttons)."""
+    base_n = 1 + 4 * NUM_POSITIONS  # 2305
+    if sim_mask is None or len(sim_mask) < base_n:
         return slot_mask, pos_mask
-    sim_planes = np.asarray(sim_mask[1:], dtype=np.bool_).reshape(4, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+    sim_planes = np.asarray(sim_mask[1:base_n], dtype=np.bool_).reshape(4, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
     can_planes = sim_planes[:, ::-1, :].copy()
     merged_pos = (can_planes & pos_mask).astype(np.bool_, copy=False)
-    merged_slot = np.zeros(5, dtype=np.bool_)
+    merged_slot = np.zeros(NUM_CARD_ACTIONS, dtype=np.bool_)
     merged_slot[0] = True
     for i in range(4):
         if merged_pos[i].any():
             merged_slot[i + 1] = True
+    if len(sim_mask) >= base_n + NUM_ABILITY_BUTTONS:
+        ab_sim = np.asarray(sim_mask[base_n : base_n + NUM_ABILITY_BUTTONS], dtype=np.bool_)
+        merged_slot[5 : 5 + NUM_ABILITY_BUTTONS] = ab_sim
     return merged_slot, merged_pos
 
 
 def encode_action_v2(action: Action) -> tuple[int, int]:
-    """Canonical Action -> (card_act [0..4], pos_act [0..575])."""
+    """Canonical Action -> (card_act [0..7], pos_act [0..575])."""
+    if action.ability_slot is not None and 0 <= action.ability_slot < NUM_ABILITY_BUTTONS:
+        return 5 + int(action.ability_slot), 0
     if action.slot is None or not 0 <= action.slot < 4:
         return 0, 0
     tx = max(0, min(ARENA_WIDTH_TILES - 1, int(action.tile_x)))
@@ -337,15 +371,22 @@ def encode_action_v2(action: Action) -> tuple[int, int]:
 
 
 def decode_action_v2(card_act: int, pos_act: int) -> Action:
-    """(card_act [0..4], pos_act [0..575]) -> Canonical Action."""
-    if card_act <= 0 or card_act > 4:
+    """(card_act [0..7], pos_act [0..575]) -> Canonical Action."""
+    if card_act <= 0:
+        return Action(slot=None)
+    if card_act >= 5:
+        ab = int(card_act) - 5
+        if 0 <= ab < NUM_ABILITY_BUTTONS:
+            return Action(slot=None, ability_slot=ab)
         return Action(slot=None)
     ty, tx = divmod(int(pos_act), ARENA_WIDTH_TILES)
     return Action(slot=int(card_act) - 1, tile_x=float(tx) + 0.5, tile_y=float(ty) + 0.5)
 
 
 def factored_to_flat_action_id(card_act: int, pos_act: int) -> int:
-    """Переводит (card_act, pos_act) в плоский канонический action_id [0..2304]."""
-    if card_act <= 0 or card_act > 4:
+    """Переводит (card_act, pos_act) в плоский канонический action_id [0..2307]."""
+    if card_act <= 0:
         return 0
+    if card_act >= 5:
+        return 1 + 4 * NUM_POSITIONS + (int(card_act) - 5)
     return 1 + (int(card_act) - 1) * NUM_POSITIONS + int(pos_act)

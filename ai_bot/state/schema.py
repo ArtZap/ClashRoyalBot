@@ -25,6 +25,10 @@ class UnitEntity:
     vx: float = 0.0  # скорость по X (клеток/сек)
     vy: float = 0.0  # скорость по Y (клеток/сек, >0 = вниз к нашим башням)
     is_ghost: bool = False  # True = юнит не виден в этом кадре, позиция экстраполирована (velocity-tracker)
+    is_evolved: bool = False  # True = эволюционированный юнит (Evo)
+    is_hero: bool = False  # True = геройская форма (Hero)
+    is_ability_active: bool = False  # True = активна способность чемпиона/героя
+    level: int = 11  # уровень юнита (11 = турнирный стандарт)
 
 
 @dataclass(slots=True)
@@ -63,12 +67,17 @@ class CanonicalState:
     opponent: OpponentEstimate = field(default_factory=OpponentEstimate)
     overtime: bool = False
     battle_elapsed_sec: float = 0.0
+    king_active: bool = False
+    hand_evo_ready: list[bool] = field(default_factory=list)  # до 5 (4 руки + next)
+    hand_is_hero: list[bool] = field(default_factory=list)  # до 5 (4 руки + next)
+    abilities: list[tuple[bool, int, float, str]] = field(default_factory=list)  # (available, cost, cooldown_sec, card_name)
 
 
 @dataclass(slots=True)
 class Action:
-    """Действие политики: slot=None означает «ждать»."""
+    """Действие политики: slot=None и ability_slot=None означает «ждать»."""
 
-    slot: int | None  # 0..3 или None (wait)
+    slot: int | None  # 0..3 или None (wait / ability)
     tile_x: float = 0.0  # [0.0, 18.0]
     tile_y: float = 0.0  # [0.0, 32.0]
+    ability_slot: int | None = None  # 0..2 для кнопок способностей чемпионов/героев

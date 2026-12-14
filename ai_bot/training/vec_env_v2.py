@@ -89,6 +89,81 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
     return mut
 
 
+# Карты с поддержкой Hero-формы (form=2) в RoyaleSim 0.1.67
+HERO_CAPABLE_NAMES: frozenset[str] = frozenset({
+    "Knight", "Goblins", "Giant", "Balloon", "Valkyrie", "Musketeer", "Wizard",
+    "MiniPekka", "IceWizard", "DarkPrince", "Bowler", "IceGolemite", "MegaMinion",
+    "ElectroWizard", "EliteArcher", "Berserker", "Tombstone", "BarbLog",
+})
+
+
+class _FormsAndLevelsMutator:
+    """Обёртка над DeckCurriculumStateMutator: добавляет Evo (form=1), Heroes (form=2) и разброс уровней."""
+
+    def __init__(
+        self,
+        base_mutator,
+        evo_cids: set[int],
+        hero_cids: set[int],
+        champ_cids: set[int],
+        enable_forms: bool = False,
+        level_spread: int = 0,
+    ) -> None:
+        self._base = base_mutator
+        self._evo_cids = evo_cids
+        self._hero_cids = hero_cids
+        self._champ_cids = champ_cids
+        self._enable_forms = enable_forms
+        self._level_spread = max(0, int(level_spread))
+
+    def build(self, rng, cards):
+        setup = self._base.build(rng, cards)
+        if not self._enable_forms and self._level_spread == 0:
+            return setup
+
+        forms = None
+        if self._enable_forms:
+            forms = []
+            for deck in setup.decks:
+                row = [0] * len(deck)
+                champs = sum(1 for cid in deck if cid in self._champ_cids)
+                # До 2 слотов Evo (form=1)
+                evo_slots = [i for i, cid in enumerate(deck) if cid in self._evo_cids]
+                if evo_slots:
+                    k_evo = min(len(evo_slots), int(rng.choice([1, 2, 2])))
+                    chosen_evo = rng.choice(evo_slots, size=k_evo, replace=False)
+                    for idx in chosen_evo:
+                        row[int(idx)] = 1
+                # До 1 Hero (form=2), если не превышает лимит 3 ability-кнопок вместе с чемпионами
+                if champs < 2 and rng.random() < 0.65:
+                    hero_slots = [i for i, cid in enumerate(deck) if cid in self._hero_cids and row[i] == 0]
+                    if hero_slots:
+                        h_idx = int(rng.choice(hero_slots))
+                        row[h_idx] = 2
+                forms.append(row)
+
+        levels = None
+        tower_levels = None
+        if self._level_spread > 0:
+            lo = max(1, 11 - self._level_spread)
+            hi = min(15, 11 + self._level_spread)
+            levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
+            tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]
+
+        return royalegym.MatchSetup(
+            decks=setup.decks,
+            shuffle=setup.shuffle,
+            start_tick=setup.start_tick,
+            elixir_milli=setup.elixir_milli,
+            tower_hp=setup.tower_hp,
+            spawns=setup.spawns,
+            crowns_from_destroyed_towers=setup.crowns_from_destroyed_towers,
+            forms=forms,
+            levels=levels,
+            tower_levels=tower_levels,
+        )
+
+
 def _worker_loop(
     conn: Connection,
     worker_id: int,
@@ -98,14 +173,24 @@ def _worker_loop(
     any_decks: int,
     twink_prob: float,
     init_opp_probs: dict[str, float],
+    enable_forms: bool = False,
+    level_spread: int = 0,
 ) -> None:
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
-    mutator = _build_balanced_mutator(engine, deck_mode, any_decks, twink_prob)
-    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator)
-    eng = par.engine
-    cards = eng.cards() if callable(eng.cards) else eng.cards
+    base_mutator = _build_balanced_mutator(engine, deck_mode, any_decks, twink_prob)
+    cards = engine.cards() if callable(engine.cards) else engine.cards
     id_to_name = {c.card_id: c.name for c in cards}
+    if enable_forms or level_spread > 0:
+        evo_cids = {c.card_id for c in cards if getattr(c, "evo_cycle", 0) > 0}
+        hero_cids = {c.card_id for c in cards if c.name in HERO_CAPABLE_NAMES}
+        champ_cids = {c.card_id for c in cards if getattr(c, "champion", False)}
+        mutator = _FormsAndLevelsMutator(base_mutator, evo_cids, hero_cids, champ_cids, enable_forms=enable_forms, level_spread=level_spread)
+    else:
+        mutator = base_mutator
+    parser = royalegym.TileActionParser(ability_buttons=enable_forms)
+    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator, action_parser=parser)
+    eng = par.engine
 
     univ_pol = UniversalPolicy()
     tact_pol = SmartTacticalPolicy()
@@ -270,6 +355,8 @@ class SubprocClashVecEnv:
         any_decks: int = 400,
         twink_prob: float = 0.05,
         opp_probs: dict[str, float] | None = None,
+        enable_forms: bool = False,
+        level_spread: int = 0,
     ) -> None:
         self.num_envs = num_envs
         init_probs = opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05}
@@ -280,7 +367,7 @@ class SubprocClashVecEnv:
             parent_c, child_c = ctx.Pipe()
             p = ctx.Process(
                 target=_worker_loop,
-                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs),
+                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs, enable_forms, level_spread),
                 daemon=True,
             )
             p.start()

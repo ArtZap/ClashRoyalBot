@@ -181,9 +181,11 @@ def build_deck_curriculum(
 
 
 def canonical_action_to_sim(action_id: int) -> int:
-    """Разворачивает строку Y для TileActionParser, сохраняя слот и X."""
+    """Разворачивает строку Y для TileActionParser, сохраняя слот, X и кнопки способностей (>= 2305)."""
     if action_id <= 0:
         return 0
+    if action_id >= NUM_ACTIONS:
+        return int(action_id)
     slot, tile = divmod(action_id - 1, ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES)
     ty, tx = divmod(tile, ARENA_WIDTH_TILES)
     return 1 + (slot * ARENA_HEIGHT_TILES + ARENA_HEIGHT_TILES - 1 - ty) * ARENA_WIDTH_TILES + tx
@@ -228,6 +230,7 @@ def battle_state_to_canonical_for_team(
             # Отзеркаливаем X и Y для стороны red
             tx = float(ARENA_WIDTH_TILES) - float(e.x) / SUBTILE_PER_TILE
             ty = float(e.y) / SUBTILE_PER_TILE
+        sflags = int(getattr(e, "status_flags", 0))
         units.append(
             UnitEntity(
                 class_id=int(e.card_id),
@@ -236,14 +239,44 @@ def battle_state_to_canonical_for_team(
                 x=tx,
                 y=ty,
                 hp_ratio=_ratio(e.hp, e.max_hp),
+                is_evolved=bool(sflags & 8),
+                is_hero=bool(sflags & 16),
+                is_ability_active=bool(sflags & 128),
+                level=int(getattr(e, "level", 11) or 11),
             )
         )
 
-    hand_names = [id_to_name.get(cid, "unknown") for cid in p_ally.hand[:4]]
-    next_name = id_to_name.get(p_ally.next_card, None)
+    hand_cids = list(p_ally.hand[:4])
+    hand_names = [id_to_name.get(cid, "unknown") for cid in hand_cids]
+    next_cid = p_ally.next_card
+    next_name = id_to_name.get(next_cid, None)
     phase_end = st.regular_ticks + (st.overtime_ticks if st.overtime else 0)
     tick_seconds = st.tick_ms / 1000.0
     elapsed = st.tick * tick_seconds
+
+    # Эволюции и Герои в руке (4 + next)
+    evo_ready_cids: set[int] = set()
+    for row in getattr(p_ally, "evo", ()) or ():
+        if len(row) >= 3 and int(row[2]) > 0:
+            evo_ready_cids.add(int(row[0]))
+    deck_list = list(getattr(p_ally, "deck", ()) or ())
+    forms_list = list(getattr(p_ally, "forms", ()) or ())
+    hero_cids: set[int] = {
+        int(cid) for cid, fm in zip(deck_list, forms_list) if int(fm) == 2
+    }
+    all_hand_cids = hand_cids + ([next_cid] if next_cid is not None else [-1])
+    hand_evo_ready = [int(cid) in evo_ready_cids for cid in all_hand_cids]
+    hand_is_hero = [int(cid) in hero_cids for cid in all_hand_cids]
+
+    # Кнопки способностей чемпионов/героев (до 3)
+    abilities: list[tuple[bool, int, float, str]] = []
+    for row in (getattr(p_ally, "abilities", ()) or ())[:3]:
+        if len(row) >= 5:
+            avail = bool(int(row[0]))
+            cost = int(row[2])
+            cid = int(row[3])
+            cd_sec = float(int(row[4])) * tick_seconds
+            abilities.append((avail, cost, cd_sec, id_to_name.get(cid, "unknown")))
 
     opp_elx = p_enemy.elixir_milli / 1000.0
     if domain_randomization and rng is not None:
@@ -261,6 +294,10 @@ def battle_state_to_canonical_for_team(
         opponent=OpponentEstimate(elixir=opp_elx),
         overtime=st.overtime,
         battle_elapsed_sec=elapsed,
+        king_active=bool(getattr(p_ally, "king_active", False)),
+        hand_evo_ready=hand_evo_ready,
+        hand_is_hero=hand_is_hero,
+        abilities=abilities,
     )
 
 
