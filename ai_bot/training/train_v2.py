@@ -43,7 +43,9 @@ from ai_bot.policy.encoder_v2 import (  # noqa: E402
 from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2  # noqa: E402
 from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
 from ai_bot.policy.universal import UniversalPolicy  # noqa: E402
+from ai_bot.state.card_db import card as card_info  # noqa: E402
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES  # noqa: E402
+from ai_bot.training.deck_gen import archetype as deck_archetype  # noqa: E402
 from ai_bot.training.selfplay import (  # noqa: E402
     battle_state_to_canonical_for_team,
     build_deck_curriculum,
@@ -340,9 +342,12 @@ def evaluate_holdout_v2(
     univ = UniversalPolicy()
 
     w = l = d = 0
+    by_arch: dict[str, list[int]] = {}
     for ep in range(episodes):
         for cand_team in (0, 1):
             raw_obs, _ = par.reset(seed=seed_base + ep)
+            own_deck = [id_to_name[cid] for cid in eng.state().players[cand_team].deck]
+            arch_label = deck_archetype([card_info(n) for n in own_deck]) if own_deck else "other"
             done = False
             infos: dict = {}
             while not done:
@@ -368,15 +373,19 @@ def evaluate_holdout_v2(
                 done = bool(terms["blue"] or truncs["blue"])
             blue_out = int(infos["blue"].get("outcome", 0))
             cand_out = blue_out if cand_team == 0 else -blue_out
+            st_arch = by_arch.setdefault(arch_label, [0, 0])
+            st_arch[1] += 1
             if cand_out > 0:
                 w += 1
+                st_arch[0] += 1
             elif cand_out < 0:
                 l += 1
             else:
                 d += 1
     par.close()
     total = max(1, w + l + d)
-    return 100.0 * w / total, w, l, d
+    arch_str = " ".join(f"{k}:{v[0]}/{v[1]}" for k, v in sorted(by_arch.items()))
+    return 100.0 * w / total, w, l, d, arch_str
 
 
 # ---------------------------------------------------------------------------
@@ -539,9 +548,9 @@ def run_ppo(
         return cur_obs, cur_red_list, batch, ep_outcomes
 
     # 3.1. Базовая оценка до PPO
-    wr0, w0, l0, d0 = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+    wr0, w0, l0, d0, arch0 = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
     best_wr = wr0
-    print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D)")
+    print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D) | {arch0}")
     torch.save(
         {
             "arch": "v2",
@@ -620,9 +629,24 @@ def run_ppo(
 
             model.train()
             total_b = T * N
-            p_losses, v_losses, kl_vals, ent_vals = [], [], [], []
+            # Предвычисляем ref_logits 1 раз перед циклом ppo_epochs (в 3-4x быстрее!)
+            ref_c_all = ref_p_all = None
+            if ref_model is not None and kl_beta > 1e-6:
+                rc_chunks, rp_chunks = [], []
+                with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                    for s in range(0, total_b, args.batch_size):
+                        obs_r = {k: torch.from_numpy(batch["obs"][k][s : s + args.batch_size]).to(device, non_blocking=True) for k in obs_keys}
+                        rc, rp, _ = ref_model.forward_dict(obs_r)
+                        rc_chunks.append(rc.to(torch.float16))
+                        rp_chunks.append(rp.to(torch.float16))
+                ref_c_all = torch.cat(rc_chunks, dim=0)
+                ref_p_all = torch.cat(rp_chunks, dim=0)
+
+            p_losses, v_losses, kl_vals, ent_vals, akl_vals = [], [], [], [], []
+            epochs_done = 0
             for _ in range(args.ppo_epochs):
                 perm = np.random.permutation(total_b)
+                ep_akls = []
                 for s in range(0, total_b, args.batch_size):
                     idx = perm[s : s + args.batch_size]
                     obs_b = {k: torch.from_numpy(batch["obs"][k][idx]).to(device, non_blocking=True) for k in obs_keys}
@@ -633,17 +657,22 @@ def run_ppo(
                     ret_b = torch.from_numpy(batch["ret"][idx]).to(device, non_blocking=True)
 
                     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                        new_lp, ent, val, c_logits, p_logits = model.evaluate_actions(obs_b, c_b, p_b)
-                        ratio = (new_lp - old_lp).exp()
+                        new_lp, ent, val, c_logits, p_logits = model.evaluate_actions(obs_b, c_b, p_b, pos_ent_weight=args.pos_ent_weight)
+                        log_ratio = new_lp - old_lp
+                        ratio = log_ratio.exp()
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
                         surr1 = ratio * adv_b
                         surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b
                         policy_loss = -torch.min(surr1, surr2).mean()
                         value_loss = F.smooth_l1_loss(val, ret_b)
 
-                        if ref_model is not None and kl_beta > 1e-6:
-                            with torch.inference_mode():
-                                ref_c, ref_p, _ = ref_model.forward_dict(obs_b)
-                            kl = _factored_kl(c_logits, p_logits, ref_c, ref_p, obs_b["slot_mask"], obs_b["pos_mask"], c_b)
+                        if ref_c_all is not None and kl_beta > 1e-6:
+                            idx_t = torch.from_numpy(idx).to(device, non_blocking=True)
+                            kl = _factored_kl(
+                                c_logits, p_logits,
+                                ref_c_all[idx_t].float(), ref_p_all[idx_t].float(),
+                                obs_b["slot_mask"], obs_b["pos_mask"], c_b,
+                            )
                         else:
                             kl = torch.zeros((), device=device)
 
@@ -658,6 +687,13 @@ def run_ppo(
                     v_losses.append(float(value_loss.item()))
                     kl_vals.append(float(kl.item()))
                     ent_vals.append(float(ent.mean().item()))
+                    ak = float(approx_kl.item())
+                    akl_vals.append(ak)
+                    ep_akls.append(ak)
+
+                epochs_done += 1
+                if args.target_kl > 0.0 and np.mean(ep_akls) > args.target_kl:
+                    break
 
             dt_it = time.perf_counter() - t_it
             sps = (T * N) / max(1e-6, dt_it)
@@ -672,15 +708,16 @@ def run_ppo(
                 f"{k}:{sum(o > 0 for o in v)}/{len(v)}" for k, v in sorted(ep_outcomes.items()) if v
             )
             print(
-                f"[PPO {steps:>9,}/{args.total_steps:,}] {sps:6.0f} sps (col {t_col:.2f}s) | "
-                f"pl={np.mean(p_losses):.3f} vl={np.mean(v_losses):.3f} ent={np.mean(ent_vals):.2f} kl={np.mean(kl_vals):.3f} | {ep_str}"
+                f"[PPO {steps:>9,}/{args.total_steps:,}] {sps:6.0f} sps (col {t_col:.2f}s, ep={epochs_done}) | "
+                f"pl={np.mean(p_losses):.3f} vl={np.mean(v_losses):.3f} ent={np.mean(ent_vals):.2f} "
+                f"akl={np.mean(akl_vals):.4f} kl={np.mean(kl_vals):.3f} | {ep_str}"
             )
 
             if steps >= next_eval or steps >= args.total_steps:
                 next_eval += args.eval_interval
-                wr, w, l, d = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+                wr, w, l, d, arch_str = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
                 elapsed_m = (time.perf_counter() - t_start) / 60.0
-                print(f"  [EVAL step={steps:,} | {elapsed_m:.1f}m] Holdout vs Universal: WR={wr:.1f}% ({w}W-{l}L-{d}D) [best={best_wr:.1f}%]")
+                print(f"  [EVAL step={steps:,} | {elapsed_m:.1f}m] Holdout vs Universal: WR={wr:.1f}% ({w}W-{l}L-{d}D) [best={best_wr:.1f}%] | {arch_str}")
                 payload = {
                     "arch": "v2",
                     "model_config": model.config_dict(),
@@ -692,7 +729,11 @@ def run_ppo(
                 if wr > best_wr:
                     best_wr = wr
                     torch.save(payload, str(best_path))
-                    print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path}")
+                    if args.anchor_best and ref_model is not None:
+                        ref_model.load_state_dict(copy.deepcopy(model.state_dict()))
+                        print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path} (KL-якорь обновлён!)")
+                    else:
+                        print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path}")
     finally:
         vec_env.close()
 
@@ -722,11 +763,14 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--gae-lambda", type=float, default=0.95)
-    ap.add_argument("--clip-eps", type=float, default=0.15)
-    ap.add_argument("--ent-coef", type=float, default=0.01)
-    ap.add_argument("--kl-start", type=float, default=0.04)
-    ap.add_argument("--kl-end", type=float, default=0.0)
+    ap.add_argument("--clip-eps", type=float, default=0.12)
+    ap.add_argument("--ent-coef", type=float, default=0.005)
+    ap.add_argument("--pos-ent-weight", type=float, default=0.05, help="Вес энтропии позиции относительно энтропии карты")
+    ap.add_argument("--target-kl", type=float, default=0.015, help="Early stopping по approx_kl внутри ppo_epochs (0 = выкл)")
+    ap.add_argument("--kl-start", type=float, default=0.03)
+    ap.add_argument("--kl-end", type=float, default=0.03)
     ap.add_argument("--kl-zero-step", type=int, default=1_500_000, help="К какому шагу KL-штраф к старту уходит в kl_end")
+    ap.add_argument("--anchor-best", action="store_true", help="Обновлять KL-якорь (ref_model) при каждом новом рекорде WR")
     ap.add_argument("--opp-selfplay", type=float, default=0.50)
     ap.add_argument("--opp-universal", type=float, default=0.35)
     ap.add_argument("--opp-tactical", type=float, default=0.15)

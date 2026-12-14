@@ -369,8 +369,9 @@ class UniversalClashNet(nn.Module):
         obs: dict[str, torch.Tensor],
         card_act: torch.Tensor,
         pos_act: torch.Tensor,
+        pos_ent_weight: float = 0.05,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Вычисляет (total_log_prob, total_entropy, value, card_logits, pos_logits) для PPO."""
+        """Вычисляет (total_log_prob, weighted_entropy, value, card_logits, pos_logits) для PPO."""
         card_logits, pos_logits, value = self.forward_dict(obs)
 
         card_dist = Categorical(logits=card_logits)
@@ -386,7 +387,8 @@ class UniversalClashNet(nn.Module):
 
         played = card_act > 0
         total_lp = torch.where(played, card_lp + pos_lp, card_lp)
-        total_ent = torch.where(played, card_ent + 0.5 * pos_ent, card_ent)
+        # Малый вес pos_ent_weight (0.05) не размывает точные позиции и не перекашивает PLAY vs WAIT
+        total_ent = torch.where(played, card_ent + pos_ent_weight * pos_ent, card_ent)
         return total_lp, total_ent, value, card_logits, pos_logits
 
     def config_dict(self) -> dict:
