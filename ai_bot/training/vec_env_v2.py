@@ -56,6 +56,11 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
     # Дополнительно подмешиваем siege и cycle колоды в обучающий пул (исключая holdout!)
     cards = engine.cards() if callable(engine.cards) else engine.cards
     valid_names = {c.name for c in cards}
+    champ_names = {c.name for c in cards if getattr(c, "champion", False)}
+
+    def _deck_legal_champs(deck: tuple[str, ...]) -> bool:
+        return sum(1 for n in deck if n in champ_names) <= 1
+
     pool_names = _engine_card_names(valid_names)
     holdout_decks = set(
         frozenset(d)
@@ -63,15 +68,24 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
     )
     extra_siege = [
         d for d in sample_decks(pool_names, 100, seed=7001, archetype_filter="siege")
-        if frozenset(d) not in holdout_decks
+        if frozenset(d) not in holdout_decks and _deck_legal_champs(d)
     ]
     extra_cycle = [
         d for d in sample_decks(pool_names, 100, seed=7002, archetype_filter="cycle")
-        if frozenset(d) not in holdout_decks
+        if frozenset(d) not in holdout_decks and _deck_legal_champs(d)
     ]
-    if hasattr(mut, "pool") and isinstance(mut.pool, list):
-        mut.pool.extend(extra_siege)
-        mut.pool.extend(extra_cycle)
+    if hasattr(mut, "pool"):
+        filtered = [d for d in mut.pool if _deck_legal_champs(d)]
+        filtered.extend(extra_siege)
+        filtered.extend(extra_cycle)
+        primary = mut.deck if _deck_legal_champs(mut.deck) else filtered[0]
+        return royalegym.DeckCurriculumStateMutator(
+            deck=primary,
+            pool=filtered,
+            p=twink_prob,
+            mirror_p=0.15,
+            seat="blue",
+        )
     return mut
 
 
@@ -147,7 +161,12 @@ def _worker_loop(
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
         nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
         cur_opp_kind = _pick_opponent()
-        last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))
+        for _attempt in range(16):
+            try:
+                last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))
+                break
+            except ValueError:
+                continue
         obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
         prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
         obs_red = None

@@ -702,6 +702,16 @@ def run_ppo(
                 next_league += args.league_interval
                 snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 league.append(snap)
+                torch.save(
+                    {
+                        "arch": "v2",
+                        "model_config": model.config_dict(),
+                        "model_state_dict": snap,
+                        "holdout_wr": best_wr,
+                        "step": steps,
+                    },
+                    str(latest_path),
+                )
 
             # Краткий лог каждой итерации
             ep_str = " ".join(
