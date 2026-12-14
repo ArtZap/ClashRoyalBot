@@ -145,7 +145,8 @@ class _FormsAndLevelsMutator:
         levels = None
         tower_levels = None
         if self._level_spread > 0:
-            lo = max(1, 11 - self._level_spread)
+            # Минимум 11 ур. гарантированно валиден для всех редкостей (Common..Legendary, Champion и Evo/Hero)
+            lo = 11
             hi = min(15, 11 + self._level_spread)
             levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
             tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]

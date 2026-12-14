@@ -52,7 +52,7 @@ from ai_bot.training.selfplay import (  # noqa: E402
     canonical_action_to_sim,
     make_policy_opponent,
 )
-from ai_bot.training.vec_env_v2 import SubprocClashVecEnv  # noqa: E402
+from ai_bot.training.vec_env_v2 import HERO_CAPABLE_NAMES, SubprocClashVecEnv, _FormsAndLevelsMutator  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -330,15 +330,24 @@ def evaluate_holdout_v2(
     episodes: int = 24,
     seed_base: int = 26000,
     deck_mode: str = "holdout",
-) -> tuple[float, int, int, int]:
+    enable_forms: bool = False,
+) -> tuple[float, int, int, int, str]:
     """Симметричная оценка модели против UniversalPolicy на незнакомых колодах (Blue + Red, 2*episodes матчей)."""
     model.eval()
     engine = royalegym.RustEngine()
-    mutator = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
-    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator)
-    eng = par.engine
-    cards = eng.cards() if callable(eng.cards) else eng.cards
+    base_mut = build_deck_curriculum(engine, holdout=(deck_mode == "holdout"))
+    cards = engine.cards() if callable(engine.cards) else engine.cards
     id_to_name = {c.card_id: c.name for c in cards}
+    if enable_forms:
+        evo_cids = {c.card_id for c in cards if getattr(c, "evo_cycle", 0) > 0}
+        hero_cids = {c.card_id for c in cards if c.name in HERO_CAPABLE_NAMES}
+        champ_cids = {c.card_id for c in cards if getattr(c, "champion", False)}
+        mutator = _FormsAndLevelsMutator(base_mut, evo_cids, hero_cids, champ_cids, enable_forms=True, level_spread=0)
+    else:
+        mutator = base_mut
+    parser = royalegym.TileActionParser(ability_buttons=enable_forms)
+    par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator, action_parser=parser)
+    eng = par.engine
     univ = UniversalPolicy()
 
     w = l = d = 0
@@ -550,7 +559,9 @@ def run_ppo(
         return cur_obs, cur_red_list, batch, ep_outcomes
 
     # 3.1. Базовая оценка до PPO
-    wr0, w0, l0, d0, arch0 = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+    wr0, w0, l0, d0, arch0 = evaluate_holdout_v2(
+        model, device, episodes=args.eval_episodes, seed_base=26000, enable_forms=args.enable_forms
+    )
     best_wr = wr0
     print(f"[EVAL step=0] Holdout vs Universal: WR={wr0:.1f}% ({w0}W-{l0}L-{d0}D) | {arch0}")
     torch.save(
@@ -727,7 +738,9 @@ def run_ppo(
 
             if steps >= next_eval or steps >= args.total_steps:
                 next_eval += args.eval_interval
-                wr, w, l, d, arch_str = evaluate_holdout_v2(model, device, episodes=args.eval_episodes, seed_base=26000)
+                wr, w, l, d, arch_str = evaluate_holdout_v2(
+                    model, device, episodes=args.eval_episodes, seed_base=26000, enable_forms=args.enable_forms
+                )
                 elapsed_m = (time.perf_counter() - t_start) / 60.0
                 print(f"  [EVAL step={steps:,} | {elapsed_m:.1f}m] Holdout vs Universal: WR={wr:.1f}% ({w}W-{l}L-{d}D) [best={best_wr:.1f}%] | {arch_str}")
                 payload = {
