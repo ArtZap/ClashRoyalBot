@@ -325,6 +325,328 @@ def run_bc_warmstart(
 
 
 # ---------------------------------------------------------------------------
+# 1b. Итеративная нейросетевая дистилляция (AlphaZero-style Teacher -> Fresh v3.1)
+# ---------------------------------------------------------------------------
+
+def run_neural_distillation(
+    model: UniversalClashNet,
+    teacher_checkpoint: Path,
+    save_path: Path,
+    device: torch.device,
+    num_envs: int = 10,
+    distill_steps: int = 150_000,
+    epochs: int = 15,
+    batch_size: int = 512,
+    lr: float = 6e-4,
+    distill_temp: float = 2.0,
+    distill_pos_temp: float = 1.5,
+    wait_keep_prob: float = 0.25,
+    any_decks: int = 2000,
+    twink_prob: float = 0.01,
+    domain_randomization: bool = True,
+    enable_forms: bool = True,
+    level_spread: int = 0,
+    seed: int = 42,
+    use_amp: bool = False,
+) -> UniversalClashNet:
+    """GPU-батчевая soft-target дистилляция (policy + value) из сильного чекпоинта-учителя в свежую модель."""
+    t0 = time.perf_counter()
+    t_ckpt = torch.load(str(teacher_checkpoint), map_location=device, weights_only=False)
+    t_sd = t_ckpt["model_state_dict"]
+    teacher_has_abilities = any(k.startswith("ability_head.") for k in t_sd)
+    teacher = build_model_v2(t_ckpt.get("model_config") or t_ckpt).to(device).eval()
+    teacher.load_state_dict(t_sd)
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    t_params = sum(p.numel() for p in teacher.parameters())
+    s_params = sum(p.numel() for p in model.parameters())
+    print(
+        f"[DISTILL] Учитель: {teacher_checkpoint.name} ({t_params:,} params, abilities={teacher_has_abilities}) "
+        f"-> Ученик: UniversalClashNet ({s_params:,} params) | steps={distill_steps:,}, "
+        f"T_card={distill_temp}, T_pos={distill_pos_temp}, forms={enable_forms}"
+    )
+
+    amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    opp_probs = {"selfplay": 0.45, "universal": 0.40, "tactical": 0.15, "bots": 0.0}
+    vec_env = SubprocClashVecEnv(
+        num_envs=num_envs,
+        seed=seed + 1009,
+        domain_randomization=domain_randomization,
+        deck_mode="train",
+        any_decks=any_decks,
+        twink_prob=twink_prob,
+        opp_probs=opp_probs,
+        enable_forms=enable_forms,
+        level_spread=level_spread,
+    )
+
+    rng = np.random.default_rng(seed + 2027)
+    obs, red_obs_list = vec_env.reset()
+    obs_keys = list(obs.keys())
+
+    # Храним spatial в float16 для экономии 2x RAM (~2.2 GB на 75k сэмплов)
+    buf_obs: dict[str, list[np.ndarray]] = {k: [] for k in obs_keys}
+    buf_tc: list[np.ndarray] = []
+    buf_tp: list[np.ndarray] = []
+    buf_tv: list[np.ndarray] = []
+    buf_c_arg: list[np.ndarray] = []
+    buf_p_arg: list[np.ndarray] = []
+
+    raw_steps = 0
+    kept_steps = 0
+    ep_outcomes: dict[str, list[int]] = {}
+    t_col0 = time.perf_counter()
+
+    def _mask_teacher_obs(o_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if teacher_has_abilities:
+            return o_dict
+        sm = o_dict["slot_mask"].clone()
+        sm[:, 5:] = False
+        out = dict(o_dict)
+        out["slot_mask"] = sm
+        return out
+
+    try:
+        while raw_steps < distill_steps:
+            obs_t = {k: torch.from_numpy(obs[k]).to(device, non_blocking=True) for k in obs_keys}
+            t_in = _mask_teacher_obs(obs_t)
+
+            with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                tc_logits, tp_logits, t_val = teacher.forward_dict(t_in)
+                # Сэмплируем действия учителя для естественного покрытия состояний
+                c_dist = torch.distributions.Categorical(logits=tc_logits.float())
+                c_act = c_dist.sample()
+                B_env = c_act.shape[0]
+                slot_idx = (c_act - 1).clamp(min=0, max=3)
+                sel_tp = tp_logits[torch.arange(B_env, device=device), slot_idx]
+                p_act = torch.distributions.Categorical(logits=sel_tp.float()).sample()
+                played = (c_act >= 1) & (c_act <= 4)
+                p_act = torch.where(played, p_act, torch.zeros_like(p_act))
+
+                # Argmax учителя для выбора слота позиционных логитов и валидационных метрик
+                c_arg = tc_logits.argmax(dim=-1)
+                arg_slot = (c_arg - 1).clamp(min=0, max=3)
+                arg_tp = tp_logits[torch.arange(B_env, device=device), arg_slot]
+                p_arg = arg_tp.argmax(dim=-1)
+
+            c_np = c_act.cpu().numpy()
+            p_np = p_act.cpu().numpy()
+            c_arg_np = c_arg.cpu().numpy()
+            p_arg_np = p_arg.cpu().numpy()
+            tc_np = tc_logits.to(torch.float16).cpu().numpy()
+            tp_np = arg_tp.to(torch.float16).cpu().numpy()
+            tv_np = t_val.float().cpu().numpy()
+
+            # Отбираем все PLAY-шаги + wait_keep_prob от WAIT-шагов
+            is_play = (c_arg_np > 0) | (c_np > 0)
+            keep_mask = is_play | (rng.random(num_envs) < wait_keep_prob)
+            if keep_mask.any():
+                idx_k = np.nonzero(keep_mask)[0]
+                for k in obs_keys:
+                    arr = obs[k][idx_k]
+                    if k == "spatial":
+                        arr = arr.astype(np.float16, copy=False)
+                    else:
+                        arr = arr.copy()
+                    buf_obs[k].append(arr)
+                buf_tc.append(tc_np[idx_k])
+                buf_tp.append(tp_np[idx_k])
+                buf_tv.append(tv_np[idx_k])
+                buf_c_arg.append(c_arg_np[idx_k].astype(np.int64))
+                buf_p_arg.append(p_arg_np[idx_k].astype(np.int64))
+                kept_steps += int(len(idx_k))
+
+            # GPU-батчевый инференс для selfplay-оппонентов (сам учитель)
+            red_c = np.zeros(num_envs, dtype=np.int64)
+            red_p = np.zeros(num_envs, dtype=np.int64)
+            sp_idx = [i for i, ro in enumerate(red_obs_list) if ro is not None]
+            if sp_idx:
+                red_batch = {
+                    k: torch.from_numpy(np.stack([red_obs_list[i][k] for i in sp_idx], axis=0)).to(device, non_blocking=True)
+                    for k in obs_keys
+                }
+                red_in = _mask_teacher_obs(red_batch)
+                with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                    rc_t, rp_t, _, _ = teacher.act(red_in, deterministic=False)
+                rc_np = rc_t.cpu().numpy()
+                rp_np = rp_t.cpu().numpy()
+                for j, env_i in enumerate(sp_idx):
+                    red_c[env_i] = rc_np[j]
+                    red_p[env_i] = rp_np[j]
+
+            obs, red_obs_list, _, _, infos = vec_env.step(c_np, p_np, red_c, red_p)
+            raw_steps += num_envs
+            for info in infos:
+                if "outcome" in info:
+                    okind = str(info.get("opp_kind", "other"))
+                    ep_outcomes.setdefault(okind, []).append(int(info["outcome"]))
+
+            if raw_steps % (num_envs * 2500) == 0:
+                dt = time.perf_counter() - t_col0
+                print(f"[DISTILL collect] {raw_steps:,}/{distill_steps:,} ({raw_steps/max(1e-6,dt):.0f} sps) | kept={kept_steps:,}")
+    finally:
+        vec_env.close()
+
+    del teacher
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    data = {k: np.concatenate(buf_obs[k], axis=0) for k in obs_keys}
+    t_card_all = np.concatenate(buf_tc, axis=0)
+    t_pos_all = np.concatenate(buf_tp, axis=0)
+    t_val_all = np.concatenate(buf_tv, axis=0)
+    c_arg_all = np.concatenate(buf_c_arg, axis=0)
+    p_arg_all = np.concatenate(buf_p_arg, axis=0)
+
+    n = len(c_arg_all)
+    play_frac = float((c_arg_all > 0).mean())
+    ep_str = " ".join(f"{k}:{sum(o > 0 for o in v)}/{len(v)}" for k, v in sorted(ep_outcomes.items()) if v)
+    print(
+        f"[DISTILL] Собрано {n:,} сэмплов из {raw_steps:,} шагов за {time.perf_counter()-t_col0:.1f}с "
+        f"(доля PLAY: {100*play_frac:.1f}%) | учитель: {ep_str}"
+    )
+
+    perm = rng.permutation(n)
+    val_n = max(1, int(0.1 * n))
+    val_idx, tr_idx = perm[:val_n], perm[val_n:]
+
+    c_dim = 8 if teacher_has_abilities else 5
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    best_vloss = float("inf")
+    best_sd = None
+
+    def _batch_obs(idx_arr: np.ndarray) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        for k in obs_keys:
+            t = torch.from_numpy(data[k][idx_arr]).to(device, non_blocking=True)
+            if k == "spatial":
+                t = t.float()
+            out[k] = t
+        return out
+
+    def _distill_losses(
+        obs_b: dict[str, torch.Tensor],
+        tc_b: torch.Tensor,
+        tp_b: torch.Tensor,
+        tv_b: torch.Tensor,
+        ca_b: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s_card, s_pos, s_val = model.forward_dict(obs_b)
+
+        valid_c = obs_b["slot_mask"][:, :c_dim].bool()
+        tc_sub = (tc_b[:, :c_dim].float() / max(1e-3, distill_temp)).masked_fill(~valid_c, -1e4)
+        sc_sub = s_card[:, :c_dim].float().masked_fill(~valid_c, -1e4)
+        p_t_card = F.softmax(tc_sub, dim=-1)
+        log_p_s_card = F.log_softmax(sc_sub, dim=-1)
+        card_loss = -(p_t_card * log_p_s_card).sum(dim=-1).mean()
+
+        played = (ca_b >= 1) & (ca_b <= 4)
+        if played.any():
+            idx_p = played.nonzero(as_tuple=False).squeeze(-1)
+            slots_p = ca_b[idx_p] - 1
+            sp_sel = s_pos[idx_p, slots_p].float()
+            pm_sel = obs_b["pos_mask"][idx_p, slots_p].reshape(-1, NUM_POSITIONS).bool()
+            any_v = pm_sel.any(dim=-1, keepdim=True)
+            safe_pm = torch.where(any_v, pm_sel, torch.ones_like(pm_sel))
+            tp_sel = (tp_b[idx_p].float() / max(1e-3, distill_pos_temp)).masked_fill(~safe_pm, -1e4)
+            sp_sel = sp_sel.masked_fill(~safe_pm, -1e4)
+            p_t_pos = F.softmax(tp_sel, dim=-1)
+            log_p_s_pos = F.log_softmax(sp_sel, dim=-1)
+            pos_loss = -(p_t_pos * log_p_s_pos).sum(dim=-1).mean()
+        else:
+            pos_loss = torch.zeros((), device=device)
+
+        val_loss = F.smooth_l1_loss(s_val.float(), tv_b.float())
+        return card_loss, pos_loss, val_loss, sc_sub, s_pos
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        rng.shuffle(tr_idx)
+        tr_losses = []
+        for s in range(0, len(tr_idx), batch_size):
+            b = tr_idx[s : s + batch_size]
+            obs_b = _batch_obs(b)
+            tc_b = torch.from_numpy(t_card_all[b]).to(device, non_blocking=True)
+            tp_b = torch.from_numpy(t_pos_all[b]).to(device, non_blocking=True)
+            tv_b = torch.from_numpy(t_val_all[b]).to(device, non_blocking=True)
+            ca_b = torch.from_numpy(c_arg_all[b]).to(device, non_blocking=True)
+
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                c_loss, p_loss, v_loss, _, _ = _distill_losses(obs_b, tc_b, tp_b, tv_b, ca_b)
+                loss = c_loss + 1.0 * p_loss + 0.25 * v_loss
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            tr_losses.append(float(loss.item()))
+        sched.step()
+
+        model.eval()
+        vl_sum, ent_sum, c_ok, p_ok, p_tot, vn = 0.0, 0.0, 0, 0, 0, 0
+        with torch.inference_mode():
+            for s in range(0, len(val_idx), batch_size):
+                b = val_idx[s : s + batch_size]
+                obs_b = _batch_obs(b)
+                tc_b = torch.from_numpy(t_card_all[b]).to(device, non_blocking=True)
+                tp_b = torch.from_numpy(t_pos_all[b]).to(device, non_blocking=True)
+                tv_b = torch.from_numpy(t_val_all[b]).to(device, non_blocking=True)
+                ca_b = torch.from_numpy(c_arg_all[b]).to(device, non_blocking=True)
+                pa_b = torch.from_numpy(p_arg_all[b]).to(device, non_blocking=True)
+
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                    cl, pl, vl, sc_sub, s_pos = _distill_losses(obs_b, tc_b, tp_b, tv_b, ca_b)
+
+                p_s = F.softmax(sc_sub, dim=-1)
+                log_p_s = F.log_softmax(sc_sub, dim=-1)
+                c_ent = -(p_s * log_p_s).sum(dim=-1)
+                ent_sum += float(c_ent.sum().item())
+                c_ok += int((sc_sub.argmax(dim=-1) == ca_b).sum().item())
+
+                played = (ca_b >= 1) & (ca_b <= 4)
+                if played.any():
+                    idx_p = played.nonzero(as_tuple=False).squeeze(-1)
+                    slots_p = ca_b[idx_p] - 1
+                    pred_p = s_pos[idx_p, slots_p].argmax(dim=-1)
+                    dy = (pred_p // ARENA_WIDTH_TILES) - (pa_b[idx_p] // ARENA_WIDTH_TILES)
+                    dx = (pred_p % ARENA_WIDTH_TILES) - (pa_b[idx_p] % ARENA_WIDTH_TILES)
+                    p_ok += int(((dx * dx + dy * dy) <= 2).sum().item())
+                    p_tot += int(len(idx_p))
+
+                vl_sum += float((cl + pl + 0.25 * vl).item()) * len(b)
+                vn += len(b)
+
+        vloss = vl_sum / max(1, vn)
+        val_ent = ent_sum / max(1, vn)
+        print(
+            f"[DISTILL] ep {ep:2d}/{epochs} | tr_loss={np.mean(tr_losses):.3f} | val_loss={vloss:.3f} | "
+            f"card_acc={100*c_ok/max(1,vn):.1f}% | pos@1tile={100*p_ok/max(1,p_tot):.1f}% | ent={val_ent:.3f}"
+        )
+        if vloss < best_vloss:
+            best_vloss = vloss
+            best_sd = copy.deepcopy({k: v.cpu() for k, v in model.state_dict().items()})
+
+    if best_sd is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_sd.items()})
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "arch": "v2",
+            "model_config": model.config_dict(),
+            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+            "source": f"distill_from_{teacher_checkpoint.name}",
+            "distill_temp": distill_temp,
+            "distill_pos_temp": distill_pos_temp,
+        },
+        str(save_path),
+    )
+    print(f"[DISTILL] Сохранено -> {save_path} (всего {(time.perf_counter()-t0)/60.0:.1f} мин)")
+    return model
+
+
+# ---------------------------------------------------------------------------
 # 2. Независимая оценка на holdout-колодах с перестановкой сторон
 # ---------------------------------------------------------------------------
 
@@ -458,6 +780,11 @@ def run_ppo(
         ref_model = copy.deepcopy(model).to(device).eval()
         for p in ref_model.parameters():
             p.requires_grad_(False)
+
+    # Применяем boost_ability_bias ТОЛЬКО к обучаемой модели (ПОСЛЕ создания KL-якоря ref_model!)
+    if getattr(args, "boost_ability_bias", 0.0) != 0.0:
+        model.boost_ability_bias(args.boost_ability_bias)
+        print(f"[PPO] ability_head bias установлен в {args.boost_ability_bias:+.2f} (KL-якорь без bias)")
 
     init_opp_probs = {
         "selfplay": args.opp_selfplay,
@@ -774,9 +1101,10 @@ def run_ppo(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="UniversalClashNet v2: Parallel BC + League Self-Play PPO")
-    ap.add_argument("--mode", choices=["bc", "ppo", "full"], default="full")
+    ap = argparse.ArgumentParser(description="UniversalClashNet v2/v3.1: Parallel BC / Neural Distillation + League Self-Play PPO")
+    ap.add_argument("--mode", choices=["bc", "distill", "ppo", "full"], default="full")
     ap.add_argument("--init-checkpoint", type=Path, default=None)
+    ap.add_argument("--teacher-checkpoint", type=Path, default=None, help="Чекпоинт-учитель для итеративной дистилляции (вместо UniversalPolicy BC)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "ai_bot" / "models" / "v2_run")
     # Архитектура
     ap.add_argument("--d-model", type=int, default=128)
@@ -788,6 +1116,14 @@ def main() -> None:
     ap.add_argument("--bc-epochs", type=int, default=10)
     ap.add_argument("--bc-batch-size", type=int, default=256)
     ap.add_argument("--bc-lr", type=float, default=8e-4)
+    # Итеративная нейросетевая дистилляция (Teacher -> Fresh v3.1)
+    ap.add_argument("--distill-steps", type=int, default=150_000, help="Сколько сырых шагов собрать с учителя для дистилляции")
+    ap.add_argument("--distill-epochs", type=int, default=15)
+    ap.add_argument("--distill-batch-size", type=int, default=512)
+    ap.add_argument("--distill-lr", type=float, default=6e-4)
+    ap.add_argument("--distill-temp", type=float, default=2.0, help="Температура soft-target для card_logits (возвращает живую энтропию ~0.18-0.22)")
+    ap.add_argument("--distill-pos-temp", type=float, default=1.5, help="Температура soft-target для pos_logits")
+    ap.add_argument("--distill-wait-keep", type=float, default=0.25, help="Доля WAIT-шагов, сохраняемых при дистилляции")
     # PPO
     ap.add_argument("--num-envs", type=int, default=8)
     ap.add_argument("--warmup-steps", type=int, default=32768)
@@ -841,28 +1177,50 @@ def main() -> None:
         ).to(device)
         print(f"[INIT] Создана UniversalClashNet v2 ({sum(p.numel() for p in model.parameters()):,} params)")
 
-    if args.boost_ability_bias != 0.0:
-        model.boost_ability_bias(args.boost_ability_bias)
-        print(f"[INIT] ability_head bias установлен в {args.boost_ability_bias:+.2f}")
-
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bc_path = args.out_dir / "policy_v2_bc.pt"
+    distill_path = args.out_dir / "policy_v3_distill.pt"
 
-    if args.mode in ("bc", "full") and args.init_checkpoint is None:
-        model = run_bc_warmstart(
-            model=model,
-            save_path=bc_path,
-            device=device,
-            num_workers=args.num_envs,
-            episodes=args.bc_episodes,
-            epochs=args.bc_epochs,
-            batch_size=args.bc_batch_size,
-            lr=args.bc_lr,
-            any_decks=args.any_decks,
-            twink_prob=args.twink_prob,
-            seed=args.seed,
-            use_amp=args.amp,
-        )
+    if args.mode in ("bc", "distill", "full") and args.init_checkpoint is None:
+        if args.teacher_checkpoint is not None:
+            model = run_neural_distillation(
+                model=model,
+                teacher_checkpoint=args.teacher_checkpoint,
+                save_path=distill_path,
+                device=device,
+                num_envs=args.num_envs,
+                distill_steps=args.distill_steps,
+                epochs=args.distill_epochs,
+                batch_size=args.distill_batch_size,
+                lr=args.distill_lr,
+                distill_temp=args.distill_temp,
+                distill_pos_temp=args.distill_pos_temp,
+                wait_keep_prob=args.distill_wait_keep,
+                any_decks=args.any_decks,
+                twink_prob=args.twink_prob,
+                domain_randomization=(not args.no_dr),
+                enable_forms=args.enable_forms,
+                level_spread=args.level_spread,
+                seed=args.seed,
+                use_amp=args.amp,
+            )
+        elif args.mode == "distill":
+            raise ValueError("--mode distill требует --teacher-checkpoint <path>")
+        else:
+            model = run_bc_warmstart(
+                model=model,
+                save_path=bc_path,
+                device=device,
+                num_workers=args.num_envs,
+                episodes=args.bc_episodes,
+                epochs=args.bc_epochs,
+                batch_size=args.bc_batch_size,
+                lr=args.bc_lr,
+                any_decks=args.any_decks,
+                twink_prob=args.twink_prob,
+                seed=args.seed,
+                use_amp=args.amp,
+            )
 
     if args.mode in ("ppo", "full"):
         run_ppo(model, args.out_dir, device, args)
