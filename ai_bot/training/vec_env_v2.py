@@ -166,6 +166,38 @@ class _FormsAndLevelsMutator:
         )
 
 
+class SimOpponentDeckTracker:
+    """Честный трекер колоды соперника в симуляторе (FIFO-цикл, 1 в 1 с tracker.py на планшете)."""
+
+    def __init__(self) -> None:
+        self._prev_hand: list[int] = []
+        self._seen_order: list[str] = []
+
+    def reset(self) -> None:
+        self._prev_hand = []
+        self._seen_order = []
+
+    def update(self, enemy_hand_cids: list[int], id_to_name: dict[int, str]) -> tuple[list[str], list[str]]:
+        cur = [int(c) for c in enemy_hand_cids[:4]]
+        if self._prev_hand:
+            # Если карта исчезла из руки соперника (была сыграна) -> перемещаем в конец FIFO-очереди
+            cur_copy = list(cur)
+            for old_cid in self._prev_hand:
+                if old_cid in cur_copy:
+                    cur_copy.remove(old_cid)
+                else:
+                    name = id_to_name.get(old_cid, "")
+                    if name:
+                        if name in self._seen_order:
+                            self._seen_order.remove(name)
+                        self._seen_order.append(name)
+        self._prev_hand = cur
+        # 4 самые давно сыгранные карты -> скорее всего вернулись в руку соперника
+        in_hand_cnt = max(0, len(self._seen_order) - 4)
+        known_hand = list(self._seen_order[:in_hand_cnt])[:4]
+        return known_hand, list(self._seen_order)
+
+
 def _worker_loop(
     conn: Connection,
     worker_id: int,
@@ -212,6 +244,7 @@ def _worker_loop(
     prev_enemy_hp = 3.0
     prev_ally_c = 0
     prev_enemy_c = 0
+    opp_trackers = (SimOpponentDeckTracker(), SimOpponentDeckTracker())
 
     def _pick_opponent() -> str:
         nonlocal cur_basic_opp
@@ -234,6 +267,9 @@ def _worker_loop(
             rng=rng if dr else None,
             domain_randomization=dr,
         )
+        known_h, seen_c = opp_trackers[team].update(list(st.players[1 - team].hand[:4]), id_to_name)
+        can.opponent.known_hand = known_h
+        can.opponent.seen_cards = seen_c
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
@@ -248,6 +284,8 @@ def _worker_loop(
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
         nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
         cur_opp_kind = _pick_opponent()
+        opp_trackers[0].reset()
+        opp_trackers[1].reset()
         for _attempt in range(16):
             try:
                 last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))

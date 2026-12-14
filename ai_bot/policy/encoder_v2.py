@@ -31,6 +31,8 @@ CARD_VOCAB_SIZE = 256  # 0 = unknown/pad, 1..255 = стабильные ID из 
 NUM_POSITIONS = ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES  # 576
 NUM_ABILITY_BUTTONS = 3
 NUM_CARD_ACTIONS = 1 + 4 + NUM_ABILITY_BUTTONS  # 8: [WAIT, slot0..3, ability0..2]
+OPP_DECK_SLOTS = 8
+OPP_CARD_FEAT_DIM = CARD_FEAT_DIM + 2  # 24 стата карты + likely_in_hand + opp_affordable
 
 # Координаты 6 башен в канонической сетке (x, y)
 TOWER_LAYOUT: tuple[tuple[str, bool, bool, float, float], ...] = (
@@ -323,6 +325,26 @@ def encode_state_v2(
             if pos_mask[i].any():
                 slot_mask[i + 1] = True
 
+    # 5. Память колоды соперника (до 8 известных карт из opponent.seen_cards / known_hand)
+    opp_cards = np.zeros((OPP_DECK_SLOTS, OPP_CARD_FEAT_DIM), dtype=np.float32)
+    opp_card_ids = np.zeros((OPP_DECK_SLOTS,), dtype=np.int64)
+    opp_card_mask = np.zeros((OPP_DECK_SLOTS,), dtype=np.bool_)
+
+    known_hand_set = {canon(c) for c in (state.opponent.known_hand or ()) if c and c != "?"}
+    seen_unique: list[str] = []
+    for raw_c in state.opponent.seen_cards or ():
+        sc = canon(raw_c)
+        if sc and sc != "unknown" and sc not in seen_unique:
+            seen_unique.append(sc)
+    for k, slug in enumerate(seen_unique[:OPP_DECK_SLOTS]):
+        cfeat = card_features_v2(slug)
+        cost = float(get_card_cost(slug, default_cost=4))
+        opp_cards[k, :CARD_FEAT_DIM] = cfeat
+        opp_cards[k, CARD_FEAT_DIM] = 1.0 if slug in known_hand_set else 0.0
+        opp_cards[k, CARD_FEAT_DIM + 1] = 1.0 if state.opponent.elixir + 0.1 >= cost else 0.0
+        opp_card_ids[k] = card_vocab_id(slug)
+        opp_card_mask[k] = True
+
     return {
         "spatial": spatial,
         "global_vec": global_vec,
@@ -331,6 +353,9 @@ def encode_state_v2(
         "entity_mask": entity_mask,
         "hand": hand,
         "hand_card_ids": hand_card_ids,
+        "opp_cards": opp_cards,
+        "opp_card_ids": opp_card_ids,
+        "opp_card_mask": opp_card_mask,
         "slot_mask": slot_mask,
         "pos_mask": pos_mask,
     }

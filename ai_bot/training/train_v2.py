@@ -52,7 +52,12 @@ from ai_bot.training.selfplay import (  # noqa: E402
     canonical_action_to_sim,
     make_policy_opponent,
 )
-from ai_bot.training.vec_env_v2 import HERO_CAPABLE_NAMES, SubprocClashVecEnv, _FormsAndLevelsMutator  # noqa: E402
+from ai_bot.training.vec_env_v2 import (  # noqa: E402
+    HERO_CAPABLE_NAMES,
+    SimOpponentDeckTracker,
+    SubprocClashVecEnv,
+    _FormsAndLevelsMutator,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +360,7 @@ def evaluate_holdout_v2(
     for ep in range(episodes):
         for cand_team in (0, 1):
             raw_obs, _ = par.reset(seed=seed_base + ep)
+            opp_tr = SimOpponentDeckTracker()
             own_deck = [id_to_name[cid] for cid in eng.state().players[cand_team].deck]
             arch_label = deck_archetype([card_info(n) for n in own_deck]) if own_deck else "other"
             done = False
@@ -366,6 +372,9 @@ def evaluate_holdout_v2(
                     mask = raw_obs[key].get("action_mask")
                     can = battle_state_to_canonical_for_team(st, id_to_name, team=t_idx)
                     if t_idx == cand_team:
+                        kh, sc = opp_tr.update(list(st.players[1 - t_idx].hand[:4]), id_to_name)
+                        can.opponent.known_hand = kh
+                        can.opponent.seen_cards = sc
                         obs = encode_state_v2(can)
                         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], mask)
                         obs["slot_mask"] = sm
@@ -727,13 +736,14 @@ def run_ppo(
                 )
 
             # Краткий лог каждой итерации
+            ab_presses = int((batch["c"] >= 5).sum())
             ep_str = " ".join(
                 f"{k}:{sum(o > 0 for o in v)}/{len(v)}" for k, v in sorted(ep_outcomes.items()) if v
             )
             print(
                 f"[PPO {steps:>9,}/{args.total_steps:,}] {sps:6.0f} sps (col {t_col:.2f}s, ep={epochs_done}) | "
                 f"pl={np.mean(p_losses):.3f} vl={np.mean(v_losses):.3f} ent={np.mean(ent_vals):.2f} "
-                f"akl={np.mean(akl_vals):.4f} kl={np.mean(kl_vals):.3f} | {ep_str}"
+                f"akl={np.mean(akl_vals):.4f} kl={np.mean(kl_vals):.3f} ab={ab_presses} | {ep_str}"
             )
 
             if steps >= next_eval or steps >= args.total_steps:
@@ -806,7 +816,8 @@ def main() -> None:
     ap.add_argument("--any-decks", type=int, default=400)
     ap.add_argument("--twink-prob", type=float, default=0.05)
     ap.add_argument("--enable-forms", action="store_true", help="Включить Evo (45), Heroes (18) и 3 кнопки способностей (ability_buttons)")
-    ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 11 (для игры на любой арене)")
+    ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
+    ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)
@@ -829,6 +840,10 @@ def main() -> None:
             spatial_channels=args.spatial_channels,
         ).to(device)
         print(f"[INIT] Создана UniversalClashNet v2 ({sum(p.numel() for p in model.parameters()):,} params)")
+
+    if args.boost_ability_bias != 0.0:
+        model.boost_ability_bias(args.boost_ability_bias)
+        print(f"[INIT] ability_head bias установлен в {args.boost_ability_bias:+.2f}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bc_path = args.out_dir / "policy_v2_bc.pt"

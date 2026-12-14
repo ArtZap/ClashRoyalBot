@@ -62,7 +62,7 @@ class TestNetworkV2(unittest.TestCase):
         # Имитируем старый v2 state_dict (16/26/32 входов, без ability_head)
         old_sd = {}
         for k, v in m.state_dict().items():
-            if k.startswith("ability_head."):
+            if k.startswith("ability_head.") or k.startswith("opp_card_proj."):
                 continue
             if k == "global_proj.0.weight":
                 old_sd[k] = v[:, :16].clone()
@@ -70,6 +70,8 @@ class TestNetworkV2(unittest.TestCase):
                 old_sd[k] = v[:, :26].clone()
             elif k == "entity_proj.0.weight":
                 old_sd[k] = v[:, :32].clone()
+            elif k == "token_type_emb.weight":
+                old_sd[k] = v[:4, :].clone()
             else:
                 old_sd[k] = v.clone()
         m2 = UniversalClashNet(d_model=64, n_heads=4, n_layers=2, spatial_channels=48).eval()

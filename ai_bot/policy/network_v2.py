@@ -22,6 +22,7 @@ from ai_bot.policy.encoder_v2 import (
     HAND_FEAT_DIM_V2,
     NUM_ABILITY_BUTTONS,
     NUM_POSITIONS,
+    OPP_CARD_FEAT_DIM,
     SPATIAL_CHANNELS_V2,
 )
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES
@@ -104,9 +105,18 @@ class UniversalClashNet(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
+        self.opp_card_proj = nn.Sequential(
+            nn.Linear(OPP_CARD_FEAT_DIM, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        # Малая инициализация выхода opp_card_proj, чтобы апгрейд с v2/v3 не встряхивал веса на шаге 0
+        nn.init.normal_(self.opp_card_proj[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.opp_card_proj[-1].bias)
 
-        # Типы токенов: 0=global, 1=hand_slot (общий для всех 4!), 2=next_card, 3=entity
-        self.token_type_emb = nn.Embedding(4, d_model)
+        # Типы токенов: 0=global, 1=hand_slot (общий для всех 4!), 2=next_card, 3=entity, 4=opp_card
+        self.token_type_emb = nn.Embedding(5, d_model)
 
         # Entity + Hand + Global Transformer (46 токенов)
         enc_layer = nn.TransformerEncoderLayer(
@@ -227,17 +237,20 @@ class UniversalClashNet(nn.Module):
         hand_card_ids: torch.Tensor,
         slot_mask: torch.Tensor | None = None,
         pos_mask: torch.Tensor | None = None,
+        opp_cards: torch.Tensor | None = None,
+        opp_card_ids: torch.Tensor | None = None,
+        opp_card_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Возвращает:
-          - card_logits: (B, 5) [WAIT, slot0..3]
+          - card_logits: (B, 8) [WAIT, slot0..3, ability0..2]
           - pos_logits: (B, 4, 576) логиты клеток для каждого из 4 слотов
           - value: (B,)
         """
         B = spatial.shape[0]
         device = spatial.device
 
-        # 1. Собираем последовательность токенов: [global (1), hand (4), next (1), entities (M)]
+        # 1. Собираем последовательность токенов: [global (1), hand (4), next (1), entities (M), opp_cards (K)]
         g_tok = self.global_proj(global_vec).unsqueeze(1) + self.token_type_emb(
             torch.zeros((B, 1), dtype=torch.long, device=device)
         )
@@ -249,14 +262,22 @@ class UniversalClashNet(nn.Module):
             torch.full((B, entities.shape[1]), 3, dtype=torch.long, device=device)
         )
 
-        tokens = torch.cat([g_tok, h_tok, e_tok], dim=1)  # (B, 6 + M, d)
         prefix_valid = torch.ones((B, 6), dtype=torch.bool, device=device)
-        key_padding_mask = ~torch.cat([prefix_valid, entity_mask], dim=1)  # True = игнорировать
+        M = entities.shape[1]
+        if opp_cards is not None and opp_card_ids is not None and opp_card_mask is not None:
+            o_tok = self.opp_card_proj(opp_cards) + self._embed_card_ids(opp_card_ids) + self.token_type_emb(
+                torch.full((B, opp_cards.shape[1]), 4, dtype=torch.long, device=device)
+            )
+            tokens = torch.cat([g_tok, h_tok, e_tok, o_tok], dim=1)
+            key_padding_mask = ~torch.cat([prefix_valid, entity_mask.bool(), opp_card_mask.bool()], dim=1)
+        else:
+            tokens = torch.cat([g_tok, h_tok, e_tok], dim=1)
+            key_padding_mask = ~torch.cat([prefix_valid, entity_mask.bool()], dim=1)
 
         t_out = self.post_norm(self.transformer(tokens, src_key_padding_mask=key_padding_mask))
         g_out = t_out[:, 0]  # (B, d)
         hand_out = t_out[:, 1:5]  # (B, 4, d)
-        ent_out = t_out[:, 6:]  # (B, M, d)
+        ent_out = t_out[:, 6 : 6 + M]  # (B, M, d)
 
         # Маскированное среднее по сущностям для критика
         em_f = entity_mask.to(ent_out.dtype).unsqueeze(-1)
@@ -330,6 +351,9 @@ class UniversalClashNet(nn.Module):
             hand_card_ids=obs["hand_card_ids"],
             slot_mask=obs.get("slot_mask"),
             pos_mask=obs.get("pos_mask"),
+            opp_cards=obs.get("opp_cards"),
+            opp_card_ids=obs.get("opp_card_ids"),
+            opp_card_mask=obs.get("opp_card_mask"),
         )
 
     @torch.inference_mode()
@@ -399,10 +423,16 @@ class UniversalClashNet(nn.Module):
         total_ent = torch.where(played, card_ent + pos_ent_weight * pos_ent, card_ent)
         return total_lp, total_ent, value, card_logits, pos_logits
 
+    def boost_ability_bias(self, bias: float = 1.5) -> None:
+        """Смещает bias ability_head вверх, чтобы сеть начала исследовать кнопки способностей при низкой энтропии."""
+        with torch.no_grad():
+            self.ability_head[-1].bias.fill_(float(bias))
+
     def load_state_dict(self, state_dict, strict: bool = True, **kwargs):
-        """Бесшовный апгрейд весов v2 -> v3 (Evo/Heroes/Abilities/Levels): новые столбцы = 0, ability_head сохраняет init."""
+        """Бесшовный апгрейд весов v2/v3 -> v3.1 (Evo/Heroes/Abilities/Levels + OppDeckMemory)."""
         sd = dict(state_dict)
         cur = self.state_dict()
+        ref_dtype = next(iter(sd.values())).dtype
         for key in ("global_proj.0.weight", "hand_proj.0.weight", "entity_proj.0.weight"):
             if key in sd and key in cur and sd[key].shape[0] == cur[key].shape[0] and sd[key].shape[1] < cur[key].shape[1]:
                 pad = torch.zeros(
@@ -412,9 +442,14 @@ class UniversalClashNet(nn.Module):
                     device=sd[key].device,
                 )
                 sd[key] = torch.cat([sd[key], pad], dim=1)
+        # Расширение token_type_emb: 4 -> 5 типов (добавлен тип 4 = opp_card)
+        tk = "token_type_emb.weight"
+        if tk in sd and tk in cur and sd[tk].shape[1] == cur[tk].shape[1] and sd[tk].shape[0] < cur[tk].shape[0]:
+            pad = torch.zeros(cur[tk].shape[0] - sd[tk].shape[0], sd[tk].shape[1], dtype=sd[tk].dtype, device=sd[tk].device)
+            sd[tk] = torch.cat([sd[tk], pad], dim=0)
         for key in cur:
-            if key.startswith("ability_head.") and key not in sd:
-                sd[key] = cur[key].to(dtype=next(iter(sd.values())).dtype)
+            if (key.startswith("ability_head.") or key.startswith("opp_card_proj.")) and key not in sd:
+                sd[key] = cur[key].to(dtype=ref_dtype)
         return super().load_state_dict(sd, strict=strict, **kwargs)
 
     def config_dict(self) -> dict:
