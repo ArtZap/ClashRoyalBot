@@ -803,6 +803,7 @@ def run_ppo(
         opp_probs=init_opp_probs,
         enable_forms=args.enable_forms,
         level_spread=args.level_spread,
+        reward_mode=args.reward_mode,
     )
 
     # Self-play лига прошлых чекпоинтов + GPU-модель для батчевого инференса оппонентов
@@ -1163,6 +1164,7 @@ def main() -> None:
     ap.add_argument("--twink-prob", type=float, default=0.05)
     ap.add_argument("--enable-forms", action="store_true", help="Включить Evo (45), Heroes (18) и 3 кнопки способностей (ability_buttons)")
     ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
+    ap.add_argument("--reward-mode", choices=["balanced", "win"], default="balanced", help="balanced (0.25 shaping + 1.5 win) или win (0.05 shaping + 1.0 win)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")

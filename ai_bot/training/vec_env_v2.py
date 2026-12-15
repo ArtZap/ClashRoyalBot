@@ -213,6 +213,7 @@ def _worker_loop(
     init_opp_probs: dict[str, float],
     enable_forms: bool = False,
     level_spread: int = 0,
+    reward_mode: str = "balanced",
 ) -> None:
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
@@ -346,23 +347,30 @@ def _worker_loop(
                 obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
                 ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(can_blue.towers)
 
-                # Win-focused reward: победа (±1.0) доминирует, shaping — лишь лёгкая подсказка (в 9x слабее)
                 dmg_dealt = max(0.0, prev_enemy_hp - enemy_hp)
                 dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                 dc_ally = max(0, ally_c - prev_ally_c)
                 dc_enemy = max(0, enemy_c - prev_enemy_c)
-                reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
+                if reward_mode == "win":
+                    reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
+                    win_bonus = 1.0
+                    leak_pen = 0.001
+                else:
+                    # Сбалансированный shaping: чёткий тактический сигнал на 365-шаговом матче + сильный бонус за победу
+                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
+                    win_bonus = 1.5
+                    leak_pen = 0.002
                 if can_blue.ally_elixir >= 9.95:
-                    reward -= 0.001
+                    reward -= leak_pen
                 prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
 
                 ep_info: dict[str, Any] = {}
                 if done:
                     outcome = int(infos["blue"].get("outcome", 0))
                     if outcome > 0:
-                        reward += 1.0
+                        reward += win_bonus
                     elif outcome < 0:
-                        reward -= 1.0
+                        reward -= win_bonus
                     ep_info = {
                         "outcome": outcome,
                         "opp_kind": cur_opp_kind,
@@ -401,6 +409,7 @@ class SubprocClashVecEnv:
         opp_probs: dict[str, float] | None = None,
         enable_forms: bool = False,
         level_spread: int = 0,
+        reward_mode: str = "balanced",
     ) -> None:
         self.num_envs = num_envs
         init_probs = opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05}
@@ -411,7 +420,7 @@ class SubprocClashVecEnv:
             parent_c, child_c = ctx.Pipe()
             p = ctx.Process(
                 target=_worker_loop,
-                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs, enable_forms, level_spread),
+                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs, enable_forms, level_spread, reward_mode),
                 daemon=True,
             )
             p.start()
