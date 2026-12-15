@@ -144,13 +144,17 @@ class _FormsAndLevelsMutator:
 
         levels = None
         tower_levels = None
-        if self._level_spread > 0:
-            # Минимум 12 ур.: в RoyaleSim 0.1.67 некоторые спавны/абилки (Monk, Evo Ghost) берут level-1,
-            # поэтому lo=12 гарантирует level-1 >= 11 (валидно для всех редкостей, включая Champion)
+        if self._enable_forms or self._level_spread > 0:
+            # Минимум 12 ур.: в RoyaleSim 0.1.67 абилки/спавны (LittlePrince, Monk, Evo Ghost) берут level-1,
+            # поэтому при level_spread=0 ставим ровный 12 ур. всем картам и башням (12-1=11 валидно для Champion!)
             lo = 12
             hi = min(15, 12 + self._level_spread)
-            levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
-            tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]
+            if hi > lo:
+                levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
+                tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]
+            else:
+                levels = [[lo] * len(deck) for deck in setup.decks]
+                tower_levels = [lo for _ in setup.decks]
 
         return royalegym.MatchSetup(
             decks=setup.decks,
