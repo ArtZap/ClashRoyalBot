@@ -145,16 +145,16 @@ class _FormsAndLevelsMutator:
         levels = None
         tower_levels = None
         if self._enable_forms or self._level_spread > 0:
-            # Минимум 12 ур.: в RoyaleSim 0.1.67 абилки/спавны (LittlePrince, Monk, Evo Ghost) берут level-1,
-            # поэтому при level_spread=0 ставим ровный 12 ур. всем картам и башням (12-1=11 валидно для Champion!)
-            lo = 12
-            hi = min(15, 12 + self._level_spread)
-            if hi > lo:
+            # Минимум 13-14 ур.: в RoyaleSim 0.1.67 абилки/отражения (Monk, LittlePrince, Evo Ghost) могут брать level-2,
+            # поэтому при level_spread=0 ставим ровный 14 ур. всем картам и башням (14-2=12 >= 11, валидно для всех Champion!)
+            if self._level_spread > 0:
+                lo = 13
+                hi = min(15, 13 + self._level_spread)
                 levels = [[int(rng.integers(lo, hi + 1)) for _ in deck] for deck in setup.decks]
                 tower_levels = [int(rng.integers(lo, hi + 1)) for _ in setup.decks]
             else:
-                levels = [[lo] * len(deck) for deck in setup.decks]
-                tower_levels = [lo for _ in setup.decks]
+                levels = [[14] * len(deck) for deck in setup.decks]
+                tower_levels = [14 for _ in setup.decks]
 
         return royalegym.MatchSetup(
             decks=setup.decks,
@@ -412,21 +412,49 @@ class SubprocClashVecEnv:
         reward_mode: str = "balanced",
     ) -> None:
         self.num_envs = num_envs
-        init_probs = opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05}
-        ctx = mp.get_context("spawn")
+        self._init_probs = dict(opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
+        self._worker_cfg = (seed, domain_randomization, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode)
+        self._respawn_count = 0
+        self._ctx = mp.get_context("spawn")
         self._conns: list[Connection] = []
         self._procs: list[mp.Process] = []
         for i in range(num_envs):
-            parent_c, child_c = ctx.Pipe()
-            p = ctx.Process(
-                target=_worker_loop,
-                args=(child_c, i, seed, domain_randomization, deck_mode, any_decks, twink_prob, init_probs, enable_forms, level_spread, reward_mode),
-                daemon=True,
-            )
-            p.start()
-            child_c.close()
+            parent_c, p = self._spawn_worker(i, seed)
             self._conns.append(parent_c)
             self._procs.append(p)
+
+    def _spawn_worker(self, worker_id: int, seed_override: int) -> tuple[Connection, mp.Process]:
+        _, dr, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode = self._worker_cfg
+        parent_c, child_c = self._ctx.Pipe()
+        p = self._ctx.Process(
+            target=_worker_loop,
+            args=(child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob, dict(self._init_probs), enable_forms, level_spread, reward_mode),
+            daemon=True,
+        )
+        p.start()
+        child_c.close()
+        return parent_c, p
+
+    def _respawn_worker(self, idx: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
+        self._respawn_count += 1
+        try:
+            self._conns[idx].close()
+        except Exception:
+            pass
+        try:
+            if self._procs[idx].is_alive():
+                self._procs[idx].terminate()
+            self._procs[idx].join(timeout=1.0)
+        except Exception:
+            pass
+        new_seed = int(self._worker_cfg[0]) + self._respawn_count * 100_003 + idx * 17
+        parent_c, p = self._spawn_worker(idx, new_seed)
+        self._conns[idx] = parent_c
+        self._procs[idx] = p
+        parent_c.send(("reset", None))
+        ob, or_ = parent_c.recv()
+        print(f"[VecEnv] Воркер #{idx} перезапущен после Rust-panic в RoyaleSim (всего респавнов: {self._respawn_count})")
+        return ob, or_
 
     @staticmethod
     def _stack_obs(obs_list: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
@@ -455,10 +483,17 @@ class SubprocClashVecEnv:
         if red_p is None:
             red_p = np.zeros(self.num_envs, dtype=np.int64)
         for i, c in enumerate(self._conns):
-            c.send(("step", (int(blue_c[i]), int(blue_p[i]), int(red_c[i]), int(red_p[i]))))
+            try:
+                c.send(("step", (int(blue_c[i]), int(blue_p[i]), int(red_c[i]), int(red_p[i]))))
+            except (EOFError, BrokenPipeError, OSError):
+                pass
         blue_list, red_list, rews, dones, infos = [], [], [], [], []
-        for c in self._conns:
-            ob, or_, r, d, info = c.recv()
+        for i, c in enumerate(self._conns):
+            try:
+                ob, or_, r, d, info = c.recv()
+            except (EOFError, BrokenPipeError, OSError):
+                ob, or_ = self._respawn_worker(i)
+                r, d, info = 0.0, True, {}
             blue_list.append(ob)
             red_list.append(or_)
             rews.append(r)
