@@ -1193,7 +1193,7 @@ def main() -> None:
     bc_path = args.out_dir / "policy_v2_bc.pt"
     distill_path = args.out_dir / "policy_v3_distill.pt"
 
-    if args.mode in ("bc", "distill", "full") and args.init_checkpoint is None:
+    if args.mode in ("bc", "distill") or (args.mode == "full" and args.init_checkpoint is None):
         if args.teacher_checkpoint is not None:
             model = run_neural_distillation(
                 model=model,
