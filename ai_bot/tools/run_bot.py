@@ -28,7 +28,7 @@ from ai_bot.policy.universal import POLICY_VERSION as UNIVERSAL_VERSION, Univers
 from ai_bot.state.schema import Action, CanonicalState, OpponentEstimate, TowerState, UnitEntity  # noqa: E402
 from ai_bot.state.tracker import OpponentTracker  # noqa: E402
 from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
-from ai_bot.tools.hud import render_dashboard  # noqa: E402
+from ai_bot.tools.hud import dashboard_hit_test, render_dashboard  # noqa: E402
 from ai_bot.tools.thermal_guard import ThermalGuard  # noqa: E402
 from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
 from ai_bot.training.online_learner import NullOnlineLearner, OnlineBattleLearner  # noqa: E402
@@ -39,6 +39,7 @@ from ai_bot.vision.hand import HandRecognizer  # noqa: E402
 from ai_bot.vision.hand_filter import HandStabilizer  # noqa: E402
 from ai_bot.policy.base import get_card_cost  # noqa: E402
 from ai_bot.state.card_db import canon  # noqa: E402
+from ai_bot.state.deck_sync import LiveDeckDetector, load_collection, sync_collection_on_startup  # noqa: E402
 from ai_bot.state.own_cycle import OwnCycleTracker  # noqa: E402
 from ai_bot.tools.anomaly_dump import AnomalyDumper  # noqa: E402
 from ai_bot.tools.play_verifier import PendingPlay, PlayVerifier  # noqa: E402
@@ -127,6 +128,8 @@ def main() -> None:
     )
     parser.add_argument("--deck-prior", choices=["on", "off"], default="on",
                         help="Сузить распознавание руки до 8 карт current_deck из configs/collection.json (при смене колоды — авто-откат)")
+    parser.add_argument("--sync-profile", choices=["on", "off"], default="on",
+                        help="Автоматически синхронизировать открытые карты и колоду при старте из профиля")
     parser.add_argument("--verify-plays", choices=["on", "off"], default="on",
                         help="Проверять по эликсиру, что розыгрыш прошёл; безопасный однократный повтор тапа")
     parser.add_argument("--dump-anomalies", choices=["on", "off"], default="on",
@@ -148,6 +151,7 @@ def main() -> None:
                         help="Считать вторую одновременную копию юнита врага новым розыгрышем")
     parser.add_argument("--stream-fps", type=int, default=30, help="FPS видеопотока с планшета (меньше = меньше нагрузка на CPU)")
     parser.add_argument("--ui-fps", type=int, default=60, help="Частота перерисовки окна бота")
+    parser.add_argument("--eco", action="store_true", help="Сразу включить режим пониженной нагрузки на CPU/GPU (переключается в UI клавишей E)")
     parser.add_argument("--strict-result", choices=["on", "off"], default="off",
                         help="Не учиться и не адаптироваться на боях с сомнительным результатом")
     parser.add_argument("--read-timer", choices=["on", "off"], default="off",
@@ -161,14 +165,15 @@ def main() -> None:
         return canon(name) or name.lower()
 
     hand_rec = HandRecognizer(args.templates, normalize=_slug)
-    deck_cards: list[str] = []
-    if args.deck_prior == "on":
-        try:
-            _cfg = json.loads((ROOT / "ai_bot" / "configs" / "collection.json").read_text(encoding="utf-8"))
-            deck_cards = [str(c) for c in _cfg.get("current_deck", [])]
-        except (OSError, ValueError):
-            deck_cards = []
-    deck_allowed = deck_cards if len(deck_cards) == 8 else None
+    collection_path = ROOT / "ai_bot" / "configs" / "collection.json"
+    if args.sync_profile == "on":
+        deck_cards, unlocked_cards = sync_collection_on_startup(collection_path)
+    else:
+        _cfg = load_collection(collection_path)
+        deck_cards = [str(c) for c in _cfg.get("current_deck", [])]
+        unlocked_cards = [str(c) for c in _cfg.get("unlocked", [])]
+    live_deck = LiveDeckDetector(collection_path, deck_cards, unlocked_cards)
+    deck_allowed = deck_cards if (args.deck_prior == "on" and len(deck_cards) == 8) else None
     if deck_allowed:
         print(f"[DECK PRIOR] колода из collection.json: {', '.join(deck_allowed)}")
     hand_stab = HandStabilizer()
@@ -229,7 +234,10 @@ def main() -> None:
     if isinstance(policy, NeuralPolicy):
         policy.deck_memory = deck_mem
     # База-универсал (args.checkpoint) не меняется; для каждой колоды — своя дообучаемая копия
-    online_enabled = args.online_learn == "on" or (args.online_learn == "auto" and args.policy in ("neural", "tactical"))
+    is_v2_neural = isinstance(policy, NeuralPolicy) and getattr(policy, "arch", "v1") == "v2"
+    online_enabled = (args.online_learn == "on" and not is_v2_neural) or (
+        args.online_learn == "auto" and args.policy in ("neural", "tactical") and not is_v2_neural
+    )
     if online_enabled:
         online_learner = OnlineBattleLearner(
             base_checkpoint=args.checkpoint,
@@ -239,7 +247,10 @@ def main() -> None:
         )
     else:
         online_learner = NullOnlineLearner()
-        print(f"[ONLINE LEARN] Отключено для policy={args.policy} (веса не используются). Включить: --online-learn on")
+        if is_v2_neural:
+            print("[ONLINE LEARN] Отключено для нейросети arch=v2 (OnlineBattleLearner поддерживает только v1).")
+        else:
+            print(f"[ONLINE LEARN] Отключено для policy={args.policy} (веса не используются). Включить: --online-learn on")
     if isinstance(policy, SmartTacticalPolicy):
         policy.online_learner = online_learner
         policy.move_evaluator = move_eval
@@ -288,6 +299,7 @@ def main() -> None:
         "paused": False,
         "show_grid": False,
         "auto_menu": args.auto_menu,
+        "eco_mode": args.eco,
         "value_est": None,
         "action_conf": None,
     }
@@ -334,6 +346,7 @@ def main() -> None:
         while not stop_event.is_set():
             with shared_lock:
                 is_paused_now = shared["paused"]
+                is_eco_now = shared["eco_mode"]
             if is_paused_now:
                 # В паузе не гоняем YOLO на 100% GPU — бережём охлаждение ноутбука
                 time.sleep(0.35)
@@ -346,9 +359,11 @@ def main() -> None:
                 stop_event.wait(0.05)
                 continue
             last_frame_ts = ts
-            # Если мы явно в лобби или на экране OK — не тратим GPU на 2xYOLO
+            # Если мы явно в лобби, на экране OK или в модалке ивента — не тратим GPU на 2xYOLO
             is_end_or_lobby = (menu_auto is not None) and (
-                menu_auto.is_post_battle_ok(frame) or menu_auto.is_lobby(frame)
+                menu_auto.is_post_battle_ok(frame)
+                or menu_auto.is_lobby(frame)
+                or menu_auto.is_event_modal(frame)
             )
             if is_end_or_lobby:
                 units, raw_boxes = [], []
@@ -360,16 +375,20 @@ def main() -> None:
 
             elixir = read_ally_elixir(frame, cal)
             frame_verdict = None
-            raw_hand = hand_rec.recognize(frame, cal, allowed=deck_allowed)
+            cur_allowed = live_deck.allowed if args.deck_prior == "on" else None
+            raw_hand = hand_rec.recognize(frame, cal, allowed=cur_allowed)
             if is_end_or_lobby:
                 raw_battle = False
                 in_battle = False
             else:
                 raw_battle = is_in_battle(units, elixir, raw_hand)
-                if raw_battle:
+                # Если мы уже в бою, то 3+ распознанные карты в руке + эликсир — 100% признак активного боя,
+                # даже если YOLO временно не увидел башни (например, в дыму/анимации или при редких кадрах ThermalGuard)
+                hand_alive = was_in_battle and len({c for c in raw_hand if c != "unknown"}) >= 3 and elixir >= 0.3
+                if raw_battle or hand_alive:
                     last_seen_battle_ts = ts
-                # Гистерезис 2.5с: не сбрасываем бой из-за случайного кадра без башни
-                in_battle = raw_battle or (was_in_battle and (ts - last_seen_battle_ts < 6.0))
+                # Гистерезис: не сбрасываем бой из-за случайных пропусков (адаптирован к паузам ThermalGuard)
+                in_battle = raw_battle or hand_alive or (was_in_battle and (ts - last_seen_battle_ts < 8.0))
 
             if in_battle and not was_in_battle:
                 tracker.reset()
@@ -382,6 +401,7 @@ def main() -> None:
                 pending_plays.clear()
                 hand_stab.reset()
                 own_cycle.reset()
+                live_deck.reset_battle()
                 if verifier is not None:
                     verifier.pending = None
                 if anomaly is not None:
@@ -393,6 +413,13 @@ def main() -> None:
             was_in_battle = in_battle
             # В бою политика видит стабилизированную руку (голосование 2 из 3 + удержание), вне боя — сырую
             hand = hand_stab.update(raw_hand, ts) if in_battle else raw_hand
+            if in_battle:
+                was_mismatch = live_deck._mismatch_detected
+                updated_deck = live_deck.observe(hand)
+                if live_deck._mismatch_detected and not was_mismatch:
+                    own_cycle.set_deck(None)
+                elif updated_deck is not None:
+                    own_cycle.set_deck(updated_deck)
             next_card = own_cycle.update(hand) if in_battle else None
 
             if in_battle:
@@ -428,6 +455,8 @@ def main() -> None:
             if elixir_filter is not None and in_battle:
                 state_elixir = round(elixir_filter.update(elixir, time.perf_counter(), elixir_rate), 2)
 
+            king_active = bool(in_battle and (towers.ally_king < 0.999 or towers.ally_left <= 0.0 or towers.ally_right <= 0.0))
+
             state = CanonicalState(
                 timestamp=ts,
                 time_left_sec=time_left_sec,
@@ -440,6 +469,7 @@ def main() -> None:
                 towers=towers,
                 units=all_units,
                 opponent=opp,
+                king_active=king_active,
             )
 
             with shared_lock:
@@ -610,9 +640,8 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # Охлаждение GPU: в бою 2.5-3 FPS более чем достаточно (при cooldown=0.9с),
-            # а вне боя достаточно 1.5 FPS — снижает температуру MX450 на 20-25°C!
-            base_sleep = 0.18 if in_battle else 0.50
+            # Охлаждение GPU: в обычном режиме 2.5-3 FPS, в ECO — ~1.7 FPS и imgsz=512 (минус ~60% нагрузки MX450)
+            base_sleep = (0.42 if in_battle else 0.90) if is_eco_now else (0.18 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone
@@ -622,7 +651,7 @@ def main() -> None:
     try:
         with TabletBridge(max_size=1000, max_fps=max(1, args.stream_fps), calibration_path=args.calibration) as bridge:
             print(f"Бот подключён к {bridge.device.serial} | policy={args.policy} | режим={'DRY-RUN' if args.dry_run else 'LIVE'}")
-            print("Горячие клавиши в окне: [P] пауза, [D] dry/live, [G] сетка 18x32, [Q] выход.")
+            print("Горячие клавиши в окне: [P] пауза, [D] dry/live, [E] eco-нагрузка, [M] auto-menu, [G] сетка 18x32, [R] рестарт, [Q] выход.")
 
             worker = threading.Thread(target=ai_worker, args=(bridge,), daemon=True)
             worker.start()
@@ -645,23 +674,9 @@ def main() -> None:
                 def _on_mouse(event, mx, my, flags, param) -> None:
                     if event != cv2.EVENT_LBUTTONDOWN:
                         return
-                    gw, gh = frame_dims["w"], frame_dims["h"]
-                    px = mx - gw
-                    if px < 0:
-                        return
-                    if gh - 88 <= my <= gh - 58 and 14 <= px <= 366:
-                        ui_click["action"] = "toggle_menu"
-                        return
-                    if not (gh - 48 <= my <= gh - 10):
-                        return
-                    if 14 <= px <= 98:
-                        ui_click["action"] = "pause"
-                    elif 104 <= px <= 188:
-                        ui_click["action"] = "dry"
-                    elif 194 <= px <= 290:
-                        ui_click["action"] = "restart"
-                    elif 296 <= px <= 366:
-                        ui_click["action"] = "quit"
+                    hit = dashboard_hit_test(mx, my, frame_dims["w"], frame_dims["h"])
+                    if hit is not None:
+                        ui_click["action"] = hit
 
                 cv2.setMouseCallback(win_name, _on_mouse)
                 while not stop_event.is_set():
@@ -678,6 +693,7 @@ def main() -> None:
                         is_paused = shared["paused"]
                         show_grid = shared["show_grid"]
                         is_auto_menu = shared["auto_menu"]
+                        is_eco = shared["eco_mode"]
                         val_est = shared["value_est"]
                         act_conf = shared["action_conf"]
 
@@ -700,16 +716,20 @@ def main() -> None:
                         status_note=(menu_auto.status_message if not in_battle else ""),
                         auto_menu=is_auto_menu,
                         session_wl=(menu_auto.wins, menu_auto.losses),
+                        eco_mode=is_eco,
+                        gpu_temp=thermal.temps.gpu,
+                        cpu_temp=thermal.temps.cpu,
                     )
                     cv2.imshow(win_name, dash)
                     now_ui = time.perf_counter()
-                    # Сохраняем актуальный снимок дашборда раз в 1.5с для внешнего мониторинга
-                    if now_ui - last_snap_ts >= 1.5:
+                    # Сохраняем актуальный снимок дашборда (в ECO реже — меньше нагрузка на CPU/диск)
+                    snap_period = 4.0 if is_eco else 1.5
+                    if now_ui - last_snap_ts >= snap_period:
                         cv2.imwrite(str(live_snap_tmp), dash, [cv2.IMWRITE_JPEG_QUALITY, 82])
                         live_snap_tmp.replace(live_snap_path)
                         last_snap_ts = now_ui
 
-                    # Читаем внешние команды управления из bot_cmd.txt (restart/pause/resume/dry/live/quit)
+                    # Читаем внешние команды управления из bot_cmd.txt (restart/pause/resume/dry/live/eco_on/eco_off/quit)
                     ext_cmd = None
                     if now_ui - last_cmd_ts >= 0.25:
                         last_cmd_ts = now_ui
@@ -720,7 +740,8 @@ def main() -> None:
                             except OSError:
                                 ext_cmd = None
 
-                    key = cv2.waitKey(max(1, 1000 // max(1, args.ui_fps))) & 0xFF
+                    eff_ui_fps = min(args.ui_fps, 10) if is_eco else args.ui_fps
+                    key = cv2.waitKey(max(1, 1000 // max(1, eff_ui_fps))) & 0xFF
                     click_act = ui_click["action"]
                     ui_click["action"] = None
                     if key == ord("q") or click_act == "quit" or ext_cmd == "quit":
@@ -744,6 +765,15 @@ def main() -> None:
                             else:
                                 shared["dry_run"] = not shared["dry_run"]
                             print(f"[UI] Режим: {'DRY-RUN' if shared['dry_run'] else 'LIVE'}")
+                    elif key == ord("e") or click_act == "toggle_eco" or ext_cmd in ("eco_on", "eco_off"):
+                        with shared_lock:
+                            if ext_cmd == "eco_on":
+                                shared["eco_mode"] = True
+                            elif ext_cmd == "eco_off":
+                                shared["eco_mode"] = False
+                            else:
+                                shared["eco_mode"] = not shared["eco_mode"]
+                            print(f"[UI] ECO-режим нагрузки: {'ON (UI 10fps, YOLO ~1.7fps, imgsz=640)' if shared['eco_mode'] else 'OFF (FULL)'}")
                     elif key == ord("m") or click_act == "toggle_menu" or ext_cmd in ("auto_menu_on", "auto_menu_off"):
                         with shared_lock:
                             if ext_cmd == "auto_menu_on":

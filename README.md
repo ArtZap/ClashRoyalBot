@@ -2,6 +2,16 @@
 
 Проект исследует тактические политики для Clash Royale. Бот принимает решение по единому состоянию арены `CanonicalState`. Его собирают из кадров планшета или из RoyaleSim. Локальные журналы можно воспроизводить без подключения к игре.
 
+## Состояние на 16 декабря 2026 года
+
+- **Актуальная нейросеть — `UniversalClashNet v3.1` (`5,179,272` параметров: `d_model=192, n_heads=6, n_layers=4, spatial_channels=128`)**, чекпоинт [`ai_bot/models/policy_v3_1_best.pt`](ai_bot/models/policy_v3_1_best.pt) (копия `v3_1_balanced_5m/policy_v2_best.pt` на Google Drive).
+- **Возможности v3.1**: полная поддержка Evo (45), Героев (18), Чемпионов (8) и 3 кнопок способностей (`ability_head`), память колоды соперника (`opp_cards`: `seen_cards` + `known_hand` в Transformer), а также авто-перезапуск воркеров в `SubprocClashVecEnv` при редких Rust-panic в `RoyaleSim 0.1.67` и ровный 14 уровень при `--enable-forms --level-spread 0`.
+- **Пайплайн обучения (`ai_bot/training/train_v2.py`)**: итеративная GPU-дистилляция (AlphaZero-style, `350k` шагов, `18` эпох, `--teacher-ignore-abilities`, `T_card=1.6, T_pos=1.3`) из `v2_run5/policy_v2_best.pt` (`67.2%` WR) в свежую 5.2M `v3.1` (`54.7%` WR на `step=0` с живой энтропией) → `4M` шагов League Self-Play PPO (`--reward-mode balanced`, `gamma=0.995`, `lr=2e-5`, `kl=0.04→0.03`, `--anchor-best`, `--no-dr`, `--enable-forms`, 2000 колод).
+- **Результаты**:
+  - Holdout eval с Evo/Героями/способностями (`64` матча, `seed=26000`): пик **`81.2% WR` (`52W-12L-0D`)** на `step=3,502,080` (`beatdown 9/12`, `bridge 26/31`, `cycle 3/3`, `siege 9/11`, `other 5/7`).
+  - Независимый бенчмарк `sim_eval_tactical` (`seed=99000`, `96` матчей, без Evo): **`69.8% WR` (`67W-29L-0D`)** (`bridge 26/30`, `siege 20/25`, `cycle 5/9`, `beatdown 12/24`, `other 4/8`).
+- **Следующий шаг**: проверка `policy_v3_1_best.pt` в реальных матчах на планшете и при необходимости короткая sim-to-real полировка (`300–500k` шагов с лёгким DR и `--level-spread 2`).
+
 ## Состояние на 11 декабря 2026 года
 
 - `universal` — политика по умолчанию. Подбирает ответ по характеристикам карт из CardDB, оценке эликсира и цикла соперника. `tactical` служит второй эвристической политикой, `neural` использует веса PPO и защитные правила.

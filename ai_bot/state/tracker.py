@@ -339,22 +339,29 @@ class OpponentTracker:
             else:
                 self._pending_miss[card] = 0
 
+        # Адаптируем число кадров подтверждения под реальный dt (при ThermalGuard/ECO 4 кадра = >12с!)
+        eff_confirm = self._confirm_frames
+        if frame_dt >= 1.2:
+            eff_confirm = min(self._confirm_frames, 2)
+        elif frame_dt >= 0.7:
+            eff_confirm = min(self._confirm_frames, 3)
+
         for card in enemy_cards_now:
             is_known = card in self._seen_order
             # Уже известную карту (кроме длинных заклинаний) фиксируем за 1 кадр;
-            # fireball/arrows — за 2 кадра; остальные мгновенные заклинания — за 3 кадра;
-            # graveyard — за 8 кадров (~1.8с, длится 10с); новые обычные карты — за 4 кадра.
+            # fireball/arrows — за 1 кадр; остальные мгновенные заклинания — за 2 кадра;
+            # graveyard — ~2-2.5с; новые обычные карты — eff_confirm кадров.
             self._pending_hits[card] = self._pending_hits.get(card, 0) + 1
             if is_known and card not in LONG_SPELLS:
                 needed = 1
             elif card == "graveyard":
-                needed = 8
+                needed = 8 if frame_dt < 0.7 else max(2, min(8, int(round(2.5 / frame_dt))))
             elif card in {"fireball", "arrows", "zap", "giant-snowball"}:
                 needed = 1
             elif card in INSTANT_SPELLS:
                 needed = 2
             else:
-                needed = self._confirm_frames
+                needed = eff_confirm
             if self._pending_hits[card] < needed:
                 continue
 

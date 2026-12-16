@@ -75,6 +75,9 @@ class MenuAutomator:
         self.last_result: dict = {}
         self._last_towers = None
         self.status_message = ""
+        self._gift_handled_for_battle = False
+        self._gift_wait_ts = 0.0
+        self._gift_stay_attempts = 0
 
     def _dump_unknown_screen(self, frame: np.ndarray) -> None:
         """Сохраняет кадр неизвестного экрана в ai_bot/logs (путь относительно пакета, без хардкода ОС)."""
@@ -93,6 +96,9 @@ class MenuAutomator:
         """Вызывается во время боя (>10с), чтобы точно засчитать ровно 1 исход и знать финальные башни."""
         self._pending_battle_result = True
         self._last_towers = towers
+        self._gift_handled_for_battle = False
+        self._gift_wait_ts = 0.0
+        self._gift_stay_attempts = 0
 
     def _safe_tap(self, bridge: TabletBridge, nx: float, ny: float, delay: float = 0.6) -> bool:
         """Выполняет тап только если пользователь не нажал PAUSE/DRY/QUIT."""
@@ -159,6 +165,44 @@ class MenuAutomator:
 
     def is_post_battle_ok(self, frame: np.ndarray) -> bool:
         return self.find_post_battle_ok(frame) is not None
+
+    def _has_gift_button(self, frame: np.ndarray) -> bool:
+        """Кнопка новогоднего подарка справа от OK на экране окончания боя."""
+        gift = _crop_norm(frame, 0.79, 0.85, 0.97, 0.96)
+        return _yellow_ratio(gift) > 0.18 and _blue_ratio(gift) > 0.05
+
+    def _is_gift_leave_popup(self, frame: np.ndarray) -> bool:
+        """Попап «Покинуть раунд?» (зелёная 'Остаться' слева + красная 'Уйти' справа)."""
+        stay_green = _green_ratio(_crop_norm(frame, 0.14, 0.62, 0.47, 0.69))
+        leave_red = _red_badge_ratio(_crop_norm(frame, 0.53, 0.62, 0.86, 0.69))
+        return stay_green > 0.35 and leave_red > 0.25
+
+    def _is_gift_choice_screen(self, frame: np.ndarray) -> bool:
+        """Окно «В каком ты списке?»: красная 'Плохие' слева + зелёная 'Хорошие' справа."""
+        bad_red = _red_badge_ratio(_crop_norm(frame, 0.14, 0.74, 0.48, 0.88))
+        good_green = _green_ratio(_crop_norm(frame, 0.52, 0.74, 0.86, 0.88))
+        return bad_red > 0.35 and good_green > 0.35
+
+    def _is_gift_modal_open(self, frame: np.ndarray) -> bool:
+        """Открыто новогоднее окно «В каком ты списке?» (звезда сверху + красный крестик)."""
+        star_yel = _yellow_ratio(_crop_norm(frame, 0.35, 0.08, 0.65, 0.21))
+        close_red = _red_badge_ratio(_crop_norm(frame, 0.83, 0.21, 0.91, 0.26))
+        return star_yel > 0.20 and close_red > 0.08
+
+    def _is_gift_result_screen(self, frame: np.ndarray) -> bool:
+        """Экран результата новогоднего выбора: жёлтая «Положить под елку» или синяя «Закрыть»."""
+        if not self._is_gift_modal_open(frame):
+            return False
+        btn_roi = _crop_norm(frame, 0.29, 0.80, 0.71, 0.88)
+        return _yellow_ratio(btn_roi) > 0.30 or _blue_ratio(btn_roi) > 0.30
+
+    def is_event_modal(self, frame: np.ndarray) -> bool:
+        """Любой экран новогоднего ивента (чтобы не тратить GPU на YOLO вне боя)."""
+        return (
+            self._is_gift_choice_screen(frame)
+            or self._is_gift_modal_open(frame)
+            or self._is_gift_leave_popup(frame)
+        )
 
     def is_lobby(self, frame: np.ndarray) -> bool:
         """Большая жёлто-оранжевая кнопка 'В бой' в главном лобби (калибровано по MatePad 600x1000)."""
@@ -284,6 +328,52 @@ class MenuAutomator:
             return "cooldown"
         self._last_step_ts = now
 
+        # 0. Новогодний ивент («В каком ты списке?»): выбор «Хорошие» -> «Положить под елку» -> выход
+        if self._is_gift_choice_screen(frame):
+            self._unknown_streak = 0
+            self._gift_wait_ts = now
+            self.status_message = "Новогодний ивент -> выбираю «Хорошие»"
+            print(f"[MENU] {self.status_message}")
+            self._safe_tap(bridge, 0.69, 0.81, delay=0.9)
+            return "gift_choose_nice"
+
+        if self._is_gift_result_screen(frame):
+            self._unknown_streak = 0
+            self._gift_handled_for_battle = True
+            self._gift_wait_ts = 0.0
+            self.status_message = "Новогодний ивент -> «Положить под елку»"
+            print(f"[MENU] {self.status_message}")
+            self._safe_tap(bridge, 0.50, 0.84, delay=0.9)
+            return "gift_put_under_tree"
+
+        if self._is_gift_modal_open(frame):
+            self._unknown_streak = 0
+            if self._gift_wait_ts <= 0.0:
+                self._gift_wait_ts = now
+            if now - self._gift_wait_ts < 18.0:
+                self.status_message = "Новогодний ивент -> жду результата соперника..."
+                return "gift_wait_opponent"
+            self._gift_handled_for_battle = True
+            self._gift_wait_ts = 0.0
+            self.status_message = "Новогодний ивент -> таймаут, закрываю окно"
+            print(f"[MENU] {self.status_message}")
+            self._safe_tap(bridge, 0.87, 0.235, delay=0.8)
+            return "gift_close_timeout"
+
+        if self._is_gift_leave_popup(frame):
+            self._unknown_streak = 0
+            if not self._gift_handled_for_battle and self._gift_stay_attempts < 2:
+                self._gift_stay_attempts += 1
+                self.status_message = "Попап «Покинуть раунд?» -> жму «Остаться» ради подарка"
+                print(f"[MENU] {self.status_message}")
+                self._safe_tap(bridge, 0.30, 0.655, delay=0.8)
+                return "gift_stay"
+            self._gift_handled_for_battle = True
+            self.status_message = "Попап «Покинуть раунд?» -> жму «Уйти»"
+            print(f"[MENU] {self.status_message}")
+            self._safe_tap(bridge, 0.70, 0.655, delay=0.8)
+            return "gift_leave"
+
         # 1. Закрываем рекламные баннеры и модальные окна с красным крестиком ПЕРЕД проверкой лобби
         if _red_badge_ratio(_crop_norm(frame, 0.81, 0.08, 0.90, 0.12)) > 0.22:
             self._banner_streak = getattr(self, "_banner_streak", 0) + 1
@@ -303,6 +393,12 @@ class MenuAutomator:
             print(f"[MENU] {self.status_message}")
             _tap_norm(bridge, 0.91, 0.285, delay=0.7)
             return "close_modal"
+        if _red_badge_ratio(_crop_norm(frame, 0.845, 0.28, 0.908, 0.312)) > 0.12:
+            self._unknown_streak = 0
+            self.status_message = "Закрываю диалог (Supercell ID / крестик)"
+            print(f"[MENU] {self.status_message}")
+            _tap_norm(bridge, 0.876, 0.296, delay=0.8)
+            return "close_supercell_modal"
 
         # Если открылось окно «Выйти из Clash Royale?» (красная 'Отмена' слева + синяя 'OK' справа) — жмём 'Отмена'
         if (
@@ -369,6 +465,13 @@ class MenuAutomator:
             else:
                 self.status_message = f"Нажимаю OK {ok_pt}"
                 print(f"[MENU] {self.status_message}")
+            # Перед выходом по OK обязательно открываем кнопку новогоднего подарка, если она есть
+            if ok_pt[1] < 0.94 and not self._gift_handled_for_battle and self._has_gift_button(frame):
+                self._gift_wait_ts = now
+                self.status_message = "Новогодний подарок после боя -> открываю"
+                print(f"[MENU] {self.status_message}")
+                self._safe_tap(bridge, 0.88, 0.90, delay=1.0)
+                return "gift_open"
             _tap_norm(bridge, ok_pt[0], ok_pt[1], delay=1.2)
             self._tap_through_chest(bridge, max_taps=8)
             return "clicked_ok"
