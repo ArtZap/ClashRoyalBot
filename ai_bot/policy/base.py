@@ -172,7 +172,13 @@ def sanitize_action(action: Action, state: CanonicalState) -> Action:
                 elif right_threats and not left_threats:
                     tx = max(9.0, min(11.0, tx))
         else:
-            ty = max(17.5, min(29.5, ty))
+            # После сноса вражеской принцессы открывается карман (pocket, y=11..17) на этом фланге
+            pocket_open = (
+                (tx < 9.0 and state.towers.enemy_left <= 0.0)
+                or (tx >= 9.0 and state.towers.enemy_right <= 0.0)
+            )
+            min_y = 11.5 if pocket_open else 17.5
+            ty = max(min_y, min(29.5, ty))
             is_wincon = info.has("win_con")
             is_ranged_squishy = info.has("ranged") and info.hp_unit < 450
 

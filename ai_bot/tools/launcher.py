@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Графический лаунчер (GTK 3) для настройки и запуска Clash Royale AI Bot."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+VENV_PYTHON = ROOT / "ai_bot" / ".venv" / "bin" / "python"
+RUN_BOT_PY = ROOT / "ai_bot" / "tools" / "run_bot.py"
+MODELS_DIR = ROOT / "ai_bot" / "models"
+PRESET_PATH = ROOT / "ai_bot" / "configs" / "launcher_preset.json"
+
+DEFAULTS: dict = {
+    "policy": "neural",
+    "checkpoint": str(MODELS_DIR / "policy_v3_1_best.pt"),
+    "temperature": 0.40,
+    "tile_temp": 0.15,
+    "cooldown": 0.90,
+    "play_mode": "tap",
+    "record": True,
+    "auto_menu": False,
+    "dry_run": False,
+    "eco": False,
+    "read_timer": True,
+    "elixir_filter": True,
+    "tower_missing_sec": 4.0,
+    "tower_monotonic": True,
+    "sync_profile": True,
+    "deck_prior": True,
+    "verify_plays": True,
+    "stream_fps": 15,
+    "ui_fps": 15,
+    "imgsz": 640,
+}
+
+CSS = b"""
+window {
+    background-color: #161920;
+    color: #eaecef;
+}
+.section-frame {
+    background-color: #1e232d;
+    border: 1px solid #2e3646;
+    border-radius: 10px;
+    padding: 10px 14px;
+}
+.section-title {
+    font-weight: bold;
+    font-size: 13px;
+    color: #8ab4f8;
+}
+.header-title {
+    font-weight: bold;
+    font-size: 18px;
+    color: #ffffff;
+}
+.header-sub {
+    font-size: 12px;
+    color: #9aa4b2;
+}
+.cmd-preview {
+    background-color: #101318;
+    border: 1px solid #2a3140;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: monospace;
+    font-size: 11px;
+    color: #a8d8a8;
+}
+button.launch-btn {
+    background-image: none;
+    background-color: #2ea043;
+    color: #ffffff;
+    font-weight: bold;
+    font-size: 14px;
+    border-radius: 8px;
+    padding: 8px 22px;
+    border: 1px solid #3fb950;
+}
+button.launch-btn:hover {
+    background-color: #3fb950;
+}
+button.secondary-btn {
+    background-image: none;
+    background-color: #282f3c;
+    color: #dce2ec;
+    border-radius: 8px;
+    padding: 8px 14px;
+    border: 1px solid #3c4658;
+}
+button.secondary-btn:hover {
+    background-color: #343d4e;
+}
+"""
+
+
+def _load_preset() -> dict:
+    cfg = dict(DEFAULTS)
+    if PRESET_PATH.exists():
+        try:
+            saved = json.loads(PRESET_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def _save_preset(cfg: dict) -> None:
+    try:
+        PRESET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PRESET_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def build_command(cfg: dict) -> list[str]:
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+    cmd = [
+        py,
+        str(RUN_BOT_PY),
+        "--policy", str(cfg["policy"]),
+        "--checkpoint", str(cfg["checkpoint"]),
+        "--temperature", f"{float(cfg['temperature']):.2f}",
+        "--tile-temp", f"{float(cfg['tile_temp']):.2f}",
+        "--cooldown", f"{float(cfg['cooldown']):.2f}",
+        "--play-mode", str(cfg["play_mode"]),
+        "--read-timer", "on" if cfg["read_timer"] else "off",
+        "--elixir-filter", "on" if cfg["elixir_filter"] else "off",
+        "--tower-missing-sec", f"{float(cfg['tower_missing_sec']):.1f}",
+        "--tower-monotonic", "on" if cfg["tower_monotonic"] else "off",
+        "--sync-profile", "on" if cfg["sync_profile"] else "off",
+        "--deck-prior", "on" if cfg["deck_prior"] else "off",
+        "--verify-plays", "on" if cfg["verify_plays"] else "off",
+        "--stream-fps", str(int(cfg["stream_fps"])),
+        "--ui-fps", str(int(cfg["ui_fps"])),
+        "--imgsz", str(int(cfg["imgsz"])),
+    ]
+    if cfg["record"]:
+        cmd.append("--record")
+    if cfg["auto_menu"]:
+        cmd.append("--auto-menu")
+    if cfg["dry_run"]:
+        cmd.append("--dry-run")
+    if cfg["eco"]:
+        cmd.append("--eco")
+    return cmd
+
+
+class BotLauncherWindow(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="Clash Royale AI — Лаунчер")
+        self.set_default_size(640, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_border_width(14)
+
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.launch_cmd: list[str] | None = None
+        self.cfg = _load_preset()
+        self._widgets: dict[str, Gtk.Widget] = {}
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(root_box)
+
+        # Заголовок
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lbl_title = Gtk.Label(label="Clash Royale AI Bot — Настройки запуска", xalign=0.0)
+        lbl_title.get_style_context().add_class("header-title")
+        lbl_sub = Gtk.Label(label="По умолчанию выбрана оптимальная конфигурация для policy_v3_1_best.pt", xalign=0.0)
+        lbl_sub.get_style_context().add_class("header-sub")
+        hdr.pack_start(lbl_title, False, False, 0)
+        hdr.pack_start(lbl_sub, False, False, 0)
+        root_box.pack_start(hdr, False, False, 0)
+
+        # 1. Секция «Модель и политика»
+        sec1, grid1 = self._make_section("Модель и политика")
+        root_box.pack_start(sec1, False, False, 0)
+
+        self._add_combo(grid1, 0, "Политика (--policy):", "policy", ["neural", "universal", "tactical", "rule"])
+
+        # Чекпоинт (.pt)
+        pt_files = sorted(str(p) for p in MODELS_DIR.glob("*.pt")) if MODELS_DIR.exists() else []
+        if self.cfg["checkpoint"] not in pt_files:
+            pt_files.insert(0, self.cfg["checkpoint"])
+        ckpt_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ckpt_combo = Gtk.ComboBoxText()
+        for p in pt_files:
+            ckpt_combo.append(p, Path(p).name)
+        ckpt_combo.set_active_id(self.cfg["checkpoint"])
+        ckpt_combo.connect("changed", lambda _: self._update_preview())
+        self._widgets["checkpoint"] = ckpt_combo
+        btn_browse = Gtk.Button(label="...")
+        btn_browse.get_style_context().add_class("secondary-btn")
+        btn_browse.connect("clicked", self._on_browse_ckpt)
+        ckpt_box.pack_start(ckpt_combo, True, True, 0)
+        ckpt_box.pack_start(btn_browse, False, False, 0)
+        self._place_row(grid1, 1, "Чекпоинт (.pt):", ckpt_box)
+
+        self._add_spin(grid1, 2, "Температура карты:", "temperature", 0.05, 1.5, 0.05, digits=2)
+        self._add_spin(grid1, 3, "Температура клетки:", "tile_temp", 0.0, 1.0, 0.05, digits=2)
+        self._add_spin(grid1, 4, "Кулдаун ходов (сек):", "cooldown", 0.3, 3.0, 0.1, digits=2)
+        self._add_combo(grid1, 5, "Режим клика:", "play_mode", ["tap", "drag"])
+
+        # 2. Две колонки: «Режим и нагрузка» + «Зрение и трекеры»
+        cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        root_box.pack_start(cols, False, False, 0)
+
+        sec2, grid2 = self._make_section("Режим и нагрузка")
+        cols.pack_start(sec2, True, True, 0)
+        self._add_switch(grid2, 0, "Запись логов (--record)", "record")
+        self._add_switch(grid2, 1, "Авто-награды/прокачка", "auto_menu")
+        self._add_switch(grid2, 2, "Без кликов (--dry-run)", "dry_run")
+        self._add_switch(grid2, 3, "ECO-режим со старта", "eco")
+        self._add_spin(grid2, 4, "Stream FPS:", "stream_fps", 5, 30, 1, digits=0)
+        self._add_spin(grid2, 5, "UI FPS:", "ui_fps", 5, 60, 5, digits=0)
+
+        sec3, grid3 = self._make_section("Зрение и трекеры")
+        cols.pack_start(sec3, True, True, 0)
+        self._add_switch(grid3, 0, "Читать таймер боя", "read_timer")
+        self._add_switch(grid3, 1, "Фильтр эликсира", "elixir_filter")
+        self._add_switch(grid3, 2, "Монотонность башен", "tower_monotonic")
+        self._add_switch(grid3, 3, "Авто-синк профиля", "sync_profile")
+        self._add_switch(grid3, 4, "Deck prior (8 карт)", "deck_prior")
+        self._add_switch(grid3, 5, "Проверка тапов (verify)", "verify_plays")
+        self._add_spin(grid3, 6, "Tower missing (сек):", "tower_missing_sec", 0.0, 10.0, 0.5, digits=1)
+        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["640", "512"])
+
+        # Предпросмотр команды
+        self._preview_lbl = Gtk.Label(xalign=0.0)
+        self._preview_lbl.set_line_wrap(True)
+        self._preview_lbl.set_selectable(True)
+        self._preview_lbl.get_style_context().add_class("cmd-preview")
+        root_box.pack_start(self._preview_lbl, False, False, 0)
+
+        # Нижние кнопки
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_reset = Gtk.Button(label="Сбросить по умолчанию")
+        btn_reset.get_style_context().add_class("secondary-btn")
+        btn_reset.connect("clicked", self._on_reset)
+
+        btn_cancel = Gtk.Button(label="Отмена")
+        btn_cancel.get_style_context().add_class("secondary-btn")
+        btn_cancel.connect("clicked", lambda _: self.destroy())
+
+        btn_launch = Gtk.Button(label="▶  Запустить бота")
+        btn_launch.get_style_context().add_class("launch-btn")
+        btn_launch.connect("clicked", self._on_launch)
+
+        btn_row.pack_start(btn_reset, False, False, 0)
+        btn_row.pack_end(btn_launch, False, False, 0)
+        btn_row.pack_end(btn_cancel, False, False, 0)
+        root_box.pack_end(btn_row, False, False, 0)
+
+        self._apply_cfg_to_widgets(self.cfg)
+        self._update_preview()
+        self.connect("destroy", Gtk.main_quit)
+
+    def _make_section(self, title: str) -> tuple[Gtk.Box, Gtk.Grid]:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.get_style_context().add_class("section-frame")
+        lbl = Gtk.Label(label=title, xalign=0.0)
+        lbl.get_style_context().add_class("section-title")
+        grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        outer.pack_start(lbl, False, False, 0)
+        outer.pack_start(grid, False, False, 0)
+        return outer, grid
+
+    def _place_row(self, grid: Gtk.Grid, row: int, text: str, widget: Gtk.Widget) -> None:
+        lbl = Gtk.Label(label=text, xalign=0.0)
+        lbl.set_hexpand(True)
+        grid.attach(lbl, 0, row, 1, 1)
+        grid.attach(widget, 1, row, 1, 1)
+
+    def _add_switch(self, grid: Gtk.Grid, row: int, text: str, key: str) -> None:
+        sw = Gtk.Switch()
+        sw.set_halign(Gtk.Align.END)
+        sw.connect("notify::active", lambda *_: self._update_preview())
+        self._widgets[key] = sw
+        self._place_row(grid, row, text, sw)
+
+    def _add_spin(
+        self,
+        grid: Gtk.Grid,
+        row: int,
+        text: str,
+        key: str,
+        lo: float,
+        hi: float,
+        step: float,
+        digits: int = 2,
+    ) -> None:
+        adj = Gtk.Adjustment(value=float(self.cfg[key]), lower=lo, upper=hi, step_increment=step, page_increment=step * 2)
+        sp = Gtk.SpinButton(adjustment=adj, climb_rate=step, digits=digits)
+        sp.set_width_chars(6)
+        sp.connect("value-changed", lambda _: self._update_preview())
+        self._widgets[key] = sp
+        self._place_row(grid, row, text, sp)
+
+    def _add_combo(self, grid: Gtk.Grid, row: int, text: str, key: str, items: list[str]) -> None:
+        cb = Gtk.ComboBoxText()
+        for it in items:
+            cb.append(it, it)
+        cb.connect("changed", lambda _: self._update_preview())
+        self._widgets[key] = cb
+        self._place_row(grid, row, text, cb)
+
+    def _apply_cfg_to_widgets(self, cfg: dict) -> None:
+        for key, w in self._widgets.items():
+            val = cfg[key]
+            if isinstance(w, Gtk.Switch):
+                w.set_active(bool(val))
+            elif isinstance(w, Gtk.SpinButton):
+                w.set_value(float(val))
+            elif isinstance(w, Gtk.ComboBoxText):
+                w.set_active_id(str(val))
+
+    def _read_cfg(self) -> dict:
+        out = dict(DEFAULTS)
+        for key, w in self._widgets.items():
+            if isinstance(w, Gtk.Switch):
+                out[key] = bool(w.get_active())
+            elif isinstance(w, Gtk.SpinButton):
+                out[key] = int(round(w.get_value())) if w.get_digits() == 0 else round(w.get_value(), 2)
+            elif isinstance(w, Gtk.ComboBoxText):
+                aid = w.get_active_id()
+                if aid is not None:
+                    out[key] = int(aid) if key == "imgsz" else aid
+        return out
+
+    def _update_preview(self) -> None:
+        cmd = build_command(self._read_cfg())
+        short = [Path(cmd[0]).name, Path(cmd[1]).name, *cmd[2:]]
+        self._preview_lbl.set_text(" ".join(shlex.quote(x) for x in short))
+
+    def _on_browse_ckpt(self, _btn) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Выбери файл весов (.pt)",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        if MODELS_DIR.exists():
+            dlg.set_current_folder(str(MODELS_DIR))
+        flt = Gtk.FileFilter()
+        flt.set_name("PyTorch checkpoints (*.pt)")
+        flt.add_pattern("*.pt")
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            cb = self._widgets["checkpoint"]
+            assert isinstance(cb, Gtk.ComboBoxText)
+            cb.append(path, Path(path).name)
+            cb.set_active_id(path)
+            self._update_preview()
+        dlg.destroy()
+
+    def _on_reset(self, _btn) -> None:
+        self._apply_cfg_to_widgets(DEFAULTS)
+        self._update_preview()
+
+    def _on_launch(self, _btn) -> None:
+        cfg = self._read_cfg()
+        _save_preset(cfg)
+        self.launch_cmd = build_command(cfg)
+        self.destroy()
+
+
+def main() -> None:
+    win = BotLauncherWindow()
+    win.show_all()
+    Gtk.main()
+    if win.launch_cmd:
+        print("[LAUNCHER] Запуск:", " ".join(shlex.quote(x) for x in win.launch_cmd))
+        os.execv(win.launch_cmd[0], win.launch_cmd)
+
+
+if __name__ == "__main__":
+    main()

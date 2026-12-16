@@ -55,8 +55,178 @@ class NeuralPolicy(Policy):
         self.last_sanitized_changed: bool = False
         self.deck_memory = None  # DeckMemory: бонус на исследование ещё не сыгранных карт колоды
 
+    def _v2_tactical_override(self, state: CanonicalState) -> Action | None:
+        """Закрывает слепые зоны v3.1 (добивание башен, выгодные спеллы и вывод тяжёлого танка)."""
+        hand = state.hand[:4]
+        is_late_or_ot = state.time_left_sec <= 30.0 or state.elixir_rate >= 2
+
+        # 1. Гарантированное добивание вражеской башни заклинанием (Lethal Tower Finish)
+        lethal_thr = {
+            "rocket": 0.28,
+            "lightning": 0.24,
+            "fireball": 0.18 if is_late_or_ot else 0.14,
+            "poison": 0.15,
+            "arrows": 0.09,
+            "zap": 0.06,
+            "giant-snowball": 0.06,
+        }
+        tower_targets = [
+            (3.5, 6.0, state.towers.enemy_left),
+            (14.5, 6.0, state.towers.enemy_right),
+        ]
+        if state.towers.enemy_left <= 0.0 or state.towers.enemy_right <= 0.0:
+            tower_targets.append((9.0, 3.0, state.towers.enemy_king))
+
+        for slot_i, cname in enumerate(hand):
+            lc = canon(cname)
+            if lc not in lethal_thr:
+                continue
+            cost = get_card_cost(lc, default_cost=4)
+            if state.ally_elixir < cost + 0.15:
+                continue
+            best_t = min(
+                (t for t in tower_targets if 0.0 < t[2] <= lethal_thr[lc]),
+                key=lambda t: t[2],
+                default=None,
+            )
+            if best_t is not None:
+                cand = sanitize_action(Action(slot=slot_i, tile_x=best_t[0], tile_y=best_t[1]), state)
+                if cand.slot is not None:
+                    return cand
+
+        real_enemies = [
+            u for u in state.units
+            if u.team == "enemy" and not getattr(u, "is_ghost", False) and canon(u.name) not in NON_UNIT_CLASSES
+        ]
+        alive_enemy_towers = [
+            (x, y) for x, y, hp in (
+                (3.5, 6.0, state.towers.enemy_left),
+                (14.5, 6.0, state.towers.enemy_right),
+                (9.0, 3.0, state.towers.enemy_king),
+            ) if hp > 0.0
+        ]
+
+        # 2. Выгодные заклинания по скоплениям / зданиям / роям
+        big_spell_r = {"fireball": 2.7, "poison": 3.3, "rocket": 2.1}
+        high_val_bld = {"goblin-hut", "barbarian-hut", "furnace", "elixir-collector", "x-bow", "mortar", "inferno-tower"}
+        for slot_i, cname in enumerate(hand):
+            lc = canon(cname)
+            if lc not in big_spell_r:
+                continue
+            cost = get_card_cost(lc, default_cost=4)
+            if state.ally_elixir < cost + 0.20 or not real_enemies:
+                continue
+            rad = big_spell_r[lc]
+            best_score = 0.0
+            best_pt: tuple[float, float] | None = None
+            for u in real_enemies:
+                cluster = [o for o in real_enemies if ((o.x - u.x) ** 2 + (o.y - u.y) ** 2) ** 0.5 <= rad]
+                # Считаем стоимость по уникальным типам (чтобы 3 скелета не считались как 3*1) + бонус за жирных
+                by_type: dict[str, int] = {}
+                for o in cluster:
+                    on = canon(o.name)
+                    by_type[on] = by_type.get(on, 0) + 1
+                val = 0.0
+                has_hv = False
+                for on, cnt in by_type.items():
+                    oc = float(get_card_cost(on, default_cost=3))
+                    if on in high_val_bld:
+                        has_hv = True
+                        val += oc + 1.5
+                    elif on in {"skeletons", "goblins", "spear-goblins", "bats"}:
+                        val += min(3.0, 0.4 * cnt)
+                    else:
+                        # Несколько одинаковых средних юнитов (например 2 варвара / 2 мухи) не умножаем бесконечно
+                        val += oc * min(1.5, 1.0 + 0.25 * (cnt - 1))
+                near_twr = next(
+                    ((tx, ty) for tx, ty in alive_enemy_towers if ((tx - u.x) ** 2 + (ty - u.y) ** 2) ** 0.5 <= rad + 1.2),
+                    None,
+                )
+                if near_twr is not None:
+                    val += 2.2
+                if (has_hv or val >= cost + 1.5) and val > best_score:
+                    best_score = val
+                    pts = [(o.x, o.y) for o in cluster]
+                    if near_twr is not None:
+                        pts.append(near_twr)
+                    best_pt = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+            if best_pt is not None:
+                cand = sanitize_action(Action(slot=slot_i, tile_x=best_pt[0], tile_y=best_pt[1]), state)
+                if cand.slot is not None:
+                    return cand
+
+        small_spell_r = {"arrows": 3.6, "zap": 2.5, "giant-snowball": 2.5, "the-log": 2.4}
+        swarm_units = {"skeletons", "skeleton", "skeleton-army", "goblins", "goblin", "spear-goblins", "spear-goblin", "bats", "bat", "minions", "minion"}
+        fragile_high = {"minion-horde", "goblin-barrel", "princess", "dart-goblin", "firecracker"}
+        for slot_i, cname in enumerate(hand):
+            lc = canon(cname)
+            if lc not in small_spell_r:
+                continue
+            cost = get_card_cost(lc, default_cost=2)
+            if state.ally_elixir < cost + 0.20 or not real_enemies:
+                continue
+            rad = small_spell_r[lc]
+            for u in real_enemies:
+                cluster = [o for o in real_enemies if ((o.x - u.x) ** 2 + (o.y - u.y) ** 2) ** 0.5 <= rad]
+                n_swarm = sum(1 for o in cluster if canon(o.name) in swarm_units)
+                n_fh = sum(1 for o in cluster if canon(o.name) in fragile_high)
+                if n_swarm >= 4 or n_fh >= 2 or (n_fh >= 1 and n_swarm >= 2):
+                    cx = sum(o.x for o in cluster) / len(cluster)
+                    cy = sum(o.y for o in cluster) / len(cluster)
+                    cand = sanitize_action(Action(slot=slot_i, tile_x=cx, tile_y=cy), state)
+                    if cand.slot is not None:
+                        return cand
+
+        # 3. Умный вывод тяжёлого танка (Giant / Golem / Royal Giant / Lava Hound) в пуш или контратаку
+        heavy_tanks = {"giant", "golem", "royal-giant", "lava-hound", "goblin-giant", "electro-giant"}
+        tank_slot = next((i for i, c in enumerate(hand) if canon(c) in heavy_tanks), None)
+        if tank_slot is not None:
+            tank_name = canon(hand[tank_slot])
+            t_cost = get_card_cost(tank_name, default_cost=5)
+            ally_units = [u for u in state.units if u.team == "ally" and canon(u.name) not in NON_UNIT_CLASSES]
+            already_has_tank = any(canon(u.name) in heavy_tanks for u in ally_units)
+            enemies_on_our_side = any(u.y >= 17.5 for u in real_enemies)
+            if not already_has_tank and not enemies_on_our_side:
+                # 3a. Контратака: ставим танка перед живым союзным саппортом у моста
+                ally_sup = [
+                    u for u in ally_units
+                    if 13.0 <= u.y <= 22.0 and (
+                        canon(u.name) in SUPPORT
+                        or canon(u.name) in FRAGILE_SHOOTER
+                        or canon(u.name) in {"valkyrie", "mini-pekka", "mega-minion", "archers", "musketeer", "wizard", "knight"}
+                    )
+                ]
+                if ally_sup and state.ally_elixir >= t_cost + 0.6:
+                    lead = min(ally_sup, key=lambda u: u.y)
+                    tx = 3.5 if lead.x < 9.0 else 14.5
+                    pocket_open = (tx < 9.0 and state.towers.enemy_left <= 0.0) or (tx >= 9.0 and state.towers.enemy_right <= 0.0)
+                    ty = 14.5 if (pocket_open and lead.y < 16.5) else 18.0
+                    cand = sanitize_action(Action(slot=tank_slot, tile_x=tx, tile_y=ty), state)
+                    if cand.slot is not None:
+                        return cand
+                # 3b. Полный эликсир на спокойной арене -> начинаем классический пуш с танка за Королём
+                if state.ally_elixir >= max(8.5, t_cost + 2.5):
+                    # Идём в сторону более слабой живой вражеской башни
+                    if state.towers.enemy_left > 0.0 and (state.towers.enemy_right <= 0.0 or state.towers.enemy_left <= state.towers.enemy_right):
+                        tx = 3.5
+                    else:
+                        tx = 14.5
+                    cand = sanitize_action(Action(slot=tank_slot, tile_x=tx, tile_y=29.0), state)
+                    if cand.slot is not None:
+                        return cand
+
+        return None
+
     @torch.inference_mode()
     def _select_action_v2(self, state: CanonicalState) -> Action:
+        override = self._v2_tactical_override(state)
+        if override is not None:
+            self.last_value = 0.85
+            self.last_confidence = 1.0
+            self.last_raw_action = override
+            self.last_sanitized_changed = False
+            return override
+
         obs_np = encode_state_v2(state)
         if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():
             obs_np["slot_mask"][0] = False
