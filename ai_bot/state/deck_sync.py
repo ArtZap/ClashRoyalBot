@@ -161,10 +161,12 @@ class LiveDeckDetector:
         self._deck_slugs: set[str] = {_slug(c) for c in (current_deck or [])} if current_deck and len(current_deck) == 8 else set()
         self.allowed: list[str] | None = list(current_deck) if len(self._deck_slugs) == 8 else (self._unlocked_list or None)
         self._mismatch_detected = False
+        self._mismatch_hits: dict[str, int] = {}
         self._seen_battle: list[str] = []  # уникальные slug'и в порядке появления в текущем бою
 
     def reset_battle(self) -> None:
         self._seen_battle.clear()
+        self._mismatch_hits.clear()
         self._mismatch_detected = False
 
     def _pretty_name(self, slug: str) -> str:
@@ -187,13 +189,16 @@ class LiveDeckDetector:
                 self._seen_battle.append(s)
 
             if self._deck_slugs and s not in self._deck_slugs and not self._mismatch_detected:
-                self._mismatch_detected = True
-                # Расширяем пул распознавания на все открытые карты (или все шаблоны, если список пуст)
-                self.allowed = list(self._unlocked_list) if self._unlocked_list else None
-                print(
-                    f"[DECK AUTO] Карта '{raw}' не из сохранённой колоды -> "
-                    f"переключаю распознавание на все открытые карты ({len(self._unlocked_list) or 'all'})"
-                )
+                self._mismatch_hits[s] = self._mismatch_hits.get(s, 0) + 1
+                # Требуем 3 подтверждения карты вне колоды (или 2 разные новые карты),
+                # чтобы одиночный глюк при анимации не сбивал deck-prior
+                if self._mismatch_hits[s] >= 3 or len(self._mismatch_hits) >= 2:
+                    self._mismatch_detected = True
+                    self.allowed = list(self._unlocked_list) if self._unlocked_list else None
+                    print(
+                        f"[DECK AUTO] Карта '{raw}' не из сохранённой колоды -> "
+                        f"переключаю распознавание на все открытые карты ({len(self._unlocked_list) or 'all'})"
+                    )
 
         if self._mismatch_detected and len(self._seen_battle) == 8:
             new_slugs = set(self._seen_battle)

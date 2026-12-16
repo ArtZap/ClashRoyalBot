@@ -470,6 +470,7 @@ def main() -> None:
                 units=all_units,
                 opponent=opp,
                 king_active=king_active,
+                hand_evo_ready=list(hand_rec.last_evo_ready),
             )
 
             with shared_lock:

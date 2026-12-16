@@ -26,6 +26,7 @@ class HandRecognizer:
         self.templates: dict[str, np.ndarray] = {}
         self._names: list[str] = []
         self._matrix: np.ndarray | None = None  # (N_cards, D) нормированные векторы
+        self.last_evo_ready: list[bool] = [False, False, False, False]
         if templates_dir is not None:
             self.load_templates(templates_dir)
 
@@ -121,6 +122,7 @@ class HandRecognizer:
         masked = np.where(mask[None, :], scores, -1.0) if mask is not None else None
 
         result: list[str] = []
+        evo_flags: list[bool] = []
         for row_i, crop in enumerate(crops):
             row = scores[row_i]
             u_idx = int(row.argmax())
@@ -144,17 +146,24 @@ class HandRecognizer:
             # Пустой тёмно-синий слот во время анимации прилёта карты имеет низкий контраст (std < 22)
             gray_std = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std())
             if gray_std < 22.0:
-                result.append("unknown")
+                picked = "unknown"
             elif sc < min_score_eff:
-                result.append(self._lifted_card(frame, cal, row_i, mask))
+                picked = self._lifted_card(frame, cal, row_i, mask)
             elif sc < 0.45 and pool.shape[0] >= 2:
                 # Серые (недоступные по эликсиру) карты дают скор ~0.36..0.45:
                 # принимаем, только если есть уверенный отрыв от второго кандидата
                 part = np.partition(pool, -2)
                 if sc - float(part[-2]) >= 0.04:
-                    result.append(self._names[idx])
+                    picked = self._names[idx]
                 else:
-                    result.append(self._lifted_card(frame, cal, row_i, mask))
+                    picked = self._lifted_card(frame, cal, row_i, mask)
             else:
-                result.append(self._names[idx])
+                picked = self._names[idx]
+
+            is_evo = picked.endswith("-evolution")
+            if is_evo:
+                picked = picked[: -len("-evolution")]
+            result.append(picked)
+            evo_flags.append(is_evo)
+        self.last_evo_ready = evo_flags
         return result
