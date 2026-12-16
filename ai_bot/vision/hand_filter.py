@@ -30,6 +30,7 @@ class HandStabilizer:
         self._last_confirm_ts: list[float] = [-1e9] * self.slots
         self._blocked: list[str | None] = [None] * self.slots
         self._blocked_ts: list[float] = [0.0] * self.slots
+        self._last_ts: float | None = None
 
     def notify_played(self, slot: int, ts: float) -> None:
         """Слот только что сыграли: сбрасываем его и игнорируем старую карту, пока не придёт новая."""
@@ -48,6 +49,13 @@ class HandStabilizer:
             self._blocked[slot] = None
 
     def update(self, raw: list[str], ts: float) -> list[str]:
+        frame_dt = (ts - self._last_ts) if (self._last_ts is not None and ts > self._last_ts) else 0.0
+        self._last_ts = ts
+        # При медленном цикле (ThermalGuard / ECO, dt >= 1.2с) анимация прилёта карты давно закончилась —
+        # не держим слот в unknown 7+ секунд ради 2-го кадра
+        eff_min_votes = 1 if frame_dt >= 1.2 else self.min_votes
+        eff_hold_sec = max(self.hold_sec, 1.5 * min(frame_dt, 5.0)) if frame_dt >= 0.8 else self.hold_sec
+
         for i in range(self.slots):
             val = raw[i] if i < len(raw) else UNKNOWN
             if self._blocked[i] is not None and ts - self._blocked_ts[i] > self.block_sec:
@@ -60,7 +68,7 @@ class HandStabilizer:
             votes = Counter(v for v in self._hist[i] if v != UNKNOWN)
             if votes:
                 cand, n = votes.most_common(1)[0]
-                if n >= self.min_votes:
+                if n >= eff_min_votes:
                     if cand != self._stable[i]:
                         self._stable[i] = cand
                     self._last_confirm_ts[i] = ts
@@ -68,6 +76,6 @@ class HandStabilizer:
                         self._blocked[i] = None
                     continue
             # нет подтверждённого значения: держим прежнее ограниченное время
-            if self._stable[i] != UNKNOWN and ts - self._last_confirm_ts[i] > self.hold_sec:
+            if self._stable[i] != UNKNOWN and ts - self._last_confirm_ts[i] > eff_hold_sec:
                 self._stable[i] = UNKNOWN
         return list(self._stable)
