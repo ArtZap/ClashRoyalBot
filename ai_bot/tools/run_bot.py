@@ -33,6 +33,7 @@ from ai_bot.tools.thermal_guard import ThermalGuard  # noqa: E402
 from ai_bot.training.move_evaluator import MoveEvaluator  # noqa: E402
 from ai_bot.training.online_learner import NullOnlineLearner, OnlineBattleLearner  # noqa: E402
 from ai_bot.policy.deck_memory import DeckMemory  # noqa: E402
+from ai_bot.vision.abilities import ABILITY_COST, detect_abilities  # noqa: E402
 from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
 from ai_bot.vision.hand import HandRecognizer  # noqa: E402
@@ -457,6 +458,14 @@ def main() -> None:
 
             king_active = bool(in_battle and (towers.ally_king < 0.999 or towers.ally_left <= 0.0 or towers.ally_right <= 0.0))
 
+            hand_evo = list(hand_rec.last_evo_ready)
+            hand_hero = [
+                bool(hand_rec.last_is_hero[i] if i < len(hand_rec.last_is_hero) else False)
+                or (canon(hand[i]) in ABILITY_COST if i < len(hand) else False)
+                for i in range(4)
+            ]
+            abilities = detect_abilities(frame, all_units, state_elixir, hand_is_hero=hand_hero) if in_battle else []
+
             state = CanonicalState(
                 timestamp=ts,
                 time_left_sec=time_left_sec,
@@ -470,7 +479,9 @@ def main() -> None:
                 units=all_units,
                 opponent=opp,
                 king_active=king_active,
-                hand_evo_ready=list(hand_rec.last_evo_ready),
+                hand_evo_ready=hand_evo,
+                hand_is_hero=hand_hero,
+                abilities=abilities,
             )
 
             with shared_lock:
@@ -527,7 +538,23 @@ def main() -> None:
                     action = Action(slot=None)
                 _raw_a = getattr(policy, "last_raw_action", action)
                 guard_flag = bool(getattr(policy, "last_sanitized_changed", False)) and _raw_a.slot is not None
-                if action.slot is not None:
+                if action.ability_slot is not None:
+                    ab_idx = int(action.ability_slot)
+                    ab_card = (
+                        state.abilities[ab_idx][3]
+                        if 0 <= ab_idx < len(state.abilities)
+                        else f"ability_{ab_idx}"
+                    )
+                    mm, ss = divmod(int(elapsed_battle), 60)
+                    tag = "DRY" if is_dry else "ACT"
+                    entry = f"[{mm:02d}:{ss:02d}] ABILITY[{ab_idx}] ({ab_card})"
+                    print(f"[{tag}] {entry} | elx={elixir:.1f} | opp~={opp.elixir:.1f}")
+                    if not is_dry:
+                        bridge.activate_ability(ab_idx)
+                    last_action_ts = time.perf_counter()
+                    with shared_lock:
+                        shared["history"].append(entry)
+                elif action.slot is not None:
                     card_name = state.hand[action.slot]
                     deck_mem.record_play(card_name)
                     role = getattr(policy, "last_role", "general")
@@ -631,7 +658,7 @@ def main() -> None:
             with shared_lock:
                 shared["raw_boxes"] = raw_boxes
                 shared["state"] = state
-                if action.slot is not None:
+                if action.slot is not None or action.ability_slot is not None:
                     shared["action"] = action
                     shared["action_ts"] = time.perf_counter()
                 elif time.perf_counter() - shared["action_ts"] > 1.5:

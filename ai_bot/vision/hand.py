@@ -27,8 +27,23 @@ class HandRecognizer:
         self._names: list[str] = []
         self._matrix: np.ndarray | None = None  # (N_cards, D) нормированные векторы
         self.last_evo_ready: list[bool] = [False, False, False, False]
+        self.last_is_hero: list[bool] = [False, False, False, False]
         if templates_dir is not None:
             self.load_templates(templates_dir)
+
+    @staticmethod
+    def _strip_variant(name: str) -> tuple[str, bool, bool]:
+        """Возвращает (базовое_имя, is_evo, is_hero) для шаблонов *-evolution / *-hero / *-hero-evolution."""
+        is_evo = False
+        is_hero = False
+        base = name
+        if base.endswith("-evolution"):
+            is_evo = True
+            base = base[: -len("-evolution")]
+        if base.endswith("-hero"):
+            is_hero = True
+            base = base[: -len("-hero")]
+        return base, is_evo, is_hero
 
     def _prep_vec(self, bgr: np.ndarray) -> np.ndarray:
         resized = cv2.resize(bgr, self.crop_size)
@@ -56,7 +71,7 @@ class HandRecognizer:
                     self.templates[path.stem] = self._prep_vec(img)
 
         self._names = list(self.templates.keys())
-        self._norm_names = [self._norm(n) for n in self._names]
+        self._norm_names = [self._norm(self._strip_variant(n)[0]) for n in self._names]
         self._matrix = np.stack([self.templates[n] for n in self._names], axis=0) if self._names else None
 
     def _slot_crop(
@@ -123,6 +138,7 @@ class HandRecognizer:
 
         result: list[str] = []
         evo_flags: list[bool] = []
+        hero_flags: list[bool] = []
         for row_i, crop in enumerate(crops):
             row = scores[row_i]
             u_idx = int(row.argmax())
@@ -160,10 +176,10 @@ class HandRecognizer:
             else:
                 picked = self._names[idx]
 
-            is_evo = picked.endswith("-evolution")
-            if is_evo:
-                picked = picked[: -len("-evolution")]
-            result.append(picked)
+            base_name, is_evo, is_hero = self._strip_variant(picked)
+            result.append(base_name)
             evo_flags.append(is_evo)
+            hero_flags.append(is_hero)
         self.last_evo_ready = evo_flags
+        self.last_is_hero = hero_flags
         return result

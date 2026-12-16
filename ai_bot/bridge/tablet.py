@@ -296,3 +296,12 @@ class TabletBridge:
             self.tap_pixel(sx, sy, hold_sec=0.04)
             time.sleep(0.09)
             self.tap_pixel(tx, ty, hold_sec=0.04)
+
+    def activate_ability(self, ability_slot: int = 0) -> None:
+        """Нажимает кнопку способности Чемпиона/Героя (0..2, справа над рукой)."""
+        from ai_bot.vision.abilities import ABILITY_BUTTON_CENTERS
+
+        idx = max(0, min(len(ABILITY_BUTTON_CENTERS) - 1, int(ability_slot)))
+        nx, ny = ABILITY_BUTTON_CENTERS[idx]
+        width, height = self.resolution
+        self.tap_pixel(int(round(nx * width)), int(round(ny * height)), hold_sec=0.04)
