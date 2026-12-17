@@ -8,7 +8,7 @@ import numpy as np
 from ai_bot.state.card_db import canon
 from ai_bot.state.schema import UnitEntity
 
-# Стоимость способностей всех Чемпионов и Героев в Clash Royale
+# Стоимость способностей всех Чемпионов в Clash Royale
 ABILITY_COST: dict[str, int] = {
     "archer-queen": 1,
     "golden-knight": 1,
@@ -21,16 +21,46 @@ ABILITY_COST: dict[str, int] = {
     "barbarian-king": 2,
 }
 
-# Нормированные координаты центров до 3 кнопок способностей (справа над рукой на 600x1000)
-ABILITY_BUTTON_CENTERS: tuple[tuple[float, float], ...] = (
+# Стоимость способностей Героев (активируется, только если на экране реально светится кнопка абилки)
+HERO_ABILITY_COST: dict[str, int] = {
+    "valkyrie": 3,
+    "knight": 2,
+    "giant": 2,
+    "musketeer": 2,
+    "mini-pekka": 2,
+    "pekka": 2,
+    "mega-knight": 2,
+    "hog-rider": 2,
+    "wizard": 2,
+    "ice-golem": 2,
+    "mega-minion": 2,
+    "goblins": 2,
+    "barbarian-barrel": 2,
+    "magic-archer": 2,
+}
+
+# Нормированные координаты центров до 3 кнопок способностей (справа над рукой)
+ABILITY_BUTTON_CENTERS_TABLET: tuple[tuple[float, float], ...] = (
     (0.905, 0.765),
     (0.905, 0.675),
     (0.905, 0.585),
 )
+ABILITY_BUTTON_CENTERS_PHONE: tuple[tuple[float, float], ...] = (
+    (0.885, 0.805),
+    (0.885, 0.725),
+    (0.885, 0.645),
+)
+ABILITY_BUTTON_CENTERS = ABILITY_BUTTON_CENTERS_TABLET
 
 
-def _button_is_bright_ready(frame: np.ndarray, cx: float, cy: float) -> bool:
-    """Проверяет, что кнопка способности в (cx, cy) цветная и активная (не серая/не в кулдауне)."""
+def get_ability_centers(width: int, height: int) -> tuple[tuple[float, float], ...]:
+    """Возвращает координаты кнопок способностей под планшет (3:5) или вытянутый телефон (9:20)."""
+    if height / max(1, width) > 1.85:
+        return ABILITY_BUTTON_CENTERS_PHONE
+    return ABILITY_BUTTON_CENTERS_TABLET
+
+
+def _button_colorful_ratio(frame: np.ndarray, cx: float, cy: float) -> float:
     h, w = frame.shape[:2]
     rx, ry = int(round(w * 0.045)), int(round(h * 0.032))
     px, py = int(round(cx * w)), int(round(cy * h))
@@ -38,13 +68,16 @@ def _button_is_bright_ready(frame: np.ndarray, cx: float, cy: float) -> bool:
     y1, y2 = max(0, py - ry), min(h, py + ry)
     crop = frame[y1:y2, x1:x2]
     if crop.size == 0:
-        return False
+        return 0.0
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
-    # Активная кнопка способности имеет яркую цветную иконку + фиолетовую/золотую рамку
-    colorful_ratio = float(((sat > 95) & (val > 110)).mean())
-    return colorful_ratio > 0.28
+    return float(((sat > 95) & (val > 110)).mean())
+
+
+def _button_is_bright_ready(frame: np.ndarray, cx: float, cy: float, thresh: float = 0.28) -> bool:
+    """Проверяет, что кнопка способности в (cx, cy) цветная и активная (не серая/не в кулдауне)."""
+    return _button_colorful_ratio(frame, cx, cy) > thresh
 
 
 def detect_abilities(
@@ -57,22 +90,38 @@ def detect_abilities(
     Возвращает список до 3 способностей в формате CanonicalState.abilities:
     [(available, cost, cooldown_sec, card_name), ...].
     """
-    active_champs: list[str] = []
+    fh, fw = frame.shape[:2]
+    centers = get_ability_centers(fw, fh)
+
+    active_entries: list[tuple[str, int, bool]] = []  # (slug, cost, is_hero_only)
+    seen: set[str] = set()
     for u in units:
         if u.team != "ally" or getattr(u, "is_ghost", False):
             continue
         slug = canon(u.name)
-        if slug in ABILITY_COST and slug not in active_champs:
-            active_champs.append(slug)
+        if slug in seen:
+            continue
+        if slug in ABILITY_COST:
+            seen.add(slug)
+            active_entries.append((slug, ABILITY_COST[slug], False))
+        elif slug in HERO_ABILITY_COST:
+            seen.add(slug)
+            active_entries.append((slug, HERO_ABILITY_COST[slug], True))
 
-    if not active_champs:
+    if not active_entries:
         return []
 
     out: list[tuple[bool, int, float, str]] = []
-    for idx, slug in enumerate(active_champs[: len(ABILITY_BUTTON_CENTERS)]):
-        cost = ABILITY_COST[slug]
-        cx, cy = ABILITY_BUTTON_CENTERS[idx]
-        ready_visual = _button_is_bright_ready(frame, cx, cy)
+    for idx, (slug, cost, is_hero_only) in enumerate(active_entries[: len(centers)]):
+        cx, cy = centers[idx]
+        ratio = _button_colorful_ratio(frame, cx, cy)
+        if is_hero_only:
+            # Для Героев требуем более яркую кнопку (>0.45), чтобы не срабатывать на обычную версию карты
+            if ratio < 0.45:
+                continue
+            ready_visual = True
+        else:
+            ready_visual = ratio > 0.28
         available = ready_visual and (ally_elixir + 0.05 >= cost)
         cd_est = 0.0 if ready_visual else 5.0
         out.append((available, cost, cd_est, slug))

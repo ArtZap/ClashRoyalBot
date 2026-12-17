@@ -21,7 +21,7 @@ class HandRecognizer:
         normalize: Callable[[str], str] | None = None,
     ) -> None:
         self.crop_size = crop_size
-        self._norm = normalize or (lambda s: s.lower())
+        self._norm = normalize or (lambda s: s.lower().strip().replace(" ", "-").replace(".", ""))
         self._norm_names: list[str] = []
         self.templates: dict[str, np.ndarray] = {}
         self._names: list[str] = []
@@ -83,8 +83,8 @@ class HandRecognizer:
             x0, _ = cal.slot_to_pixels(0, w, h)
             x1, _ = cal.slot_to_pixels(len(cal.card_slots) - 1, w, h)
             step_x = abs(x1 - x0) / max(1, len(cal.card_slots) - 1)
-            half_w = max(12, int(round(step_x * 0.42)))
-            half_h = max(14, int(round(half_w * 1.18)))
+            half_w = max(12, int(round(step_x * 0.50)))
+            half_h = max(14, int(round(half_w * 1.12)))
         else:
             half_w = int(round(w * 0.068))
             half_h = int(round(h * 0.048))
@@ -163,7 +163,7 @@ class HandRecognizer:
                 else:
                     min_score_eff = min_score
             else:
-                min_score_eff = min_score
+                min_score_eff = self.RESTRICTED_MIN_SCORE if masked is not None else min_score
                 if masked is not None:
                     pool = masked[row_i]
 

@@ -163,9 +163,11 @@ class LiveDeckDetector:
         self._mismatch_detected = False
         self._mismatch_hits: dict[str, int] = {}
         self._seen_battle: list[str] = []  # уникальные slug'и в порядке появления в текущем бою
+        self._seen_counts: dict[str, int] = {}
 
     def reset_battle(self) -> None:
         self._seen_battle.clear()
+        self._seen_counts.clear()
         self._mismatch_hits.clear()
         self._mismatch_detected = False
 
@@ -187,12 +189,14 @@ class LiveDeckDetector:
                 continue
             if s not in self._seen_battle:
                 self._seen_battle.append(s)
+            self._seen_counts[s] = self._seen_counts.get(s, 0) + 1
 
             if self._deck_slugs and s not in self._deck_slugs and not self._mismatch_detected:
                 self._mismatch_hits[s] = self._mismatch_hits.get(s, 0) + 1
-                # Требуем 3 подтверждения карты вне колоды (или 2 разные новые карты),
-                # чтобы одиночный глюк при анимации не сбивал deck-prior
-                if self._mismatch_hits[s] >= 3 or len(self._mismatch_hits) >= 2:
+                # Требуем 8 подтверждений новой карты (или 2 разные карты по >=4 кадра),
+                # чтобы приподнятая/серая карта не сбивала deck-prior
+                strong_new = sum(1 for v in self._mismatch_hits.values() if v >= 4)
+                if self._mismatch_hits[s] >= 8 or strong_new >= 2:
                     self._mismatch_detected = True
                     self.allowed = list(self._unlocked_list) if self._unlocked_list else None
                     print(
@@ -200,10 +204,11 @@ class LiveDeckDetector:
                         f"переключаю распознавание на все открытые карты ({len(self._unlocked_list) or 'all'})"
                     )
 
-        if self._mismatch_detected and len(self._seen_battle) == 8:
-            new_slugs = set(self._seen_battle)
+        confident_seen = [s for s in self._seen_battle if self._seen_counts.get(s, 0) >= 4]
+        if self._mismatch_detected and len(confident_seen) == 8:
+            new_slugs = set(confident_seen)
             if new_slugs != self._deck_slugs:
-                pretty_deck = [self._pretty_name(s) for s in self._seen_battle]
+                pretty_deck = [self._pretty_name(s) for s in confident_seen]
                 self._deck_slugs = new_slugs
                 self.allowed = list(pretty_deck)
                 self._mismatch_detected = False

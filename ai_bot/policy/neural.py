@@ -204,14 +204,21 @@ class NeuralPolicy(Policy):
                     cand = sanitize_action(Action(slot=tank_slot, tile_x=tx, tile_y=ty), state)
                     if cand.slot is not None:
                         return cand
-                # 3b. Полный эликсир на спокойной арене -> начинаем классический пуш с танка за Королём
-                if state.ally_elixir >= max(8.5, t_cost + 2.5):
+                # 3b. Накопленный эликсир на спокойной арене -> начинаем полноценный пуш с танка
+                push_elx = max(7.0, t_cost + 1.0) if (tank_name == "royal-giant" and is_late_or_ot) else max(8.2, t_cost + 2.2)
+                if state.ally_elixir >= push_elx:
                     # Идём в сторону более слабой живой вражеской башни
                     if state.towers.enemy_left > 0.0 and (state.towers.enemy_right <= 0.0 or state.towers.enemy_left <= state.towers.enemy_right):
                         tx = 3.5
                     else:
                         tx = 14.5
-                    cand = sanitize_action(Action(slot=tank_slot, tile_x=tx, tile_y=29.0), state)
+                    # Royal Giant в 2x эликсире или при просаженной башне эффективнее ставить сразу на мост (y=18.5)
+                    target_hp = state.towers.enemy_left if tx < 9.0 else state.towers.enemy_right
+                    if tank_name == "royal-giant" and (is_late_or_ot or target_hp < 0.75):
+                        ty = 18.5
+                    else:
+                        ty = 29.0
+                    cand = sanitize_action(Action(slot=tank_slot, tile_x=tx, tile_y=ty), state)
                     if cand.slot is not None:
                         return cand
 
@@ -244,6 +251,35 @@ class NeuralPolicy(Policy):
         self.last_confidence = 1.0
         raw_action = decode_action_v2(c_id, p_id)
         final_action = sanitize_action(raw_action, state)
+
+        # Дисциплина эликсира (анти-спам дешёвых карт на 3-4 эликсира в пустое поле):
+        # если на нашей стороне и у моста нет врагов, не сливаем эликсир ниже 7.8 — копим на пуш / win-condition!
+        if final_action.slot is not None and state.ally_elixir < 7.8:
+            chosen_card = canon(state.hand[final_action.slot]) if final_action.slot < len(state.hand) else ""
+            win_cons = {
+                "royal-giant", "giant", "golem", "pekka", "lava-hound", "goblin-giant",
+                "electro-giant", "hog-rider", "balloon", "ram-rider", "battle-ram",
+                "royal-hogs", "x-bow", "mortar", "mega-knight", "elixir-golem",
+            }
+            if chosen_card not in win_cons:
+                enemy_near = any(
+                    u.team == "enemy"
+                    and not getattr(u, "is_ghost", False)
+                    and canon(u.name) not in NON_UNIT_CLASSES
+                    and u.y >= 13.5
+                    for u in state.units
+                )
+                ally_pushing = any(
+                    u.team == "ally"
+                    and not getattr(u, "is_ghost", False)
+                    and canon(u.name) in win_cons
+                    and u.y <= 24.0
+                    for u in state.units
+                )
+                # Если нет угрозы и мы не поддерживаем свой уже идущий win-condition — ждём и копим эликсир!
+                if not enemy_near and not ally_pushing:
+                    final_action = Action()
+
         self.last_raw_action = raw_action
         self.last_sanitized_changed = (
             raw_action.slot != final_action.slot

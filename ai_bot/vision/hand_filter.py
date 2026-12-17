@@ -15,7 +15,7 @@ UNKNOWN = "unknown"
 
 class HandStabilizer:
     def __init__(
-        self, slots: int = 4, window: int = 3, min_votes: int = 2, hold_sec: float = 1.0, block_sec: float = 2.5
+        self, slots: int = 4, window: int = 3, min_votes: int = 2, hold_sec: float = 4.0, block_sec: float = 2.5
     ) -> None:
         self.slots = slots
         self.window = window
@@ -51,10 +51,10 @@ class HandStabilizer:
     def update(self, raw: list[str], ts: float) -> list[str]:
         frame_dt = (ts - self._last_ts) if (self._last_ts is not None and ts > self._last_ts) else 0.0
         self._last_ts = ts
-        # При медленном цикле (ThermalGuard / ECO, dt >= 1.2с) анимация прилёта карты давно закончилась —
-        # не держим слот в unknown 7+ секунд ради 2-го кадра
-        eff_min_votes = 1 if frame_dt >= 1.2 else self.min_votes
-        eff_hold_sec = max(self.hold_sec, 1.5 * min(frame_dt, 5.0)) if frame_dt >= 0.8 else self.hold_sec
+        # При медленном цикле (ThermalGuard / ECO, dt >= 0.7с) анимация прилёта карты давно закончилась —
+        # не держим слот в unknown ради 2-го кадра
+        eff_min_votes = 1 if frame_dt >= 0.7 else self.min_votes
+        eff_hold_sec = max(self.hold_sec, 2.0 * min(frame_dt, 5.0)) if frame_dt >= 0.8 else self.hold_sec
 
         for i in range(self.slots):
             val = raw[i] if i < len(raw) else UNKNOWN

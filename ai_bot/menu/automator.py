@@ -78,6 +78,7 @@ class MenuAutomator:
         self._gift_handled_for_battle = False
         self._gift_wait_ts = 0.0
         self._gift_stay_attempts = 0
+        self._gift_open_attempts = 0
 
     def _dump_unknown_screen(self, frame: np.ndarray) -> None:
         """Сохраняет кадр неизвестного экрана в ai_bot/logs (путь относительно пакета, без хардкода ОС)."""
@@ -99,6 +100,7 @@ class MenuAutomator:
         self._gift_handled_for_battle = False
         self._gift_wait_ts = 0.0
         self._gift_stay_attempts = 0
+        self._gift_open_attempts = 0
 
     def _safe_tap(self, bridge: TabletBridge, nx: float, ny: float, delay: float = 0.6) -> bool:
         """Выполняет тап только если пользователь не нажал PAUSE/DRY/QUIT."""
@@ -140,8 +142,13 @@ class MenuAutomator:
 
     def _detect_battle_result(self, frame: np.ndarray) -> tuple[int, int, float]:
         """Возвращает (ally_crowns, enemy_crowns, winner_cyan_ratio) с экрана окончания боя."""
-        enemy_crowns = self._count_crowns_in_band(frame, 0.12, 0.24)
-        ally_crowns = self._count_crowns_in_band(frame, 0.44, 0.56)
+        fh, fw = frame.shape[:2]
+        if (fh / max(1, fw)) > 1.85:
+            enemy_crowns = self._count_crowns_in_band(frame, 0.21, 0.32)
+            ally_crowns = self._count_crowns_in_band(frame, 0.48, 0.58)
+        else:
+            enemy_crowns = self._count_crowns_in_band(frame, 0.12, 0.24)
+            ally_crowns = self._count_crowns_in_band(frame, 0.44, 0.56)
         cyan = self._winner_cyan_ratio(frame)
         return ally_crowns, enemy_crowns, cyan
 
@@ -150,8 +157,36 @@ class MenuAutomator:
         ally_c, enemy_c, _ = self._detect_battle_result(frame)
         return ally_c > enemy_c
 
+    @staticmethod
+    def _has_battle_elixir_bar(frame: np.ndarray) -> bool:
+        """Защита от ложного post_battle во время боя: проверяет фиолетовую полоску эликсира внизу."""
+        roi = _crop_norm(frame, 0.25, 0.960, 0.96, 0.996)
+        if roi.size == 0:
+            return False
+        b = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        r = roi[:, :, 2].astype(np.int16)
+        # Пурпурный/фиолетовый эликсир: высокий B и R, существенно ниже G
+        purple = (b > 120) & (r > 120) & (g < b - 45) & (g < r - 45)
+        return float(np.mean(purple)) > 0.08
+
     def find_post_battle_ok(self, frame: np.ndarray) -> tuple[float, float] | None:
         """Ищет голубую кнопку OK: после боя (по центру/справа) или внизу на Пути славы."""
+        # Никогда не считаем экран пост-боевым, если внизу видна полоска эликсира боя!
+        if self._has_battle_elixir_bar(frame):
+            return None
+        fh, fw = frame.shape[:2]
+        is_tall_phone = (fh / max(1, fw)) > 1.85
+        if is_tall_phone:
+            # Вытянутый экран телефона (9:20): кнопка 'OK' после боя выше (y~0.83), а y=0.88..0.94 — это панель руки карт!
+            if _blue_ratio(_crop_norm(frame, 0.36, 0.80, 0.64, 0.86)) > 0.35:
+                return (0.50, 0.83)
+            if _blue_ratio(_crop_norm(frame, 0.54, 0.80, 0.78, 0.86)) > 0.35:
+                return (0.66, 0.83)
+            if _blue_ratio(_crop_norm(frame, 0.38, 0.93, 0.62, 0.99)) > 0.35:
+                return (0.50, 0.96)
+            return None
+        # Планшет (3:5):
         # Вариант 1: две кнопки после боя ('Играть снова' слева + 'OK' справа)
         if _blue_ratio(_crop_norm(frame, 0.54, 0.88, 0.78, 0.94)) > 0.35:
             return (0.66, 0.91)
@@ -161,18 +196,27 @@ class MenuAutomator:
         # Вариант 3: кнопка 'OK' в самом низу (экран Пути славы / Коллекции)
         if _blue_ratio(_crop_norm(frame, 0.38, 0.93, 0.62, 0.99)) > 0.35:
             return (0.50, 0.96)
-        # Вариант 4: вытянутый экран телефона (9:20) — кнопка 'OK' после боя чуть выше
-        if _blue_ratio(_crop_norm(frame, 0.36, 0.80, 0.64, 0.86)) > 0.35:
-            return (0.50, 0.83)
         return None
 
     def is_post_battle_ok(self, frame: np.ndarray) -> bool:
         return self.find_post_battle_ok(frame) is not None
 
+    def _gift_button_coords(self, frame: np.ndarray) -> tuple[float, float] | None:
+        """Возвращает координаты активной кнопки новогоднего подарка справа от OK."""
+        fh, fw = frame.shape[:2]
+        if (fh / max(1, fw)) > 1.85:
+            gift = _crop_norm(frame, 0.64, 0.78, 0.88, 0.88)
+            if _yellow_ratio(gift) > 0.14 and _blue_ratio(gift) > 0.04:
+                return (0.76, 0.83)
+            return None
+        gift = _crop_norm(frame, 0.79, 0.85, 0.97, 0.96)
+        if _yellow_ratio(gift) > 0.18 and _blue_ratio(gift) > 0.05:
+            return (0.88, 0.90)
+        return None
+
     def _has_gift_button(self, frame: np.ndarray) -> bool:
         """Кнопка новогоднего подарка справа от OK на экране окончания боя."""
-        gift = _crop_norm(frame, 0.79, 0.85, 0.97, 0.96)
-        return _yellow_ratio(gift) > 0.18 and _blue_ratio(gift) > 0.05
+        return self._gift_button_coords(frame) is not None
 
     def _is_gift_leave_popup(self, frame: np.ndarray) -> bool:
         """Попап «Покинуть раунд?» (зелёная 'Остаться' слева + красная 'Уйти' справа)."""
@@ -378,7 +422,9 @@ class MenuAutomator:
             return "gift_leave"
 
         # 1. Закрываем рекламные баннеры и модальные окна с красным крестиком ПЕРЕД проверкой лобби
-        if _red_badge_ratio(_crop_norm(frame, 0.81, 0.08, 0.90, 0.12)) > 0.22:
+        # (но НЕ на экране окончания боя, где красный баннер врага попадает в правый верхний угол!)
+        post_ok_preview = self.find_post_battle_ok(frame)
+        if post_ok_preview is None and _red_badge_ratio(_crop_norm(frame, 0.81, 0.08, 0.90, 0.12)) > 0.22:
             self._banner_streak = getattr(self, "_banner_streak", 0) + 1
             if self._banner_streak >= 3:
                 self._banner_streak = 0
@@ -391,12 +437,15 @@ class MenuAutomator:
             _tap_norm(bridge, 0.855, 0.10, delay=0.8)
             return "close_banner"
         self._banner_streak = 0
-        if _red_badge_ratio(_crop_norm(frame, 0.87, 0.26, 0.95, 0.31)) > 0.22:
+        if post_ok_preview is None and _red_badge_ratio(_crop_norm(frame, 0.87, 0.26, 0.95, 0.31)) > 0.22:
             self.status_message = "Закрываю модальное окно (крестик)"
             print(f"[MENU] {self.status_message}")
             _tap_norm(bridge, 0.91, 0.285, delay=0.7)
             return "close_modal"
-        if _red_badge_ratio(_crop_norm(frame, 0.845, 0.28, 0.908, 0.312)) > 0.12:
+        if (
+            post_ok_preview is None
+            and _red_badge_ratio(_crop_norm(frame, 0.845, 0.28, 0.908, 0.312)) > 0.12
+        ):
             self._unknown_streak = 0
             self.status_message = "Закрываю диалог (Supercell ID / крестик)"
             print(f"[MENU] {self.status_message}")
@@ -468,13 +517,20 @@ class MenuAutomator:
             else:
                 self.status_message = f"Нажимаю OK {ok_pt}"
                 print(f"[MENU] {self.status_message}")
-            # Перед выходом по OK обязательно открываем кнопку новогоднего подарка, если она есть
-            if ok_pt[1] < 0.94 and not self._gift_handled_for_battle and self._has_gift_button(frame):
+            # Перед выходом по OK обязательно открываем кнопку новогоднего подарка, если она есть (макс 2 попытки)
+            gift_pt = (
+                self._gift_button_coords(frame)
+                if (ok_pt[1] < 0.94 and not self._gift_handled_for_battle and self._gift_open_attempts < 2)
+                else None
+            )
+            if gift_pt is not None:
+                self._gift_open_attempts += 1
                 self._gift_wait_ts = now
-                self.status_message = "Новогодний подарок после боя -> открываю"
+                self.status_message = f"Новогодний подарок после боя {gift_pt} -> открываю ({self._gift_open_attempts}/2)"
                 print(f"[MENU] {self.status_message}")
-                self._safe_tap(bridge, 0.88, 0.90, delay=1.0)
+                self._safe_tap(bridge, gift_pt[0], gift_pt[1], delay=1.0)
                 return "gift_open"
+            self._gift_handled_for_battle = True
             _tap_norm(bridge, ok_pt[0], ok_pt[1], delay=1.2)
             self._tap_through_chest(bridge, max_taps=8)
             return "clicked_ok"
