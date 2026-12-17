@@ -366,34 +366,39 @@ class UniversalClashNet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Возвращает (card_act, pos_act, total_log_prob, value)."""
         card_logits, pos_logits, value = self.forward_dict(obs)
+        # Распределения и log_prob всегда считаем в float32 (даже под bfloat16 autocast)
+        card_logits = card_logits.float()
+        pos_logits = pos_logits.float()
+        value = value.float()
 
-        if deterministic:
-            card_act = card_logits.argmax(dim=-1)
-            card_dist = Categorical(logits=card_logits)
-            card_lp = card_dist.log_prob(card_act)
-        else:
-            c_logits = card_logits / max(1e-3, temperature)
-            card_dist = Categorical(logits=c_logits)
-            card_act = card_dist.sample()
-            card_lp = card_dist.log_prob(card_act)
+        with torch.amp.autocast(device_type=card_logits.device.type, enabled=False):
+            if deterministic:
+                card_act = card_logits.argmax(dim=-1)
+                card_dist = Categorical(logits=card_logits)
+                card_lp = card_dist.log_prob(card_act)
+            else:
+                c_logits = card_logits / max(1e-3, temperature)
+                card_dist = Categorical(logits=c_logits)
+                card_act = card_dist.sample()
+                card_lp = card_dist.log_prob(card_act)
 
-        B = card_act.shape[0]
-        slot_idx = (card_act - 1).clamp(min=0, max=3)
-        sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]  # (B, 576)
+            B = card_act.shape[0]
+            slot_idx = (card_act - 1).clamp(min=0, max=3)
+            sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]  # (B, 576)
 
-        if deterministic:
-            pos_act = sel_pos_logits.argmax(dim=-1)
-            pos_dist = Categorical(logits=sel_pos_logits)
-            pos_lp = pos_dist.log_prob(pos_act)
-        else:
-            p_logits = sel_pos_logits / max(1e-3, pos_temperature)
-            pos_dist = Categorical(logits=p_logits)
-            pos_act = pos_dist.sample()
-            pos_lp = pos_dist.log_prob(pos_act)
+            if deterministic:
+                pos_act = sel_pos_logits.argmax(dim=-1)
+                pos_dist = Categorical(logits=sel_pos_logits)
+                pos_lp = pos_dist.log_prob(pos_act)
+            else:
+                p_logits = sel_pos_logits / max(1e-3, pos_temperature)
+                pos_dist = Categorical(logits=p_logits)
+                pos_act = pos_dist.sample()
+                pos_lp = pos_dist.log_prob(pos_act)
 
-        played = (card_act >= 1) & (card_act <= 4)
-        pos_act = torch.where(played, pos_act, torch.zeros_like(pos_act))
-        total_lp = torch.where(played, card_lp + pos_lp, card_lp)
+            played = (card_act >= 1) & (card_act <= 4)
+            pos_act = torch.where(played, pos_act, torch.zeros_like(pos_act))
+            total_lp = torch.where(played, card_lp + pos_lp, card_lp)
         return card_act, pos_act, total_lp, value
 
     def evaluate_actions(
@@ -402,25 +407,31 @@ class UniversalClashNet(nn.Module):
         card_act: torch.Tensor,
         pos_act: torch.Tensor,
         pos_ent_weight: float = 0.05,
+        pos_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Вычисляет (total_log_prob, weighted_entropy, value, card_logits, pos_logits) для PPO."""
+        """Вычисляет (total_log_prob, weighted_entropy, value, card_logits, pos_logits) в float32 для PPO."""
         card_logits, pos_logits, value = self.forward_dict(obs)
+        card_logits = card_logits.float()
+        pos_logits = pos_logits.float()
+        value = value.float()
 
-        card_dist = Categorical(logits=card_logits)
-        card_lp = card_dist.log_prob(card_act)
-        card_ent = card_dist.entropy()
+        with torch.amp.autocast(device_type=card_logits.device.type, enabled=False):
+            card_dist = Categorical(logits=card_logits)
+            card_lp = card_dist.log_prob(card_act)
+            card_ent = card_dist.entropy()
 
-        B = card_act.shape[0]
-        slot_idx = (card_act - 1).clamp(min=0, max=3)
-        sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]
-        pos_dist = Categorical(logits=sel_pos_logits)
-        pos_lp = pos_dist.log_prob(pos_act)
-        pos_ent = pos_dist.entropy()
+            B = card_act.shape[0]
+            slot_idx = (card_act - 1).clamp(min=0, max=3)
+            sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]
+            p_logits = sel_pos_logits / max(1e-3, pos_temperature)
+            pos_dist = Categorical(logits=p_logits)
+            pos_lp = pos_dist.log_prob(pos_act)
+            pos_ent = pos_dist.entropy()
 
-        played = (card_act >= 1) & (card_act <= 4)
-        total_lp = torch.where(played, card_lp + pos_lp, card_lp)
-        # Малый вес pos_ent_weight (0.05) не размывает точные позиции и не перекашивает PLAY vs WAIT
-        total_ent = torch.where(played, card_ent + pos_ent_weight * pos_ent, card_ent)
+            played = (card_act >= 1) & (card_act <= 4)
+            total_lp = torch.where(played, card_lp + pos_lp, card_lp)
+            # Малый вес pos_ent_weight (0.05) не размывает точные позиции и не перекашивает PLAY vs WAIT
+            total_ent = torch.where(played, card_ent + pos_ent_weight * pos_ent, card_ent)
         return total_lp, total_ent, value, card_logits, pos_logits
 
     def boost_ability_bias(self, bias: float = 1.5) -> None:

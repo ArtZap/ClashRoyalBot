@@ -741,28 +741,29 @@ def _factored_kl(
     slot_mask: torch.Tensor,
     pos_mask: torch.Tensor,
     card_act: torch.Tensor,
-) -> torch.Tensor:
-    log_pc = F.log_softmax(card_logits, dim=-1)
-    log_rc = F.log_softmax(ref_card_logits, dim=-1)
+    pos_temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Возвращает (kl_total, kl_c_mean, kl_p_play_mean) в float32 без разбавления kl_p 95% WAIT-нулями."""
+    log_pc = F.log_softmax(card_logits.float(), dim=-1)
+    log_rc = F.log_softmax(ref_card_logits.float(), dim=-1)
     pc = log_pc.exp()
-    kl_c = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc)).sum(dim=-1).clamp(min=0.0)
+    kl_c_mean = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc)).sum(dim=-1).clamp(min=0.0).mean()
 
     played = (card_act >= 1) & (card_act <= 4)
     if played.any():
         idx = played.nonzero(as_tuple=False).squeeze(-1)
         slots = card_act[idx] - 1
-        pl = pos_logits[idx, slots]
-        rpl = ref_pos_logits[idx, slots]
+        inv_t = 1.0 / max(1e-3, pos_temperature)
+        pl = pos_logits[idx, slots].float() * inv_t
+        rpl = ref_pos_logits[idx, slots].float() * inv_t
         pm = pos_mask[idx, slots].reshape(-1, NUM_POSITIONS)
         log_pp = F.log_softmax(pl, dim=-1)
         log_rp = F.log_softmax(rpl, dim=-1)
         pp = log_pp.exp()
-        kl_p_sel = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0)
-        kl_p = torch.zeros_like(kl_c)
-        kl_p[idx] = kl_p_sel
+        kl_p_mean = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0).mean()
     else:
-        kl_p = torch.zeros_like(kl_c)
-    return (kl_c + 0.5 * kl_p).mean()
+        kl_p_mean = torch.zeros((), device=card_logits.device, dtype=torch.float32)
+    return kl_c_mean + 0.5 * kl_p_mean, kl_c_mean, kl_p_mean
 
 
 def run_ppo(
@@ -846,7 +847,7 @@ def run_ppo(
                 buf_obs[k][t] = cur_obs[k]
             obs_t = {k: torch.from_numpy(cur_obs[k]).to(device, non_blocking=True) for k in obs_keys}
             with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                c_t, p_t, lp_t, v_t = model.act(obs_t, deterministic=False)
+                c_t, p_t, lp_t, v_t = model.act(obs_t, deterministic=False, pos_temperature=args.pos_temp)
             c_np = c_t.cpu().numpy()
             p_np = p_t.cpu().numpy()
             buf_c[t] = c_np
@@ -864,7 +865,7 @@ def run_ppo(
                     for k in obs_keys
                 }
                 with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                    rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=1.0, pos_temperature=1.0)
+                    rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=1.0, pos_temperature=args.pos_temp)
                 rc_np = rc_t.cpu().numpy()
                 rp_np = rp_t.cpu().numpy()
                 for j, env_i in enumerate(sp_idx):
@@ -1027,11 +1028,11 @@ def run_ppo(
                 ref_c_all = torch.cat(rc_chunks, dim=0)
                 ref_p_all = torch.cat(rp_chunks, dim=0)
 
-            p_losses, v_losses, kl_vals, ent_vals, akl_vals = [], [], [], [], []
+            p_losses, v_losses, kl_vals, klc_vals, klp_vals, ent_vals, akl_vals, aklp_vals = [], [], [], [], [], [], [], []
             epochs_done = 0
             for _ in range(args.ppo_epochs):
                 perm = np.random.permutation(total_b)
-                ep_akls = []
+                ep_akls, ep_akl_plays = [], []
                 for s in range(0, total_b, args.batch_size):
                     idx = perm[s : s + args.batch_size]
                     obs_b = {k: torch.from_numpy(batch["obs"][k][idx]).to(device, non_blocking=True) for k in obs_keys}
@@ -1042,26 +1043,35 @@ def run_ppo(
                     ret_b = torch.from_numpy(batch["ret"][idx]).to(device, non_blocking=True)
 
                     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                        new_lp, ent, val, c_logits, p_logits = model.evaluate_actions(obs_b, c_b, p_b, pos_ent_weight=args.pos_ent_weight)
-                        log_ratio = new_lp - old_lp
-                        ratio = log_ratio.exp()
-                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                        surr1 = ratio * adv_b
-                        surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b
-                        policy_loss = -torch.min(surr1, surr2).mean()
-                        value_loss = F.smooth_l1_loss(val, ret_b)
+                        new_lp, ent, val, c_logits, p_logits = model.evaluate_actions(
+                            obs_b, c_b, p_b, pos_ent_weight=args.pos_ent_weight, pos_temperature=args.pos_temp,
+                        )
 
-                        if ref_c_all is not None and kl_beta > 1e-6:
-                            idx_t = torch.from_numpy(idx).to(device, non_blocking=True)
-                            kl = _factored_kl(
-                                c_logits, p_logits,
-                                ref_c_all[idx_t].float(), ref_p_all[idx_t].float(),
-                                obs_b["slot_mask"], obs_b["pos_mask"], c_b,
-                            )
-                        else:
-                            kl = torch.zeros((), device=device)
+                    # Распределения, ratio, approx_kl, KL-якорь и loss — строго в float32!
+                    log_ratio = new_lp - old_lp.float()
+                    ratio = log_ratio.exp()
+                    akl_vec = (ratio - 1.0) - log_ratio
+                    approx_kl = akl_vec.mean()
+                    played_mask = (c_b >= 1) & (c_b <= 4)
+                    approx_kl_play = akl_vec[played_mask].mean() if played_mask.any() else approx_kl
 
-                        loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean()
+                    surr1 = ratio * adv_b.float()
+                    surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b.float()
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    value_loss = F.smooth_l1_loss(val, ret_b.float())
+
+                    if ref_c_all is not None and kl_beta > 1e-6:
+                        idx_t = torch.from_numpy(idx).to(device, non_blocking=True)
+                        kl, kl_c, kl_p = _factored_kl(
+                            c_logits, p_logits,
+                            ref_c_all[idx_t].float(), ref_p_all[idx_t].float(),
+                            obs_b["slot_mask"], obs_b["pos_mask"], c_b,
+                            pos_temperature=args.pos_temp,
+                        )
+                    else:
+                        kl = kl_c = kl_p = torch.zeros((), device=device, dtype=torch.float32)
+
+                    loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean()
 
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
@@ -1071,13 +1081,18 @@ def run_ppo(
                     p_losses.append(float(policy_loss.item()))
                     v_losses.append(float(value_loss.item()))
                     kl_vals.append(float(kl.item()))
+                    klc_vals.append(float(kl_c.item()))
+                    klp_vals.append(float(kl_p.item()))
                     ent_vals.append(float(ent.mean().item()))
                     ak = float(approx_kl.item())
+                    akp = float(approx_kl_play.item())
                     akl_vals.append(ak)
+                    aklp_vals.append(akp)
                     ep_akls.append(ak)
+                    ep_akl_plays.append(akp)
 
                 epochs_done += 1
-                if args.target_kl > 0.0 and np.mean(ep_akls) > args.target_kl:
+                if args.target_kl > 0.0 and (np.mean(ep_akls) > args.target_kl or np.mean(ep_akl_plays) > args.target_kl * 2.0):
                     break
 
             dt_it = time.perf_counter() - t_it
@@ -1105,7 +1120,8 @@ def run_ppo(
             print(
                 f"[PPO {steps:>9,}/{args.total_steps:,}] {sps:6.0f} sps (col {t_col:.2f}s, ep={epochs_done}) | "
                 f"pl={np.mean(p_losses):.3f} vl={np.mean(v_losses):.3f} ent={np.mean(ent_vals):.2f} "
-                f"akl={np.mean(akl_vals):.4f} kl={np.mean(kl_vals):.3f} ab={ab_presses} | {ep_str}"
+                f"akl={np.mean(akl_vals):.4f}(p={np.mean(aklp_vals):.4f}) "
+                f"kl={np.mean(kl_vals):.3f}(c={np.mean(klc_vals):.3f},p={np.mean(klp_vals):.3f}) ab={ab_presses} | {ep_str}"
             )
 
             if steps >= next_eval or steps >= args.total_steps:
@@ -1192,6 +1208,7 @@ def main() -> None:
     ap.add_argument("--clip-eps", type=float, default=0.12)
     ap.add_argument("--ent-coef", type=float, default=0.005)
     ap.add_argument("--pos-ent-weight", type=float, default=0.05, help="Вес энтропии позиции относительно энтропии карты")
+    ap.add_argument("--pos-temp", type=float, default=0.6, help="On-policy температура для pos_head при сборе и обновлении PPO (меньше промахов на 576 тайлах)")
     ap.add_argument("--target-kl", type=float, default=0.015, help="Early stopping по approx_kl внутри ppo_epochs (0 = выкл)")
     ap.add_argument("--kl-start", type=float, default=0.03)
     ap.add_argument("--kl-end", type=float, default=0.03)
