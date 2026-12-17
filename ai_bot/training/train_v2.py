@@ -971,6 +971,9 @@ def run_ppo(
     next_league = args.league_interval
     t_start = time.perf_counter()
     rng_py = np.random.default_rng(args.seed + 77)
+    lr_scale = 1.0
+    bad_evals = 0
+    best_sd_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     try:
         while steps < args.total_steps:
@@ -1001,8 +1004,8 @@ def run_ppo(
             frac = min(1.0, steps / max(1, args.total_steps))
             kl_frac = min(1.0, steps / max(1, args.kl_zero_step))
             kl_beta = args.kl_start * (1.0 - kl_frac) + args.kl_end * kl_frac
-            # Линейный спад LR
-            cur_lr = args.lr * (1.0 - 0.7 * frac)
+            # Линейный спад LR (с учётом возможного rollback-масштаба)
+            cur_lr = args.lr * lr_scale * (1.0 - 0.7 * frac)
             for pg in opt.param_groups:
                 pg["lr"] = cur_lr
 
@@ -1083,7 +1086,6 @@ def run_ppo(
             if steps >= next_league:
                 next_league += args.league_interval
                 snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                league.append([snap, 0, 0, f"step_{steps}"])
                 torch.save(
                     {
                         "arch": "v2",
@@ -1113,22 +1115,41 @@ def run_ppo(
                 )
                 elapsed_m = (time.perf_counter() - t_start) / 60.0
                 print(f"  [EVAL step={steps:,} | {elapsed_m:.1f}m] Holdout vs Universal: WR={wr:.1f}% ({w}W-{l}L-{d}D) [best={best_wr:.1f}%] | {arch_str}")
+                snap_eval = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 payload = {
                     "arch": "v2",
                     "model_config": model.config_dict(),
-                    "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                    "model_state_dict": snap_eval,
                     "holdout_wr": wr,
                     "step": steps,
                 }
                 torch.save(payload, str(latest_path))
+
+                # Гейт в PFSP-лигу: добавляем только сильные чекпоинты, чтобы не отравлять self-play
+                if wr >= best_wr - args.league_wr_margin:
+                    league.append([snap_eval, 0, 0, f"step_{steps}_wr{wr:.1f}"])
+                    print(f"  [LEAGUE] +step_{steps} (WR={wr:.1f}%, size={len(league)})")
+
                 if wr > best_wr:
                     best_wr = wr
+                    best_sd_cpu = snap_eval
+                    bad_evals = 0
                     torch.save(payload, str(best_path))
                     if args.anchor_best and ref_model is not None:
                         ref_model.load_state_dict(copy.deepcopy(model.state_dict()))
                         print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path} (KL-якорь обновлён!)")
                     else:
                         print(f"  >>> NEW BEST ({wr:.1f}%) -> {best_path}")
+                elif args.rollback_drop > 0.0 and wr < best_wr - args.rollback_drop:
+                    bad_evals += 1
+                    if bad_evals >= 2:
+                        model.load_state_dict({k: v.to(device) for k, v in best_sd_cpu.items()})
+                        lr_scale = max(0.25, lr_scale * 0.7)
+                        opt = torch.optim.AdamW(model.parameters(), lr=args.lr * lr_scale * (1.0 - 0.7 * frac), eps=1e-5, weight_decay=1e-4)
+                        bad_evals = 0
+                        print(f"  [ROLLBACK] WR={wr:.1f}% < best-drop ({best_wr - args.rollback_drop:.1f}%) 2 раза подряд -> откат к best ({best_wr:.1f}%), lr_scale={lr_scale:.2f}")
+                else:
+                    bad_evals = 0
     finally:
         vec_env.close()
 
@@ -1182,6 +1203,8 @@ def main() -> None:
     ap.add_argument("--opp-bots", type=float, default=0.0)
     ap.add_argument("--eval-interval", type=int, default=100_000)
     ap.add_argument("--league-interval", type=int, default=50_000)
+    ap.add_argument("--league-wr-margin", type=float, default=2.0, help="Макс. отставание от best_wr (п.п.) для допуска чекпоинта в PFSP-лигу")
+    ap.add_argument("--rollback-drop", type=float, default=0.0, help="Если >0: откат к best при падении WR ниже best-drop на 2 эвалах подряд (со снижением LR x0.7)")
     ap.add_argument("--eval-episodes", type=int, default=24)
     ap.add_argument("--any-decks", type=int, default=400)
     ap.add_argument("--twink-prob", type=float, default=0.05)
