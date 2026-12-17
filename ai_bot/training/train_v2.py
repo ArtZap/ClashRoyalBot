@@ -804,11 +804,20 @@ def run_ppo(
         enable_forms=args.enable_forms,
         level_spread=args.level_spread,
         reward_mode=args.reward_mode,
+        dr_strong=getattr(args, "dr_strong", False),
     )
 
-    # Self-play лига прошлых чекпоинтов + GPU-модель для батчевого инференса оппонентов
-    league: deque[dict[str, torch.Tensor]] = deque(maxlen=8)
-    league.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+    # PFSP Self-play лига прошлых чекпоинтов: каждый слот = [state_dict, wins, games, label]
+    league: deque[list] = deque(maxlen=16)
+    league.append([{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, 0, 0, "init"])
+    seed_opp_path = getattr(args, "league_seed_checkpoint", None)
+    if seed_opp_path is not None and Path(seed_opp_path).exists():
+        try:
+            s_ckpt = torch.load(str(seed_opp_path), map_location="cpu", weights_only=False)
+            league.append([s_ckpt["model_state_dict"], 0, 0, Path(seed_opp_path).name])
+            print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {Path(seed_opp_path).name}")
+        except Exception as exc:
+            print(f"[LEAGUE] Не удалось загрузить league-seed-checkpoint: {exc}")
     opp_model = copy.deepcopy(model).to(device).eval()
     for p in opp_model.parameters():
         p.requires_grad_(False)
@@ -965,13 +974,27 @@ def run_ppo(
 
     try:
         while steps < args.total_steps:
-            # Сэмплируем соперника из лиги на этот rollout (на GPU, мгновенно)
+            # PFSP (AlphaStar): чаще выбираем тех соперников из лиги, которым чаще проигрываем!
+            chosen_idx = 0
             if len(league) > 1:
-                chosen_sd = league[int(rng_py.integers(0, len(league)))]
+                weights = np.array(
+                    [
+                        0.5 if entry[2] < 3 else ((1.0 - entry[1] / max(1, entry[2])) ** 2 + 0.15)
+                        for entry in league
+                    ],
+                    dtype=np.float64,
+                )
+                weights /= weights.sum()
+                chosen_idx = int(rng_py.choice(len(league), p=weights))
+                chosen_sd = league[chosen_idx][0]
                 opp_model.load_state_dict({k: v.to(device, non_blocking=True) for k, v in chosen_sd.items()})
 
             t_it = time.perf_counter()
             obs, red_obs_list, batch, ep_outcomes = _collect_batch(obs, red_obs_list)
+            sp_res = ep_outcomes.get("selfplay") or []
+            if sp_res and chosen_idx < len(league):
+                league[chosen_idx][1] += sum(1 for o in sp_res if o > 0)
+                league[chosen_idx][2] += len(sp_res)
             t_col = time.perf_counter() - t_it
             steps += T * N
 
@@ -1060,7 +1083,7 @@ def run_ppo(
             if steps >= next_league:
                 next_league += args.league_interval
                 snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                league.append(snap)
+                league.append([snap, 0, 0, f"step_{steps}"])
                 torch.save(
                     {
                         "arch": "v2",
@@ -1166,6 +1189,8 @@ def main() -> None:
     ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
     ap.add_argument("--reward-mode", choices=["balanced", "win"], default="balanced", help="balanced (0.25 shaping + 1.5 win) или win (0.05 shaping + 1.0 win)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
+    ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
+    ap.add_argument("--league-seed-checkpoint", type=Path, default=None, help="Сильный чекпоинт-спарринг (например policy_v3_1_best.pt), добавляемый в PFSP-лигу со старта")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)

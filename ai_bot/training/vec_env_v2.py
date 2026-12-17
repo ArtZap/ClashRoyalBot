@@ -43,6 +43,50 @@ def _tower_hp_sum(towers) -> tuple[float, float, int, int]:
     return ally_hp, enemy_hp, ally_c, enemy_c
 
 
+def _board_elixir_potential(can) -> float:
+    """Потенциальная функция Φ(s) для potential-based shaping (выгодные размены спеллами и защита)."""
+    from ai_bot.policy.base import NON_UNIT_CLASSES, get_card_cost
+    from ai_bot.state.card_db import canon, load_db
+
+    db = load_db()
+    ally_val = 0.0
+    enemy_val = 0.0
+    for u in can.units:
+        slug = canon(u.name)
+        if not slug or slug in NON_UNIT_CLASSES:
+            continue
+        info = db.get(slug)
+        cost = float(info.cost) if info is not None else float(get_card_cost(slug, default_cost=3))
+        cnt = max(1, int(info.count)) if info is not None else 1
+        unit_val = (cost / cnt) * max(0.0, min(1.0, float(u.hp_ratio)))
+        if u.team == "ally":
+            ally_val += unit_val
+        else:
+            enemy_val += unit_val
+    elx_diff = float(can.ally_elixir) - float(can.opponent.elixir)
+    return 0.008 * (elx_diff + (ally_val - enemy_val))
+
+
+# Культовые мета-колоды Clash Royale (в канонических слагах; фильтруются по доступным картам движка)
+META_DECK_SLUGS: tuple[tuple[str, ...], ...] = (
+    ("hog-rider", "musketeer", "ice-golem", "cannon", "skeletons", "ice-spirit", "fireball", "the-log"),
+    ("hog-rider", "valkyrie", "mega-minion", "cannon", "skeletons", "archers", "fireball", "zap"),
+    ("goblin-barrel", "princess", "knight", "goblin-gang", "inferno-tower", "ice-spirit", "rocket", "the-log"),
+    ("giant", "prince", "dark-prince", "mega-minion", "electro-wizard", "miner", "fireball", "zap"),
+    ("pekka", "battle-ram", "bandit", "royal-ghost", "electro-wizard", "magic-archer", "poison", "zap"),
+    ("golem", "night-witch", "baby-dragon", "lumberjack", "mega-minion", "tornado", "lightning", "barbarian-barrel"),
+    ("lava-hound", "balloon", "mega-minion", "skeleton-dragons", "guards", "tombstone", "fireball", "zap"),
+    ("royal-giant", "fisherman", "hunter", "mother-witch", "skeletons", "electro-spirit", "fireball", "the-log"),
+    ("x-bow", "tesla", "archers", "knight", "skeletons", "electro-spirit", "fireball", "the-log"),
+    ("mortar", "miner", "musketeer", "valkyrie", "bats", "goblin-gang", "fireball", "the-log"),
+    ("graveyard", "baby-dragon", "ice-wizard", "knight", "tombstone", "tornado", "poison", "barbarian-barrel"),
+    ("royal-hogs", "archer-queen", "cannon", "ice-spirit", "skeletons", "royal-delivery", "earthquake", "the-log"),
+    ("balloon", "lumberjack", "bowler", "inferno-dragon", "baby-dragon", "freeze", "tornado", "barbarian-barrel"),
+    ("mega-knight", "wall-breakers", "miner", "archer-queen", "bats", "goblin-gang", "arrows", "zap"),
+    ("goblin-giant", "sparky", "dark-prince", "mini-pekka", "mega-minion", "electro-wizard", "rage", "zap"),
+)
+
+
 def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: float):
     """Создаёт мутатор колод с усиленной долей siege и cycle (слабых архетипов)."""
     import ai_bot.training.selfplay as _sp
@@ -74,10 +118,22 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
         d for d in sample_decks(pool_names, 100, seed=7002, archetype_filter="cycle")
         if frozenset(d) not in holdout_decks and _deck_legal_champs(d)
     ]
+    # Подмешиваем классические мета-колоды Clash Royale (учим настоящим синергиям, не трогая holdout)
+    from ai_bot.state.card_db import canon as _canon
+
+    slug_to_eng = {_canon(n): n for n in valid_names}
+    meta_decks: list[tuple[str, ...]] = []
+    for m_slugs in META_DECK_SLUGS:
+        if all(s in slug_to_eng for s in m_slugs):
+            d_eng = tuple(slug_to_eng[s] for s in m_slugs)
+            if len(set(d_eng)) == 8 and frozenset(d_eng) not in holdout_decks and _deck_legal_champs(d_eng):
+                meta_decks.append(d_eng)
     if hasattr(mut, "pool"):
         filtered = [d for d in mut.pool if _deck_legal_champs(d)]
         filtered.extend(extra_siege)
         filtered.extend(extra_cycle)
+        # Повторяем мета-колоды 6x, чтобы они составляли ~15-20% обучающего пула рядом с any_decks
+        filtered.extend(meta_decks * 6)
         primary = mut.deck if _deck_legal_champs(mut.deck) else filtered[0]
         return royalegym.DeckCurriculumStateMutator(
             deck=primary,
@@ -214,6 +270,7 @@ def _worker_loop(
     enable_forms: bool = False,
     level_spread: int = 0,
     reward_mode: str = "balanced",
+    dr_strong: bool = False,
 ) -> None:
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
@@ -249,6 +306,7 @@ def _worker_loop(
     prev_enemy_hp = 3.0
     prev_ally_c = 0
     prev_enemy_c = 0
+    prev_phi = 0.0
     opp_trackers = (SimOpponentDeckTracker(), SimOpponentDeckTracker())
 
     def _pick_opponent() -> str:
@@ -278,8 +336,8 @@ def _worker_loop(
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
-            pos_noise_std=0.15 if dr else 0.0,
-            unit_drop_prob=0.02 if dr else 0.0,
+            pos_noise_std=(0.35 if dr_strong else 0.15) if dr else 0.0,
+            unit_drop_prob=(0.08 if dr_strong else 0.02) if dr else 0.0,
         )
         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_mask)
         obs["slot_mask"] = sm
@@ -287,7 +345,7 @@ def _worker_loop(
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
-        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
+        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi
         cur_opp_kind = _pick_opponent()
         opp_trackers[0].reset()
         opp_trackers[1].reset()
@@ -299,6 +357,7 @@ def _worker_loop(
                 continue
         obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
         prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
+        prev_phi = _board_elixir_potential(can_blue)
         obs_red = None
         if cur_opp_kind == "selfplay":
             obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
@@ -351,18 +410,21 @@ def _worker_loop(
                 dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                 dc_ally = max(0, ally_c - prev_ally_c)
                 dc_enemy = max(0, enemy_c - prev_enemy_c)
+                cur_phi = _board_elixir_potential(can_blue)
                 if reward_mode == "win":
                     reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                     win_bonus = 1.0
                     leak_pen = 0.001
                 else:
-                    # Сбалансированный shaping: чёткий тактический сигнал на 365-шаговом матче + сильный бонус за победу
-                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
+                    # Сбалансированный shaping + potential-based trade shaping (даёт мгновенный сигнал для спеллов и защиты)
+                    trade_delta = float(np.clip(cur_phi - prev_phi, -0.15, 0.15)) if not done else 0.0
+                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy) + trade_delta
                     win_bonus = 1.5
                     leak_pen = 0.002
                 if can_blue.ally_elixir >= 9.95:
                     reward -= leak_pen
                 prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
+                prev_phi = cur_phi
 
                 ep_info: dict[str, Any] = {}
                 if done:
@@ -410,10 +472,11 @@ class SubprocClashVecEnv:
         enable_forms: bool = False,
         level_spread: int = 0,
         reward_mode: str = "balanced",
+        dr_strong: bool = False,
     ) -> None:
         self.num_envs = num_envs
         self._init_probs = dict(opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
-        self._worker_cfg = (seed, domain_randomization, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode)
+        self._worker_cfg = (seed, domain_randomization, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode, dr_strong)
         self._respawn_count = 0
         self._ctx = mp.get_context("spawn")
         self._conns: list[Connection] = []
@@ -424,11 +487,11 @@ class SubprocClashVecEnv:
             self._procs.append(p)
 
     def _spawn_worker(self, worker_id: int, seed_override: int) -> tuple[Connection, mp.Process]:
-        _, dr, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode = self._worker_cfg
+        _, dr, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode, dr_strong = self._worker_cfg
         parent_c, child_c = self._ctx.Pipe()
         p = self._ctx.Process(
             target=_worker_loop,
-            args=(child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob, dict(self._init_probs), enable_forms, level_spread, reward_mode),
+            args=(child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob, dict(self._init_probs), enable_forms, level_spread, reward_mode, dr_strong),
             daemon=True,
         )
         p.start()
