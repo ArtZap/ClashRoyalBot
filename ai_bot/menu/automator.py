@@ -161,6 +161,9 @@ class MenuAutomator:
         # Вариант 3: кнопка 'OK' в самом низу (экран Пути славы / Коллекции)
         if _blue_ratio(_crop_norm(frame, 0.38, 0.93, 0.62, 0.99)) > 0.35:
             return (0.50, 0.96)
+        # Вариант 4: вытянутый экран телефона (9:20) — кнопка 'OK' после боя чуть выше
+        if _blue_ratio(_crop_norm(frame, 0.36, 0.80, 0.64, 0.86)) > 0.35:
+            return (0.50, 0.83)
         return None
 
     def is_post_battle_ok(self, frame: np.ndarray) -> bool:

@@ -23,6 +23,8 @@ ACTION_MOVE = 2
 
 SERVER_JAR = Path(__file__).resolve().parent / "assets" / "scrcpy-server-v1.24.jar"
 REMOTE_JAR = "/data/local/tmp/scrcpy-server-v1.24.jar"
+SERVER_JAR_V5 = Path(__file__).resolve().parent / "assets" / "scrcpy-server-v5.1.jar"
+REMOTE_JAR_V5 = "/data/local/tmp/scrcpy-server-v5.1.jar"
 
 
 class TabletBridge:
@@ -64,6 +66,7 @@ class TabletBridge:
         self._control_socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._alive = False
+        self._proto_v2 = False  # True для scrcpy-server >= 2.0 (Android 13..17)
 
     @staticmethod
     def _connect_device(serial: str | None) -> AdbDevice:
@@ -78,31 +81,66 @@ class TabletBridge:
         raise RuntimeError(f"Устройство {serial} не найдено среди {[d.serial for d in devices]}.")
 
     def _deploy_and_connect(self, timeout_sec: float = 5.0) -> None:
-        if not SERVER_JAR.exists():
-            raise FileNotFoundError(f"Не найден {SERVER_JAR}")
+        sdk = 0
+        try:
+            sdk = int(self.device.shell("getprop ro.build.version.sdk").strip())
+        except Exception:
+            sdk = 0
 
-        self.device.sync.push(str(SERVER_JAR), REMOTE_JAR)
-        cmd = " ".join(
-            [
-                f"CLASSPATH={REMOTE_JAR}",
-                "app_process",
-                "/",
-                "com.genymobile.scrcpy.Server",
-                "1.24",
-                "log_level=info",
-                f"bit_rate={self.bitrate}",
-                f"max_size={self.max_size}",
-                f"max_fps={self.max_fps}",
-                "lock_video_orientation=-1",
-                "tunnel_forward=true",
-                "control=true",
-                "display_id=0",
-                "show_touches=false",
-                f"stay_awake={str(self.stay_awake).lower()}",
-                "clipboard_autosync=false",
-                "send_frame_meta=false",
-            ]
-        )
+        use_v5 = sdk >= 33 and SERVER_JAR_V5.exists()
+        self._proto_v2 = use_v5
+        local_jar = SERVER_JAR_V5 if use_v5 else SERVER_JAR
+        remote_jar = REMOTE_JAR_V5 if use_v5 else REMOTE_JAR
+        if not local_jar.exists():
+            raise FileNotFoundError(f"Не найден {local_jar}")
+
+        self.device.sync.push(str(local_jar), remote_jar)
+        if use_v5:
+            cmd = " ".join(
+                [
+                    f"CLASSPATH={remote_jar}",
+                    "app_process",
+                    "/",
+                    "com.genymobile.scrcpy.Server",
+                    "5.1",
+                    "log_level=info",
+                    "video=true",
+                    "audio=false",
+                    "control=true",
+                    "tunnel_forward=true",
+                    f"max_size={self.max_size}",
+                    f"max_fps={self.max_fps}",
+                    f"video_bit_rate={self.bitrate}",
+                    "send_frame_meta=false",
+                    "send_device_meta=true",
+                    "send_dummy_byte=true",
+                    "clipboard_autosync=false",
+                    f"stay_awake={str(self.stay_awake).lower()}",
+                    "cleanup=false",
+                ]
+            )
+        else:
+            cmd = " ".join(
+                [
+                    f"CLASSPATH={remote_jar}",
+                    "app_process",
+                    "/",
+                    "com.genymobile.scrcpy.Server",
+                    "1.24",
+                    "log_level=info",
+                    f"bit_rate={self.bitrate}",
+                    f"max_size={self.max_size}",
+                    f"max_fps={self.max_fps}",
+                    "lock_video_orientation=-1",
+                    "tunnel_forward=true",
+                    "control=true",
+                    "display_id=0",
+                    "show_touches=false",
+                    f"stay_awake={str(self.stay_awake).lower()}",
+                    "clipboard_autosync=false",
+                    "send_frame_meta=false",
+                ]
+            )
         self._server_stream = self.device.shell(cmd, stream=True)
         # Ждём инициализацию сервера
         deadline = time.perf_counter() + timeout_sec
@@ -114,7 +152,7 @@ class TabletBridge:
             except AdbError:
                 time.sleep(0.1)
         if video_sock is None:
-            raise ConnectionError("Не удалось подключиться к scrcpy-server на планшете.")
+            raise ConnectionError("Не удалось подключиться к scrcpy-server на устройстве.")
 
         self._video_socket = video_sock
         dummy = self._recv_exact(self._video_socket, 1)
@@ -123,8 +161,13 @@ class TabletBridge:
 
         self._control_socket = self.device.create_connection(Network.LOCAL_ABSTRACT, "scrcpy")
         self._device_name = self._recv_exact(self._video_socket, 64).decode("utf-8", errors="ignore").rstrip("\x00")
-        w, h = struct.unpack(">HH", self._recv_exact(self._video_socket, 4))
-        self._resolution = (w, h)
+        if use_v5:
+            # В scrcpy 2.x/5.x после имени приходят 12 байт метаданных кодека (разрешение уточнится из 1-го кадра)
+            _codec_meta = self._recv_exact(self._video_socket, 12)
+            self._resolution = (0, 0)
+        else:
+            w, h = struct.unpack(">HH", self._recv_exact(self._video_socket, 4))
+            self._resolution = (w, h)
         self._video_socket.settimeout(0.2)
 
     @staticmethod
@@ -235,18 +278,35 @@ class TabletBridge:
         x = max(0, min(w - 1, int(x)))
         y = max(0, min(h - 1, int(y)))
         # touch_id=-2 (POINTER_ID_GENERIC_FINGER), buttons=0 (палец, без залипания кнопки мыши)
-        payload = struct.pack(
-            ">BBqiiHHHi",
-            TYPE_INJECT_TOUCH_EVENT,
-            action,
-            touch_id,
-            x,
-            y,
-            w,
-            h,
-            0xFFFF if action != ACTION_UP else 0,
-            0,
-        )
+        pressure = 0xFFFF if action != ACTION_UP else 0
+        if self._proto_v2:
+            # scrcpy >= 2.0: добавлено поле action_button (uint32) перед buttons (uint32) -> 32 байта
+            payload = struct.pack(
+                ">BBqiiHHHII",
+                TYPE_INJECT_TOUCH_EVENT,
+                action,
+                touch_id,
+                x,
+                y,
+                w,
+                h,
+                pressure,
+                0,
+                0,
+            )
+        else:
+            payload = struct.pack(
+                ">BBqiiHHHi",
+                TYPE_INJECT_TOUCH_EVENT,
+                action,
+                touch_id,
+                x,
+                y,
+                w,
+                h,
+                pressure,
+                0,
+            )
         with self._control_lock:
             self._control_socket.sendall(payload)
 

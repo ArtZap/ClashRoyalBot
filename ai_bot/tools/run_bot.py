@@ -131,6 +131,8 @@ def main() -> None:
                         help="Сузить распознавание руки до 8 карт current_deck из configs/collection.json (при смене колоды — авто-откат)")
     parser.add_argument("--sync-profile", choices=["on", "off"], default="on",
                         help="Автоматически синхронизировать открытые карты и колоду при старте из профиля")
+    parser.add_argument("--player-tag", default=None,
+                        help="Тег игрока для отдельного collection_<TAG>.json (например 9R2YQ88UY для основы, не трогая твинка)")
     parser.add_argument("--verify-plays", choices=["on", "off"], default="on",
                         help="Проверять по эликсиру, что розыгрыш прошёл; безопасный однократный повтор тапа")
     parser.add_argument("--dump-anomalies", choices=["on", "off"], default="on",
@@ -166,9 +168,15 @@ def main() -> None:
         return canon(name) or name.lower()
 
     hand_rec = HandRecognizer(args.templates, normalize=_slug)
-    collection_path = ROOT / "ai_bot" / "configs" / "collection.json"
+    if args.player_tag:
+        clean_tag = args.player_tag.strip().lstrip("#").upper()
+        collection_path = ROOT / "ai_bot" / "configs" / f"collection_{clean_tag}.json"
+        sync_tag = clean_tag
+    else:
+        collection_path = ROOT / "ai_bot" / "configs" / "collection.json"
+        sync_tag = "VCQ9UJG2V"
     if args.sync_profile == "on":
-        deck_cards, unlocked_cards = sync_collection_on_startup(collection_path)
+        deck_cards, unlocked_cards = sync_collection_on_startup(collection_path, default_tag=sync_tag)
     else:
         _cfg = load_collection(collection_path)
         deck_cards = [str(c) for c in _cfg.get("current_deck", [])]

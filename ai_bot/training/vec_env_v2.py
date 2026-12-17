@@ -357,7 +357,6 @@ def _worker_loop(
                 continue
         obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
         prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
-        prev_phi = _board_elixir_potential(can_blue)
         obs_red = None
         if cur_opp_kind == "selfplay":
             obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
@@ -410,21 +409,18 @@ def _worker_loop(
                 dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                 dc_ally = max(0, ally_c - prev_ally_c)
                 dc_enemy = max(0, enemy_c - prev_enemy_c)
-                cur_phi = _board_elixir_potential(can_blue)
                 if reward_mode == "win":
                     reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                     win_bonus = 1.0
                     leak_pen = 0.001
                 else:
-                    # Сбалансированный shaping + potential-based trade shaping (даёт мгновенный сигнал для спеллов и защиты)
-                    trade_delta = float(np.clip(cur_phi - prev_phi, -0.15, 0.15)) if not done else 0.0
-                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy) + trade_delta
+                    # Чистый сбалансированный shaping (проверено в v3_2_polish, без шумного trade_delta)
+                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
                     win_bonus = 1.5
                     leak_pen = 0.002
                 if can_blue.ally_elixir >= 9.95:
                     reward -= leak_pen
                 prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
-                prev_phi = cur_phi
 
                 ep_info: dict[str, Any] = {}
                 if done:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,9 +20,31 @@ ROOT = Path(__file__).resolve().parents[2]
 VENV_PYTHON = ROOT / "ai_bot" / ".venv" / "bin" / "python"
 RUN_BOT_PY = ROOT / "ai_bot" / "tools" / "run_bot.py"
 MODELS_DIR = ROOT / "ai_bot" / "models"
-PRESET_PATH = ROOT / "ai_bot" / "configs" / "launcher_preset.json"
+CONFIGS_DIR = ROOT / "ai_bot" / "configs"
+PRESET_PATH = CONFIGS_DIR / "launcher_preset.json"
+USB_VPN_SH = ROOT / "start_usb_vpn.sh"
+
+ACCOUNTS: list[tuple[str, str]] = [
+    ("#9R2YQ88UY", "Основа (#9R2YQ88UY)"),
+    ("#VCQ9UJG2V", "Твинк (#VCQ9UJG2V)"),
+]
+
+CALIBRATION_LABELS: dict[str, str] = {
+    "poco_calibration.json": "POCO F4 GT (poco_calibration.json)",
+    "phone_calibration.json": "Samsung S25 (phone_calibration.json)",
+    "tablet_calibration.json": "Huawei MatePad (tablet_calibration.json)",
+}
+
+_DEFAULT_CALIB = (
+    CONFIGS_DIR / "poco_calibration.json"
+    if (CONFIGS_DIR / "poco_calibration.json").exists()
+    else CONFIGS_DIR / "tablet_calibration.json"
+)
 
 DEFAULTS: dict = {
+    "player_tag": "#9R2YQ88UY",
+    "calibration": str(_DEFAULT_CALIB),
+    "usb_vpn": True,
     "policy": "neural",
     "checkpoint": str(MODELS_DIR / "policy_v3_1_best.pt"),
     "temperature": 0.40,
@@ -52,30 +75,30 @@ window {
 .section-frame {
     background-color: #1e232d;
     border: 1px solid #2e3646;
-    border-radius: 10px;
-    padding: 10px 14px;
+    border-radius: 9px;
+    padding: 7px 11px;
 }
 .section-title {
     font-weight: bold;
-    font-size: 13px;
+    font-size: 12px;
     color: #8ab4f8;
 }
 .header-title {
     font-weight: bold;
-    font-size: 18px;
+    font-size: 16px;
     color: #ffffff;
 }
 .header-sub {
-    font-size: 12px;
+    font-size: 11px;
     color: #9aa4b2;
 }
 .cmd-preview {
     background-color: #101318;
     border: 1px solid #2a3140;
     border-radius: 6px;
-    padding: 6px 8px;
+    padding: 5px 8px;
     font-family: monospace;
-    font-size: 11px;
+    font-size: 10px;
     color: #a8d8a8;
 }
 button.launch-btn {
@@ -132,6 +155,7 @@ def build_command(cfg: dict) -> list[str]:
         str(RUN_BOT_PY),
         "--policy", str(cfg["policy"]),
         "--checkpoint", str(cfg["checkpoint"]),
+        "--calibration", str(cfg["calibration"]),
         "--temperature", f"{float(cfg['temperature']):.2f}",
         "--tile-temp", f"{float(cfg['tile_temp']):.2f}",
         "--cooldown", f"{float(cfg['cooldown']):.2f}",
@@ -147,6 +171,11 @@ def build_command(cfg: dict) -> list[str]:
         "--ui-fps", str(int(cfg["ui_fps"])),
         "--imgsz", str(int(cfg["imgsz"])),
     ]
+    tag = str(cfg.get("player_tag") or "").strip()
+    if tag:
+        if not tag.startswith("#"):
+            tag = "#" + tag
+        cmd.extend(["--player-tag", tag])
     if cfg["record"]:
         cmd.append("--record")
     if cfg["auto_menu"]:
@@ -161,9 +190,9 @@ def build_command(cfg: dict) -> list[str]:
 class BotLauncherWindow(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title="Clash Royale AI — Лаунчер")
-        self.set_default_size(640, 620)
+        self.set_default_size(680, 680)
         self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_border_width(14)
+        self.set_border_width(10)
 
         settings = Gtk.Settings.get_default()
         if settings is not None:
@@ -176,10 +205,12 @@ class BotLauncherWindow(Gtk.Window):
         )
 
         self.launch_cmd: list[str] | None = None
+        self.launch_usb_vpn: bool = False
         self.cfg = _load_preset()
         self._widgets: dict[str, Gtk.Widget] = {}
+        self._syncing_account = False
 
-        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add(root_box)
 
         # Заголовок
@@ -192,9 +223,52 @@ class BotLauncherWindow(Gtk.Window):
         hdr.pack_start(lbl_sub, False, False, 0)
         root_box.pack_start(hdr, False, False, 0)
 
+        # Прокручиваемая область настроек, чтобы нижняя кнопка «Запустить бота» никогда не уезжала
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scroll.add(content_box)
+        root_box.pack_start(scroll, True, True, 0)
+
+        # 0. Секция «Аккаунт и устройство»
+        sec0, grid0 = self._make_section("Аккаунт и устройство")
+        content_box.pack_start(sec0, False, False, 0)
+
+        acc_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        acc_combo = Gtk.ComboBoxText()
+        for tag, label in ACCOUNTS:
+            acc_combo.append(tag, label)
+        acc_combo.append("custom", "Другой тег...")
+        acc_combo.connect("changed", self._on_account_combo_changed)
+        self._acc_combo = acc_combo
+
+        tag_entry = Gtk.Entry()
+        tag_entry.set_width_chars(12)
+        tag_entry.set_placeholder_text("#TAG")
+        tag_entry.connect("changed", self._on_tag_entry_changed)
+        self._widgets["player_tag"] = tag_entry
+
+        acc_box.pack_start(acc_combo, True, True, 0)
+        acc_box.pack_start(tag_entry, False, False, 0)
+        self._place_row(grid0, 0, "Аккаунт (--player-tag):", acc_box)
+
+        calib_files = sorted(str(p) for p in CONFIGS_DIR.glob("*calibration*.json")) if CONFIGS_DIR.exists() else []
+        if self.cfg["calibration"] not in calib_files:
+            calib_files.insert(0, self.cfg["calibration"])
+        calib_combo = Gtk.ComboBoxText()
+        for p in calib_files:
+            fname = Path(p).name
+            calib_combo.append(p, CALIBRATION_LABELS.get(fname, fname))
+        calib_combo.connect("changed", lambda _: self._update_preview())
+        self._widgets["calibration"] = calib_combo
+        self._place_row(grid0, 1, "Устройство / калибровка:", calib_combo)
+
+        self._add_switch(grid0, 2, "Запустить USB-VPN (gnirehtet)", "usb_vpn")
+
         # 1. Секция «Модель и политика»
         sec1, grid1 = self._make_section("Модель и политика")
-        root_box.pack_start(sec1, False, False, 0)
+        content_box.pack_start(sec1, False, False, 0)
 
         self._add_combo(grid1, 0, "Политика (--policy):", "policy", ["neural", "universal", "tactical", "rule"])
 
@@ -222,8 +296,8 @@ class BotLauncherWindow(Gtk.Window):
         self._add_combo(grid1, 5, "Режим клика:", "play_mode", ["tap", "drag"])
 
         # 2. Две колонки: «Режим и нагрузка» + «Зрение и трекеры»
-        cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        root_box.pack_start(cols, False, False, 0)
+        cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        content_box.pack_start(cols, False, False, 0)
 
         sec2, grid2 = self._make_section("Режим и нагрузка")
         cols.pack_start(sec2, True, True, 0)
@@ -250,7 +324,7 @@ class BotLauncherWindow(Gtk.Window):
         self._preview_lbl.set_line_wrap(True)
         self._preview_lbl.set_selectable(True)
         self._preview_lbl.get_style_context().add_class("cmd-preview")
-        root_box.pack_start(self._preview_lbl, False, False, 0)
+        content_box.pack_start(self._preview_lbl, False, False, 0)
 
         # Нижние кнопки
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -276,11 +350,11 @@ class BotLauncherWindow(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
 
     def _make_section(self, title: str) -> tuple[Gtk.Box, Gtk.Grid]:
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         outer.get_style_context().add_class("section-frame")
         lbl = Gtk.Label(label=title, xalign=0.0)
         lbl.get_style_context().add_class("section-title")
-        grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        grid = Gtk.Grid(column_spacing=8, row_spacing=4)
         outer.pack_start(lbl, False, False, 0)
         outer.pack_start(grid, False, False, 0)
         return outer, grid
@@ -324,6 +398,30 @@ class BotLauncherWindow(Gtk.Window):
         self._widgets[key] = cb
         self._place_row(grid, row, text, cb)
 
+    def _on_account_combo_changed(self, cb: Gtk.ComboBoxText) -> None:
+        if self._syncing_account:
+            return
+        aid = cb.get_active_id()
+        if aid and aid != "custom":
+            self._syncing_account = True
+            entry = self._widgets["player_tag"]
+            assert isinstance(entry, Gtk.Entry)
+            entry.set_text(aid)
+            self._syncing_account = False
+        self._update_preview()
+
+    def _on_tag_entry_changed(self, entry: Gtk.Entry) -> None:
+        if self._syncing_account:
+            return
+        txt = entry.get_text().strip().upper()
+        if txt and not txt.startswith("#"):
+            txt = "#" + txt
+        known = {t for t, _ in ACCOUNTS}
+        self._syncing_account = True
+        self._acc_combo.set_active_id(txt if txt in known else "custom")
+        self._syncing_account = False
+        self._update_preview()
+
     def _apply_cfg_to_widgets(self, cfg: dict) -> None:
         for key, w in self._widgets.items():
             val = cfg[key]
@@ -333,6 +431,8 @@ class BotLauncherWindow(Gtk.Window):
                 w.set_value(float(val))
             elif isinstance(w, Gtk.ComboBoxText):
                 w.set_active_id(str(val))
+            elif isinstance(w, Gtk.Entry):
+                w.set_text(str(val or ""))
 
     def _read_cfg(self) -> dict:
         out = dict(DEFAULTS)
@@ -345,6 +445,8 @@ class BotLauncherWindow(Gtk.Window):
                 aid = w.get_active_id()
                 if aid is not None:
                     out[key] = int(aid) if key == "imgsz" else aid
+            elif isinstance(w, Gtk.Entry):
+                out[key] = w.get_text().strip()
         return out
 
     def _update_preview(self) -> None:
@@ -382,6 +484,7 @@ class BotLauncherWindow(Gtk.Window):
         cfg = self._read_cfg()
         _save_preset(cfg)
         self.launch_cmd = build_command(cfg)
+        self.launch_usb_vpn = bool(cfg.get("usb_vpn", False))
         self.destroy()
 
 
@@ -390,6 +493,9 @@ def main() -> None:
     win.show_all()
     Gtk.main()
     if win.launch_cmd:
+        if win.launch_usb_vpn and USB_VPN_SH.exists():
+            print("[LAUNCHER] Поднимаю USB-VPN (gnirehtet)...")
+            subprocess.run(["bash", str(USB_VPN_SH)], check=False)
         print("[LAUNCHER] Запуск:", " ".join(shlex.quote(x) for x in win.launch_cmd))
         os.execv(win.launch_cmd[0], win.launch_cmd)
 

@@ -78,8 +78,16 @@ class HandRecognizer:
         self, frame: np.ndarray, cal: TabletCalibration, slot: int, y_offset: float = 0.0,
     ) -> np.ndarray:
         h, w = frame.shape[:2]
-        half_w = int(round(w * 0.068))
-        half_h = int(round(h * 0.048))
+        # Вычисляем размер карты из реального шага между слотами в калибровке (работает и на планшете 3:5, и на телефоне 9:20!)
+        if len(cal.card_slots) >= 2:
+            x0, _ = cal.slot_to_pixels(0, w, h)
+            x1, _ = cal.slot_to_pixels(len(cal.card_slots) - 1, w, h)
+            step_x = abs(x1 - x0) / max(1, len(cal.card_slots) - 1)
+            half_w = max(12, int(round(step_x * 0.42)))
+            half_h = max(14, int(round(half_w * 1.18)))
+        else:
+            half_w = int(round(w * 0.068))
+            half_h = int(round(h * 0.048))
         cx, cy = cal.slot_to_pixels(slot, w, h)
         cy += round(h * y_offset)
         x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
