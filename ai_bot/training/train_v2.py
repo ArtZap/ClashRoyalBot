@@ -55,6 +55,7 @@ from ai_bot.training.selfplay import (  # noqa: E402
 from ai_bot.training.vec_env_v2 import (  # noqa: E402
     HERO_CAPABLE_NAMES,
     SimOpponentDeckTracker,
+    SimVelocityTracker,
     SubprocClashVecEnv,
     _FormsAndLevelsMutator,
 )
@@ -684,6 +685,7 @@ def evaluate_holdout_v2(
         for cand_team in (0, 1):
             raw_obs, _ = par.reset(seed=seed_base + ep)
             opp_tr = SimOpponentDeckTracker()
+            vel_tr = SimVelocityTracker()
             own_deck = [id_to_name[cid] for cid in eng.state().players[cand_team].deck]
             arch_label = deck_archetype([card_info(n) for n in own_deck]) if own_deck else "other"
             done = False
@@ -698,6 +700,7 @@ def evaluate_holdout_v2(
                         kh, sc = opp_tr.update(list(st.players[1 - t_idx].hand[:4]), id_to_name)
                         can.opponent.known_hand = kh
                         can.opponent.seen_cards = sc
+                        vel_tr.apply(st, can, t_idx)
                         obs = encode_state_v2(can)
                         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], mask)
                         obs["slot_mask"] = sm

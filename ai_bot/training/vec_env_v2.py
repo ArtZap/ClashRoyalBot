@@ -84,6 +84,12 @@ META_DECK_SLUGS: tuple[tuple[str, ...], ...] = (
     ("balloon", "lumberjack", "bowler", "inferno-dragon", "baby-dragon", "freeze", "tornado", "barbarian-barrel"),
     ("mega-knight", "wall-breakers", "miner", "archer-queen", "bats", "goblin-gang", "arrows", "zap"),
     ("goblin-giant", "sparky", "dark-prince", "mini-pekka", "mega-minion", "electro-wizard", "rage", "zap"),
+    # Дополнительные cycle-колоды (усиливаем самый сложный архетип — микро-кайтинг и дешёвый цикл)
+    ("miner", "poison", "knight", "tesla", "wall-breakers", "skeletons", "ice-spirit", "the-log"),
+    ("hog-rider", "firecracker", "mighty-miner", "cannon", "earthquake", "skeletons", "ice-spirit", "the-log"),
+    ("goblin-barrel", "dart-goblin", "knight", "goblin-gang", "cannon", "ice-spirit", "fireball", "the-log"),
+    ("balloon", "miner", "musketeer", "bomb-tower", "ice-golem", "skeletons", "barbarian-barrel", "giant-snowball"),
+    ("mortar", "hog-rider", "knight", "archers", "skeletons", "ice-spirit", "fireball", "the-log"),
 )
 
 
@@ -115,7 +121,7 @@ def _build_balanced_mutator(engine, deck_mode: str, any_decks: int, twink_prob: 
         if frozenset(d) not in holdout_decks and _deck_legal_champs(d)
     ]
     extra_cycle = [
-        d for d in sample_decks(pool_names, 100, seed=7002, archetype_filter="cycle")
+        d for d in sample_decks(pool_names, 220, seed=7002, archetype_filter="cycle")
         if frozenset(d) not in holdout_decks and _deck_legal_champs(d)
     ]
     # Подмешиваем классические мета-колоды Clash Royale (учим настоящим синергиям, не трогая holdout)
@@ -226,6 +232,35 @@ class _FormsAndLevelsMutator:
         )
 
 
+class SimVelocityTracker:
+    """Вычисляет точные скорости (vx, vy) в тайлах/сек для юнитов RoyaleSim по их uid."""
+
+    def __init__(self) -> None:
+        self._prev: dict[int, tuple[float, float, float]] = {}  # uid -> (tx, ty, ts)
+
+    def reset(self) -> None:
+        self._prev.clear()
+
+    def apply(self, st, can, team: int) -> None:
+        ts = float(can.timestamp)
+        # Живые не-башенные сущности в st.entities идут ровно в том же порядке, что и can.units
+        raw_entities = [e for e in st.entities if e.kind not in (2, 3) and e.hp > 0]
+        cur: dict[int, tuple[float, float, float]] = {}
+        for e, u in zip(raw_entities, can.units):
+            uid = int(getattr(e, "uid", -1))
+            if uid < 0:
+                continue
+            prev = self._prev.get(uid)
+            if prev is not None:
+                px, py, pts = prev
+                dt = ts - pts
+                if dt >= 0.05:
+                    u.vx = float(np.clip((u.x - px) / dt, -8.0, 8.0))
+                    u.vy = float(np.clip((u.y - py) / dt, -8.0, 8.0))
+            cur[uid] = (u.x, u.y, ts)
+        self._prev = cur
+
+
 class SimOpponentDeckTracker:
     """Честный трекер колоды соперника в симуляторе (FIFO-цикл, 1 в 1 с tracker.py на планшете)."""
 
@@ -308,6 +343,7 @@ def _worker_loop(
     prev_enemy_c = 0
     prev_phi = 0.0
     opp_trackers = (SimOpponentDeckTracker(), SimOpponentDeckTracker())
+    vel_trackers = (SimVelocityTracker(), SimVelocityTracker())
 
     def _pick_opponent() -> str:
         nonlocal cur_basic_opp
@@ -333,6 +369,7 @@ def _worker_loop(
         known_h, seen_c = opp_trackers[team].update(list(st.players[1 - team].hand[:4]), id_to_name)
         can.opponent.known_hand = known_h
         can.opponent.seen_cards = seen_c
+        vel_trackers[team].apply(st, can, team)
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
@@ -349,6 +386,8 @@ def _worker_loop(
         cur_opp_kind = _pick_opponent()
         opp_trackers[0].reset()
         opp_trackers[1].reset()
+        vel_trackers[0].reset()
+        vel_trackers[1].reset()
         for _attempt in range(16):
             try:
                 last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))

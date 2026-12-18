@@ -212,6 +212,7 @@ class OpponentTracker:
         self._pending_miss: dict[str, int] = {}
         self._seen_order: list[str] = []
         self._cycle: deque[str] = deque(maxlen=8)
+        self._prev_unit_pos: list[tuple[str, str, float, float]] = []
 
     def reset(self, initial_elixir: float = 5.0) -> None:
         self.elixir = initial_elixir
@@ -223,6 +224,7 @@ class OpponentTracker:
         self._cycle.clear()
         self._copies.clear()
         self._extra_hits.clear()
+        self._prev_unit_pos.clear()
         self.events.clear()
 
     def _register_play(self, card: str, ts: float) -> None:
@@ -256,6 +258,33 @@ class OpponentTracker:
             dt = min(frame_dt, 10.0)  # медленный цикл не должен терять регенерацию
             self.elixir = min(10.0, self.elixir + dt * BASE_ELIXIR_PER_SEC * elixir_rate)
         self._last_ts = timestamp
+
+        # Оцениваем скорости (vx, vy) всех юнитов по ближайшему совпадению с прошлым кадром (1 в 1 с SimVelocityTracker)
+        if 0.05 <= frame_dt <= 2.5 and self._prev_unit_pos:
+            max_d2 = (min(4.5, 1.5 + 3.0 * frame_dt)) ** 2
+            used = [False] * len(self._prev_unit_pos)
+            for u in units:
+                if "tower" in u.name.lower() or getattr(u, "is_ghost", False):
+                    continue
+                best_j = -1
+                best_d2 = max_d2
+                for j, (pt, pn, px, py) in enumerate(self._prev_unit_pos):
+                    if used[j] or pt != u.team or pn != u.name:
+                        continue
+                    d2 = (u.x - px) ** 2 + (u.y - py) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_j = j
+                if best_j >= 0:
+                    used[best_j] = True
+                    _, _, px, py = self._prev_unit_pos[best_j]
+                    u.vx = max(-8.0, min(8.0, (u.x - px) / frame_dt))
+                    u.vy = max(-8.0, min(8.0, (u.y - py) / frame_dt))
+        self._prev_unit_pos = [
+            (u.team, u.name, u.x, u.y)
+            for u in units
+            if "tower" not in u.name.lower() and not getattr(u, "is_ghost", False)
+        ]
 
         # Определяем, какие спавнеры врага сейчас активны (или были на поле последние 10 сек)
         suppressed_tokens: set[str] = set()
