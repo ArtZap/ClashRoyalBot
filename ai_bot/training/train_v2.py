@@ -812,16 +812,29 @@ def run_ppo(
     )
 
     # PFSP Self-play лига прошлых чекпоинтов: каждый слот = [state_dict, wins, games, label]
-    league: deque[list] = deque(maxlen=16)
-    league.append([{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, 0, 0, "init"])
-    seed_opp_path = getattr(args, "league_seed_checkpoint", None)
-    if seed_opp_path is not None and Path(seed_opp_path).exists():
-        try:
-            s_ckpt = torch.load(str(seed_opp_path), map_location="cpu", weights_only=False)
-            league.append([s_ckpt["model_state_dict"], 0, 0, Path(seed_opp_path).name])
-            print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {Path(seed_opp_path).name}")
-        except Exception as exc:
-            print(f"[LEAGUE] Не удалось загрузить league-seed-checkpoint: {exc}")
+    league: deque[list] = deque(maxlen=24)
+    exploiter_target = getattr(args, "exploiter_target", None)
+    if exploiter_target is not None and Path(exploiter_target).exists():
+        # Режим AlphaStar Main Exploiter: фиксируем лигу только на целевом Main Agent
+        t_ckpt = torch.load(str(exploiter_target), map_location="cpu", weights_only=False)
+        league.append([t_ckpt["model_state_dict"], 0, 0, f"TARGET:{Path(exploiter_target).name}"])
+        init_opp_probs = {"selfplay": 1.0, "universal": 0.0, "tactical": 0.0, "bots": 0.0}
+        vec_env.set_opp_probs(init_opp_probs)
+        print(f"[EXPLOITER] Режим AlphaStar Main Exploiter против {Path(exploiter_target).name} (100% selfplay)")
+    else:
+        league.append([{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, 0, 0, "init"])
+        seed_opp_raw = getattr(args, "league_seed_checkpoint", None)
+        if seed_opp_raw:
+            for item in str(seed_opp_raw).split(","):
+                p_item = Path(item.strip())
+                if not p_item.exists():
+                    continue
+                try:
+                    s_ckpt = torch.load(str(p_item), map_location="cpu", weights_only=False)
+                    league.append([s_ckpt["model_state_dict"], 0, 0, p_item.name])
+                    print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {p_item.name}")
+                except Exception as exc:
+                    print(f"[LEAGUE] Не удалось загрузить league-seed-checkpoint {p_item}: {exc}")
     opp_model = copy.deepcopy(model).to(device).eval()
     for p in opp_model.parameters():
         p.requires_grad_(False)
@@ -863,9 +876,10 @@ def run_ppo(
             red_p = np.zeros(N, dtype=np.int64)
             sp_idx = [i for i, ro in enumerate(cur_red_list) if ro is not None]
             if sp_idx:
+                red_keys = [k for k in obs_keys if k in cur_red_list[sp_idx[0]]]
                 red_batch = {
                     k: torch.from_numpy(np.stack([cur_red_list[i][k] for i in sp_idx], axis=0)).to(device, non_blocking=True)
-                    for k in obs_keys
+                    for k in red_keys
                 }
                 with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
                     rc_t, rp_t, _, _ = opp_model.act(red_batch, deterministic=False, temperature=1.0, pos_temperature=args.pos_temp)
@@ -1144,8 +1158,8 @@ def run_ppo(
                 }
                 torch.save(payload, str(latest_path))
 
-                # Гейт в PFSP-лигу: добавляем только сильные чекпоинты, чтобы не отравлять self-play
-                if wr >= best_wr - args.league_wr_margin:
+                # Гейт в PFSP-лигу: добавляем только сильные чекпоинты (в режиме Exploiter пул фиксирован на TARGET)
+                if exploiter_target is None and wr >= best_wr - args.league_wr_margin:
                     league.append([snap_eval, 0, 0, f"step_{steps}_wr{wr:.1f}"])
                     print(f"  [LEAGUE] +step_{steps} (WR={wr:.1f}%, size={len(league)})")
 
@@ -1233,7 +1247,8 @@ def main() -> None:
     ap.add_argument("--reward-mode", choices=["balanced", "win"], default="balanced", help="balanced (0.25 shaping + 1.5 win) или win (0.05 shaping + 1.0 win)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
     ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
-    ap.add_argument("--league-seed-checkpoint", type=Path, default=None, help="Сильный чекпоинт-спарринг (например policy_v3_1_best.pt), добавляемый в PFSP-лигу со старта")
+    ap.add_argument("--league-seed-checkpoint", type=str, default=None, help="Один или несколько чекпоинтов через запятую (ckpt1.pt,ckpt2.pt), добавляемых в PFSP-лигу со старта")
+    ap.add_argument("--exploiter-target", type=Path, default=None, help="Режим AlphaStar Main Exploiter: 100%% selfplay против фиксированного Main Agent для поиска его слабостей")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)

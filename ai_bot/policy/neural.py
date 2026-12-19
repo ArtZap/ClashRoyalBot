@@ -96,8 +96,43 @@ class NeuralPolicy(Policy):
 
         real_enemies = [
             u for u in state.units
-            if u.team == "enemy" and not getattr(u, "is_ghost", False) and canon(u.name) not in NON_UNIT_CLASSES
+            if u.team == "enemy"
+            and not getattr(u, "is_ghost", False)
+            and canon(u.name) not in NON_UNIT_CLASSES
+            and canon(u.name) not in {"dirt", "evolution-symbol", "king-tower-bar"}
         ]
+        # 1b. Защитное здание (Tesla/Cannon/Bomb Tower/Inferno Tower/Tombstone/Goblin Cage)
+        # против зданий-таргетеров (Hog Rider, Royal Hogs, Balloon, Giant, RG, Golem, Elixir Golem, Wall Breakers)
+        def_buildings = {"tesla", "cannon", "bomb-tower", "inferno-tower", "tombstone", "goblin-cage"}
+        building_rushers = {
+            "hog-rider", "royal-hogs", "balloon", "giant", "royal-giant", "golem",
+            "elixir-golem", "battle-ram", "ram-rider", "wall-breakers", "goblin-giant",
+            "electro-giant", "lava-hound",
+        }
+        rushers_near = [u for u in real_enemies if canon(u.name) in building_rushers and u.y >= 12.5]
+        if rushers_near:
+            ally_has_bldg = any(
+                u.team == "ally"
+                and not getattr(u, "is_ghost", False)
+                and canon(u.name) in def_buildings
+                and u.y >= 17.0
+                for u in state.units
+            )
+            if not ally_has_bldg:
+                for slot_i, cname in enumerate(hand):
+                    lc = canon(cname)
+                    if lc not in def_buildings:
+                        continue
+                    b_cost = get_card_cost(lc, default_cost=4)
+                    if state.ally_elixir >= b_cost + 0.1:
+                        lead_r = max(rushers_near, key=lambda u: u.y)
+                        # Ставим в центр чуть ближе к противоположной стороне — тянет под обе башни!
+                        bx = 9.5 if lead_r.x < 9.0 else 8.5
+                        by = 21.5 if lead_r.y <= 21.0 else 22.5
+                        cand = sanitize_action(Action(slot=slot_i, tile_x=bx, tile_y=by), state)
+                        if cand.slot is not None:
+                            return cand
+                        break
         alive_enemy_towers = [
             (x, y) for x, y, hp in (
                 (3.5, 6.0, state.towers.enemy_left),
@@ -254,21 +289,26 @@ class NeuralPolicy(Policy):
 
         # Дисциплина эликсира (анти-спам дешёвых карт на 3-4 эликсира в пустое поле):
         # если на нашей стороне и у моста нет врагов, не сливаем эликсир ниже 7.8 — копим на пуш / win-condition!
-        if final_action.slot is not None and state.ally_elixir < 7.8:
-            chosen_card = canon(state.hand[final_action.slot]) if final_action.slot < len(state.hand) else ""
+        if final_action.slot is not None and 0 <= final_action.slot < len(state.hand) and state.ally_elixir < 7.8:
+            chosen_card = canon(state.hand[final_action.slot])
             win_cons = {
                 "royal-giant", "giant", "golem", "pekka", "lava-hound", "goblin-giant",
                 "electro-giant", "hog-rider", "balloon", "ram-rider", "battle-ram",
                 "royal-hogs", "x-bow", "mortar", "mega-knight", "elixir-golem",
             }
             if chosen_card not in win_cons:
-                enemy_near = any(
-                    u.team == "enemy"
+                _ignore_noise = NON_UNIT_CLASSES | {"dirt", "evolution-symbol", "king-tower-bar"}
+                _trivial_1elx = {"skeletons", "skeleton", "ice-spirit", "electro-spirit", "fire-spirit", "heal-spirit"}
+                near_list = [
+                    u for u in state.units
+                    if u.team == "enemy"
                     and not getattr(u, "is_ghost", False)
-                    and canon(u.name) not in NON_UNIT_CLASSES
+                    and canon(u.name) not in _ignore_noise
                     and u.y >= 13.5
-                    for u in state.units
-                )
+                ]
+                # Одиночного 1-эликсирного духа/скелета башня добьёт сама — не сливаем 3-4 эликсира!
+                only_trivial = bool(near_list) and len(near_list) <= 2 and all(canon(u.name) in _trivial_1elx for u in near_list)
+                enemy_near = bool(near_list) and not (only_trivial and state.ally_elixir < 6.5)
                 ally_pushing = any(
                     u.team == "ally"
                     and not getattr(u, "is_ghost", False)
@@ -278,7 +318,7 @@ class NeuralPolicy(Policy):
                 )
                 # Если нет угрозы и мы не поддерживаем свой уже идущий win-condition — ждём и копим эликсир!
                 if not enemy_near and not ally_pushing:
-                    final_action = Action()
+                    final_action = Action(slot=None)
 
         self.last_raw_action = raw_action
         self.last_sanitized_changed = (

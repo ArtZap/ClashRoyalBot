@@ -193,10 +193,10 @@ class LiveDeckDetector:
 
             if self._deck_slugs and s not in self._deck_slugs and not self._mismatch_detected:
                 self._mismatch_hits[s] = self._mismatch_hits.get(s, 0) + 1
-                # Требуем 8 подтверждений новой карты (или 2 разные карты по >=4 кадра),
-                # чтобы приподнятая/серая карта не сбивала deck-prior
-                strong_new = sum(1 for v in self._mismatch_hits.values() if v >= 4)
-                if self._mismatch_hits[s] >= 8 or strong_new >= 2:
+                # Требуем минимум 2 РАЗНЫЕ новые карты (каждая >= 6 кадров),
+                # чтобы один сглючивший/серый слот (например evo/mortar) никогда не сбивал deck-prior
+                strong_new = sum(1 for v in self._mismatch_hits.values() if v >= 6)
+                if strong_new >= 2:
                     self._mismatch_detected = True
                     self.allowed = list(self._unlocked_list) if self._unlocked_list else None
                     print(

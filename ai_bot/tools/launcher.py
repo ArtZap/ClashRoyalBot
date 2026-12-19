@@ -41,12 +41,21 @@ _DEFAULT_CALIB = (
     else CONFIGS_DIR / "tablet_calibration.json"
 )
 
+_DEFAULT_CKPT = next(
+    (
+        MODELS_DIR / name
+        for name in ("policy_v4_5_best.pt", "policy_v4_3_best.pt", "policy_v3_1_best.pt")
+        if (MODELS_DIR / name).exists()
+    ),
+    MODELS_DIR / "policy_v4_5_best.pt",
+)
+
 DEFAULTS: dict = {
     "player_tag": "#9R2YQ88UY",
     "calibration": str(_DEFAULT_CALIB),
     "usb_vpn": True,
     "policy": "neural",
-    "checkpoint": str(MODELS_DIR / "policy_v3_1_best.pt"),
+    "checkpoint": str(_DEFAULT_CKPT),
     "temperature": 0.40,
     "tile_temp": 0.15,
     "cooldown": 0.90,
@@ -54,12 +63,12 @@ DEFAULTS: dict = {
     "record": True,
     "auto_menu": False,
     "dry_run": False,
-    "eco": False,
+    "eco": True,
     "read_timer": True,
     "elixir_filter": True,
     "tower_missing_sec": 4.0,
     "tower_monotonic": True,
-    "sync_profile": True,
+    "sync_profile": False,
     "deck_prior": True,
     "verify_plays": True,
     "stream_fps": 15,

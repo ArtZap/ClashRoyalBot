@@ -16,6 +16,7 @@ import royalegym
 
 from ai_bot.policy.encoder import encode_action_id
 from ai_bot.policy.encoder_v2 import (
+    encode_privileged_state_v2,
     encode_state_v2,
     factored_to_flat_action_id,
     merge_sim_mask_v2,
@@ -379,6 +380,10 @@ def _worker_loop(
         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], sim_mask)
         obs["slot_mask"] = sm
         obs["pos_mask"] = pm
+        if team == 0:
+            # Asymmetric Centralized Critic: привилегированное состояние соперника (только для обучения, 0 ms в лайве)
+            opp_can = battle_state_to_canonical_for_team(st, id_to_name, team=1, domain_randomization=False)
+            obs["priv_state"] = encode_privileged_state_v2(can, opp_can)
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:

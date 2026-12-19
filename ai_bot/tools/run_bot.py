@@ -432,6 +432,7 @@ def main() -> None:
             next_card = own_cycle.update(hand) if in_battle else None
 
             if in_battle:
+                units = tracker.filter_static_phantoms(ts, units)
                 vel_tracker.update(ts, units)
 
             elapsed_battle = (ts - battle_start_ts) if in_battle else 0.0
@@ -676,8 +677,8 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # Охлаждение GPU: в обычном режиме 2.5-3 FPS, в ECO — ~1.7 FPS и imgsz=512 (минус ~60% нагрузки MX450)
-            base_sleep = (0.42 if in_battle else 0.90) if is_eco_now else (0.18 if in_battle else 0.50)
+            # Охлаждение GPU: в обычном режиме ~3 FPS, в ECO — ~2.2 FPS и imgsz=512 (баланс реакции и охлаждения MX450)
+            base_sleep = (0.22 if in_battle else 0.90) if is_eco_now else (0.18 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone

@@ -21,6 +21,7 @@ from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, C
 
 SPATIAL_CHANNELS_V2 = 16
 GLOBAL_DIM_V2 = 26  # 16 базовых + king_active + 3 * (available, cost, cooldown)
+PRIV_STATE_DIM = 16  # Привилегированное состояние для Asymmetric Critic (только в обучении)
 CARD_FEAT_DIM = 24
 HAND_SLOTS_V2 = 5  # 4 карты в руке + 1 next_card
 HAND_FEAT_DIM_V2 = CARD_FEAT_DIM + 4  # статы карты + affordable + deficit + is_evo_ready + is_hero
@@ -359,6 +360,86 @@ def encode_state_v2(
         "slot_mask": slot_mask,
         "pos_mask": pos_mask,
     }
+
+
+def encode_privileged_state_v2(ally_state: CanonicalState, opp_state: CanonicalState) -> np.ndarray:
+    """Привилегированный вектор (16,) для Asymmetric Centralized Critic (только в обучении RoyaleSim).
+
+    Содержит истинную скрытую информацию соперника (эликсир, состав руки, боевую мощь на поле),
+    чтобы снизить дисперсию GAE и ускорить сходимость PPO без утечки в актёра.
+    """
+    db = load_db()
+    opp_elx = float(opp_state.ally_elixir)
+    elx_diff = float(ally_state.ally_elixir) - opp_elx
+
+    opp_costs: list[float] = []
+    has_spell = has_bldg = has_wincon = has_air = has_splash = has_evo = 0.0
+    opp_aff = 0
+    for i, cname in enumerate(opp_state.hand[:4]):
+        slug = canon(cname)
+        if not slug or slug == "unknown":
+            continue
+        info = db.get(slug)
+        cost = float(get_card_cost(slug, default_cost=4))
+        opp_costs.append(cost)
+        if opp_elx + 0.1 >= cost:
+            opp_aff += 1
+        if info is not None:
+            if info.kind == "spell":
+                has_spell = 1.0
+            elif info.kind == "building":
+                has_bldg = 1.0
+            if info.has("win_con"):
+                has_wincon = 1.0
+            if info.attacks_air:
+                has_air = 1.0
+            if info.splash:
+                has_splash = 1.0
+        if i < len(opp_state.hand_evo_ready) and opp_state.hand_evo_ready[i]:
+            has_evo = 1.0
+
+    min_opp_cost = min(opp_costs) if opp_costs else 4.0
+    avg_opp_cost = (sum(opp_costs) / len(opp_costs)) if opp_costs else 4.0
+
+    ally_hp = enemy_hp = ally_dps = enemy_dps = 0.0
+    for u in ally_state.units:
+        if getattr(u, "is_ghost", False):
+            continue
+        slug = canon(u.name)
+        info = db.get(slug)
+        if info is None:
+            continue
+        hp_r = float(np.clip(u.hp_ratio, 0.0, 1.0))
+        hp_v = max(0.0, info.hp_unit * hp_r)
+        dps_v = max(0.0, info.dps_unit)
+        if u.team == "ally":
+            ally_hp += hp_v
+            ally_dps += dps_v
+        else:
+            enemy_hp += hp_v
+            enemy_dps += dps_v
+
+    return np.array(
+        [
+            opp_elx / 10.0,
+            float(np.clip(elx_diff / 10.0, -1.0, 1.0)),
+            min_opp_cost / 10.0,
+            avg_opp_cost / 10.0,
+            has_spell,
+            has_bldg,
+            has_wincon,
+            has_air,
+            has_splash,
+            has_evo,
+            np.log1p(ally_hp) / 10.0,
+            np.log1p(enemy_hp) / 10.0,
+            np.log1p(ally_dps) / 8.0,
+            np.log1p(enemy_dps) / 8.0,
+            1.0 if opp_state.king_active else 0.0,
+            float(opp_aff) / 4.0,
+        ],
+        dtype=np.float32,
+    )
 
 
 def merge_sim_mask_v2(

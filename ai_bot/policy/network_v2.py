@@ -23,6 +23,7 @@ from ai_bot.policy.encoder_v2 import (
     NUM_ABILITY_BUTTONS,
     NUM_POSITIONS,
     OPP_CARD_FEAT_DIM,
+    PRIV_STATE_DIM,
     SPATIAL_CHANNELS_V2,
 )
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES
@@ -212,12 +213,20 @@ class UniversalClashNet(nn.Module):
             nn.Conv2d(24, 1, kernel_size=1),
         )
 
-        # Value Head
+        # Value Head + Asymmetric Centralized Critic (привилегированный residual только в обучении)
         self.value_head = nn.Sequential(
             nn.Linear(d_model * 3, d_model),
             nn.SiLU(),
             nn.Linear(d_model, 1),
         )
+        self.priv_critic_proj = nn.Sequential(
+            nn.Linear(PRIV_STATE_DIM, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model * 3),
+        )
+        # Нулевая инициализация последнего слоя -> 100% бесшовный warm-start со старых чекпоинтов
+        nn.init.zeros_(self.priv_critic_proj[-1].weight)
+        nn.init.zeros_(self.priv_critic_proj[-1].bias)
 
     def _embed_card_ids(self, card_ids: torch.Tensor) -> torch.Tensor:
         emb = self.card_id_emb(card_ids.clamp(0, CARD_VOCAB_SIZE - 1))
@@ -240,6 +249,7 @@ class UniversalClashNet(nn.Module):
         opp_cards: torch.Tensor | None = None,
         opp_card_ids: torch.Tensor | None = None,
         opp_card_mask: torch.Tensor | None = None,
+        priv_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Возвращает:
@@ -336,8 +346,11 @@ class UniversalClashNet(nn.Module):
             safe_pm = torch.where(any_valid, pm, torch.ones_like(pm))
             pos_logits = pos_logits.masked_fill(~safe_pm, -1e4)
 
-        # 5. Value Head
-        value = self.value_head(torch.cat([g_out, ent_pool, sp_pool], dim=-1)).squeeze(-1)
+        # 5. Value Head (+ Asymmetric Critic residual если передан priv_state в обучении)
+        val_in = torch.cat([g_out, ent_pool, sp_pool], dim=-1)
+        if priv_state is not None:
+            val_in = val_in + self.priv_critic_proj(priv_state.to(dtype=val_in.dtype))
+        value = self.value_head(val_in).squeeze(-1)
         return card_logits, pos_logits, value
 
     def forward_dict(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -354,6 +367,7 @@ class UniversalClashNet(nn.Module):
             opp_cards=obs.get("opp_cards"),
             opp_card_ids=obs.get("opp_card_ids"),
             opp_card_mask=obs.get("opp_card_mask"),
+            priv_state=obs.get("priv_state"),
         )
 
     @torch.inference_mode()
@@ -459,7 +473,7 @@ class UniversalClashNet(nn.Module):
             pad = torch.zeros(cur[tk].shape[0] - sd[tk].shape[0], sd[tk].shape[1], dtype=sd[tk].dtype, device=sd[tk].device)
             sd[tk] = torch.cat([sd[tk], pad], dim=0)
         for key in cur:
-            if (key.startswith("ability_head.") or key.startswith("opp_card_proj.")) and key not in sd:
+            if (key.startswith("ability_head.") or key.startswith("opp_card_proj.") or key.startswith("priv_critic_proj.")) and key not in sd:
                 sd[key] = cur[key].to(dtype=ref_dtype)
         return super().load_state_dict(sd, strict=strict, **kwargs)
 

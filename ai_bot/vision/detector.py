@@ -112,6 +112,50 @@ def _verify_team_by_hp_badge(
     return model_team
 
 
+def _measure_unit_hp_bar(
+    frame: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    team: str,
+) -> float | None:
+    """Измеряет заполнение полоски HP юнита (0.05..1.0) по боксу YOLO `bar` / `bar-level`."""
+    h, w = frame.shape[:2]
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw < 8 or bh < 2:
+        return None
+    # Обрезаем левый бейдж уровня (~20% ширины, если бокс широкий) и 1px рамку
+    lx1 = max(0, x1 + (int(round(bw * 0.22)) if bw >= 20 else 1))
+    lx2 = min(w, x2 - 1)
+    ly1 = max(0, y1 + max(0, bh // 5))
+    ly2 = min(h, y2 - max(0, bh // 5))
+    if lx2 - lx1 < 5 or ly2 <= ly1:
+        return None
+
+    roi = frame[ly1:ly2, lx1:lx2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    if team == "enemy":
+        # Малиново-красная или оранжево-красная полоса HP врага
+        filled = (s_ch >= 95) & (v_ch >= 95) & ((h_ch <= 12) | (h_ch >= 162))
+    else:
+        # Голубо-синяя полоса HP союзника
+        filled = (s_ch >= 95) & (v_ch >= 95) & (h_ch >= 92) & (h_ch <= 132)
+
+    col_frac = filled.mean(axis=0)  # (W_roi,)
+    active_cols = np.where(col_frac >= 0.28)[0]
+    if active_cols.size == 0:
+        return None
+    # Берём правую границу заполнения (устойчиво к бликам) и сглаживаем с долей заполненных столбцов
+    right_edge = float(active_cols[-1] + 1) / float(col_frac.shape[0])
+    fill_frac = float(active_cols.size) / float(col_frac.shape[0])
+    ratio = 0.65 * right_edge + 0.35 * fill_frac
+    return float(np.clip(ratio, 0.05, 1.0))
+
+
 class ArenaDetector:
     """Детектирует юнитов и башни на арене, возвращая UnitEntity в координатах 18x32."""
 
@@ -209,6 +253,8 @@ class ArenaDetector:
         dets = merged[keep].cpu().numpy()
 
         units: list[UnitEntity] = []
+        unit_boxes: list[tuple[int, int, int, int]] = []
+        hp_bars: list[tuple[int, int, int, int, str, float]] = []
         raw_boxes: list[tuple[int, int, int, int, str, str, float]] = []
 
         for bx1, by1, bx2, by2, conf, cls_idx, bel in dets:
@@ -229,6 +275,12 @@ class ArenaDetector:
             cls_id = int(round(cls_idx))
             name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
             lname = name.lower()
+            model_team = "enemy" if int(round(bel)) == 1 else "ally"
+            if lname in ("bar", "bar-level"):
+                hp_r = _measure_unit_hp_bar(frame, fx1, fy1, fx2, fy2, model_team)
+                if hp_r is not None:
+                    hp_bars.append((fx1, fy1, fx2, fy2, model_team, hp_r))
+                continue
             if lname in DROP_NON_COMBAT_CLASSES:
                 continue
             # Нормализуем эволюционные суффиксы (valkyrie-evolution -> valkyrie) и канонизируем имя
@@ -236,7 +288,6 @@ class ArenaDetector:
                 name = lname[: -len("-evolution")]
             if "tower" not in name.lower():
                 name = canon(name)
-            model_team = "enemy" if int(round(bel)) == 1 else "ally"
             team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
 
             units.append(
@@ -249,7 +300,33 @@ class ArenaDetector:
                     confidence=round(float(conf), 3),
                 )
             )
+            unit_boxes.append((fx1, fy1, fx2, fy2))
             if return_raw_boxes:
                 raw_boxes.append((fx1, fy1, fx2, fy2, name, team, float(conf)))
+
+        # Привязываем измеренные полоски HP (bar/bar-level) к ближайшему юниту снизу той же команды
+        if hp_bars and units:
+            used_units: set[int] = set()
+            for bx1, by1, bx2, by2, b_team, hp_r in hp_bars:
+                bcx = 0.5 * (bx1 + bx2)
+                bcy = 0.5 * (by1 + by2)
+                best_i = -1
+                best_dist = 1e9
+                for idx_u, (u, (ux1, uy1, ux2, uy2)) in enumerate(zip(units, unit_boxes)):
+                    if idx_u in used_units or u.team != b_team or "tower" in u.name.lower():
+                        continue
+                    ucx = 0.5 * (ux1 + ux2)
+                    uw = max(24.0, float(ux2 - ux1))
+                    uh = max(24.0, float(uy2 - uy1))
+                    dx = abs(ucx - bcx)
+                    dy = uy1 - bcy  # полоска HP находится над головой юнита (bcy <= uy1 + небольшое перекрытие)
+                    if dx <= max(28.0, 0.85 * uw) and -0.45 * uh <= dy <= max(36.0, 0.85 * uh):
+                        dist = dx + abs(max(0.0, dy)) * 0.7
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_i = idx_u
+                if best_i >= 0:
+                    units[best_i].hp_ratio = round(hp_r, 3)
+                    used_units.add(best_i)
 
         return units, raw_boxes

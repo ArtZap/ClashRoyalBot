@@ -213,6 +213,10 @@ class OpponentTracker:
         self._seen_order: list[str] = []
         self._cycle: deque[str] = deque(maxlen=8)
         self._prev_unit_pos: list[tuple[str, str, float, float]] = []
+        # Статичные фантомы декораций арены (например, новогодние подарки у бортика реки):
+        # _static_candidates: list of [team, name, x, y, first_ts, last_ts, hits]
+        self._static_candidates: list[list] = []
+        self._phantom_spots: list[tuple[str, str, float, float]] = []
 
     def reset(self, initial_elixir: float = 5.0) -> None:
         self.elixir = initial_elixir
@@ -225,7 +229,64 @@ class OpponentTracker:
         self._copies.clear()
         self._extra_hits.clear()
         self._prev_unit_pos.clear()
+        self._static_candidates.clear()
+        self._phantom_spots.clear()
         self.events.clear()
+
+    def filter_static_phantoms(self, timestamp: float, units: list[UnitEntity]) -> list[UnitEntity]:
+        """Вырезает ложные детекции декораций арены (неподвижные не-здания и бортик реки)."""
+        _SKIP = {
+            "king-tower", "queen-tower", "cannoneer-tower", "dagger-duchess-tower",
+            "royal-chef-tower", "tower-bar", "bar", "king-tower-bar", "clock",
+            "emote", "elixir", "dagger-duchess-tower-bar",
+        }
+        # Убираем протухшие кандидаты (> 6с без появления)
+        self._static_candidates = [c for c in self._static_candidates if timestamp - c[5] <= 6.0]
+
+        kept: list[UnitEntity] = []
+        for u in units:
+            cname = self._normalize_card(u.name)
+            if getattr(u, "is_ghost", False) or cname in _SKIP or u.name in _SKIP:
+                kept.append(u)
+                continue
+            # Здания действительно стоят на месте — их не трогаем
+            if card_db.card(cname).kind == "building":
+                kept.append(u)
+                continue
+
+            # 1. Край бортика реки (x < 1.2 или x > 16.8, y в [13.0, 19.0]) — зона декораций арены
+            if (u.x < 1.2 or u.x > 16.8) and 13.0 <= u.y <= 19.0:
+                continue
+
+            # 2. Уже подтверждённая точка фантома декорации
+            is_phantom = False
+            for pt, pn, px, py in self._phantom_spots:
+                if pt == u.team and pn == cname and (u.x - px) ** 2 + (u.y - py) ** 2 <= 0.36:
+                    is_phantom = True
+                    break
+            if is_phantom:
+                continue
+
+            # 3. Обновляем кандидатов на статичный фантом (не-здание на том же суб-тайле <= 0.35 >= 12с и >= 10 кадров)
+            matched = None
+            for cand in self._static_candidates:
+                if cand[0] == u.team and cand[1] == cname and (u.x - cand[2]) ** 2 + (u.y - cand[3]) ** 2 <= 0.1225:
+                    matched = cand
+                    break
+            if matched is not None:
+                matched[2] = 0.8 * matched[2] + 0.2 * u.x
+                matched[3] = 0.8 * matched[3] + 0.2 * u.y
+                matched[5] = timestamp
+                matched[6] += 1
+                if matched[6] >= 10 and (timestamp - matched[4]) >= 12.0:
+                    self._phantom_spots.append((u.team, cname, matched[2], matched[3]))
+                    print(f"[PHANTOM] Заблокирована декорация арены: {u.team} {cname} @ ({matched[2]:.1f}, {matched[3]:.1f})")
+                    continue
+            else:
+                self._static_candidates.append([u.team, cname, u.x, u.y, timestamp, timestamp, 1])
+
+            kept.append(u)
+        return kept
 
     def _register_play(self, card: str, ts: float) -> None:
         cost = CARD_ELIXIR_COST[card]
