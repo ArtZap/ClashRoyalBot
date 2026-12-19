@@ -177,54 +177,110 @@ class LiveDeckDetector:
         return " ".join(part.capitalize() for part in slug.split("-"))
 
     def observe(self, stable_hand: list[str]) -> list[str] | None:
-        """
-        Принимает стабилизированную руку (4 слота).
-        Если уже задана 8-карточная колода (deck_prior), НЕ сбрасываем её и НЕ перезаписываем collection.json
-        (иначе один сглючивший evo/hero слот навсегда портит колоду).
-        """
-        if len(self._deck_slugs) == 8:
-            return None
-        for raw in stable_hand[:4]:
-            if not raw or raw == "unknown" or raw.startswith("slot_"):
-                continue
-            s = _slug(raw)
-            if not s or s == "unknown":
-                continue
-            if s not in self._seen_battle:
-                self._seen_battle.append(s)
-            self._seen_counts[s] = self._seen_counts.get(s, 0) + 1
-
-            if self._deck_slugs and s not in self._deck_slugs and not self._mismatch_detected:
-                self._mismatch_hits[s] = self._mismatch_hits.get(s, 0) + 1
-                # Требуем минимум 2 РАЗНЫЕ новые карты (каждая >= 6 кадров),
-                # чтобы один сглючивший/серый слот (например evo/mortar) никогда не сбивал deck-prior
-                strong_new = sum(1 for v in self._mismatch_hits.values() if v >= 6)
-                if strong_new >= 2:
-                    self._mismatch_detected = True
-                    self.allowed = list(self._unlocked_list) if self._unlocked_list else None
-                    print(
-                        f"[DECK AUTO] Карта '{raw}' не из сохранённой колоды -> "
-                        f"переключаю распознавание на все открытые карты ({len(self._unlocked_list) or 'all'})"
-                    )
-
-        confident_seen = [s for s in self._seen_battle if self._seen_counts.get(s, 0) >= 4]
-        if self._mismatch_detected and len(confident_seen) == 8:
-            new_slugs = set(confident_seen)
-            if new_slugs != self._deck_slugs:
-                pretty_deck = [self._pretty_name(s) for s in confident_seen]
-                self._deck_slugs = new_slugs
-                self.allowed = list(pretty_deck)
-                self._mismatch_detected = False
-                cfg = load_collection(self.collection_path)
-                cfg["current_deck"] = pretty_deck
-                # Добавляем в unlocked, если попалась совсем новая карта
-                unlocked = set(cfg.get("unlocked", []))
-                for card_name in pretty_deck:
-                    unlocked.add(card_name)
-                    self._unlocked_map[_slug(card_name)] = card_name
-                cfg["unlocked"] = sorted(unlocked)
-                self._unlocked_list = cfg["unlocked"]
-                save_collection(self.collection_path, cfg)
-                print(f"[DECK AUTO] Новая колода сохранена в collection.json: {', '.join(pretty_deck)}")
-                return pretty_deck
+        """Автосмена колоды во время боя отключена: колода обновляется только вручную в лаунчере."""
         return None
+
+
+def collection_path_for_tag(configs_dir: Path, tag: str) -> Path:
+    clean = tag.strip().lstrip("#").upper()
+    if clean:
+        return configs_dir / f"collection_{clean}.json"
+    return configs_dir / "collection.json"
+
+
+def read_deck_from_adb_screen(
+    templates_dir: Path,
+    collection_path: Path,
+    serial: str | None = None,
+) -> tuple[list[str], str]:
+    """Считывает 8 карт со вкладки «Колода» подключённого Android-устройства через ADB screencap.
+
+    Возвращает (список_8_карт, сообщение_статуса). При ошибке возвращает ([], описание).
+    """
+    import subprocess
+    import cv2
+    import numpy as np
+    from ai_bot.vision.hand import HandRecognizer
+
+    cmd = ["adb"]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += ["exec-out", "screencap", "-p"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=6.0)
+    except Exception as exc:
+        return [], f"Ошибка ADB: {exc}"
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        return [], f"Устройство не найдено по USB ({err or 'проверь adb devices'})"
+
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        return [], "Не удалось декодировать скриншот с устройства"
+
+    h, w = frame.shape[:2]
+    is_tall = (h / max(1, w)) > 1.85
+    if is_tall:
+        x_centers = (0.165, 0.388, 0.612, 0.835)
+        y_base = (0.275, 0.415)
+        half_w = max(16, int(round(w * 0.088)))
+    else:
+        x_centers = (0.220, 0.407, 0.593, 0.780)
+        y_base = (0.270, 0.420)
+        half_w = max(16, int(round(w * 0.072)))
+    half_h = max(18, int(round(half_w * 1.15)))
+
+    rec = HandRecognizer(templates_dir, normalize=_slug)
+    if rec._matrix is None or not rec._names:
+        return [], "Не загружены шаблоны карт"
+
+    best_score_sum = -1e9
+    best_cards: list[str] = []
+    for dy in (-0.04, -0.02, 0.0, 0.02, 0.04):
+        crops = []
+        for ry in y_base:
+            cy = int(round((ry + dy) * h))
+            for rx in x_centers:
+                cx = int(round(rx * w))
+                x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+                y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+                crops.append(frame[y1:y2, x1:x2])
+        vecs = np.stack([rec._prep_vec(c) for c in crops], axis=0)  # (8, D)
+        scores = vecs @ rec._matrix.T  # (8, N)
+        picked_slugs: list[str] = []
+        used: set[str] = set()
+        sc_sum = 0.0
+        for r_i in range(8):
+            row = scores[r_i]
+            order = np.argsort(row)[::-1]
+            chosen_slug = ""
+            chosen_sc = -1.0
+            for idx in order[:15]:
+                base_name, _, _ = rec._strip_variant(rec._names[int(idx)])
+                sl = _slug(base_name)
+                if sl and sl not in used:
+                    chosen_slug = sl
+                    chosen_sc = float(row[int(idx)])
+                    break
+            if chosen_slug:
+                used.add(chosen_slug)
+                picked_slugs.append(chosen_slug)
+                sc_sum += chosen_sc
+        if len(picked_slugs) == 8 and sc_sum > best_score_sum:
+            best_score_sum = sc_sum
+            best_cards = picked_slugs
+
+    avg_sc = best_score_sum / 8.0
+    if len(best_cards) != 8 or avg_sc < 0.34:
+        return [], f"Не похоже на вкладку «Колода» (уверенность {avg_sc:.2f}). Открой вкладку с 8 картами колоды и повтори."
+
+    cfg = load_collection(collection_path)
+    unlocked_map = {_slug(c): c for c in cfg.get("unlocked", [])}
+    pretty_deck = [
+        unlocked_map.get(s, " ".join(p.capitalize() for p in s.split("-")))
+        for s in best_cards
+    ]
+    cfg["current_deck"] = pretty_deck
+    save_collection(collection_path, cfg)
+    return pretty_deck, f"Считано с экрана (уверенность {avg_sc:.2f})"

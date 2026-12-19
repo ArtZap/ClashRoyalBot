@@ -8,13 +8,14 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 VENV_PYTHON = ROOT / "ai_bot" / ".venv" / "bin" / "python"
@@ -275,6 +276,34 @@ class BotLauncherWindow(Gtk.Window):
 
         self._add_switch(grid0, 2, "Запустить USB-VPN (gnirehtet)", "usb_vpn")
 
+        # Отображение текущей колоды + 2 кнопки ручного обновления (по API или со вкладки Колода)
+        deck_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._deck_label = Gtk.Label(label="...", xalign=0.0)
+        self._deck_label.set_line_wrap(True)
+        self._deck_label.set_max_width_chars(46)
+        self._deck_label.get_style_context().add_class("header-sub")
+
+        deck_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._btn_deck_api = Gtk.Button(label="Обновить по API (тег)")
+        self._btn_deck_api.get_style_context().add_class("secondary-btn")
+        self._btn_deck_api.connect("clicked", self._on_sync_deck_api)
+
+        self._btn_deck_screen = Gtk.Button(label="Считать с экрана (Колода)")
+        self._btn_deck_screen.get_style_context().add_class("secondary-btn")
+        self._btn_deck_screen.connect("clicked", self._on_sync_deck_screen)
+
+        deck_btns.pack_start(self._btn_deck_api, False, False, 0)
+        deck_btns.pack_start(self._btn_deck_screen, False, False, 0)
+
+        self._deck_status = Gtk.Label(label="", xalign=0.0)
+        self._deck_status.set_line_wrap(True)
+        self._deck_status.get_style_context().add_class("header-sub")
+
+        deck_vbox.pack_start(self._deck_label, False, False, 0)
+        deck_vbox.pack_start(deck_btns, False, False, 0)
+        deck_vbox.pack_start(self._deck_status, False, False, 0)
+        self._place_row(grid0, 3, "Колода (8 карт):", deck_vbox)
+
         # 1. Секция «Модель и политика»
         sec1, grid1 = self._make_section("Модель и политика")
         content_box.pack_start(sec1, False, False, 0)
@@ -417,6 +446,7 @@ class BotLauncherWindow(Gtk.Window):
             assert isinstance(entry, Gtk.Entry)
             entry.set_text(aid)
             self._syncing_account = False
+        self._refresh_deck_label()
         self._update_preview()
 
     def _on_tag_entry_changed(self, entry: Gtk.Entry) -> None:
@@ -429,7 +459,82 @@ class BotLauncherWindow(Gtk.Window):
         self._syncing_account = True
         self._acc_combo.set_active_id(txt if txt in known else "custom")
         self._syncing_account = False
+        self._refresh_deck_label()
         self._update_preview()
+
+    def _current_collection_path(self) -> Path:
+        entry = self._widgets.get("player_tag")
+        tag = entry.get_text().strip().lstrip("#").upper() if isinstance(entry, Gtk.Entry) else ""
+        return (CONFIGS_DIR / f"collection_{tag}.json") if tag else (CONFIGS_DIR / "collection.json")
+
+    def _refresh_deck_label(self) -> None:
+        if not hasattr(self, "_deck_label"):
+            return
+        p = self._current_collection_path()
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            deck = data.get("current_deck") or []
+        except Exception:
+            deck = []
+        if deck:
+            self._deck_label.set_text(", ".join(str(c) for c in deck))
+        else:
+            self._deck_label.set_text("(не задана — обнови по API или со вкладки Колода)")
+
+    def _run_deck_job(self, status_msg: str, py_code: str) -> None:
+        self._btn_deck_api.set_sensitive(False)
+        self._btn_deck_screen.set_sensitive(False)
+        self._deck_status.set_text(status_msg)
+
+        def _worker() -> None:
+            py = str(VENV_PYTHON if VENV_PYTHON.exists() else sys.executable)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(ROOT)
+            try:
+                proc = subprocess.run([py, "-c", py_code], capture_output=True, text=True, timeout=15.0, env=env)
+                out = (proc.stdout or "").strip().splitlines()
+                err = (proc.stderr or "").strip().splitlines()
+                msg = out[-1] if out else (err[-1] if err else f"Код возврата {proc.returncode}")
+            except Exception as exc:
+                msg = f"Ошибка: {exc}"
+
+            def _done() -> bool:
+                self._refresh_deck_label()
+                self._deck_status.set_text(msg)
+                self._btn_deck_api.set_sensitive(True)
+                self._btn_deck_screen.set_sensitive(True)
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sync_deck_api(self, _btn: Gtk.Button) -> None:
+        entry = self._widgets["player_tag"]
+        assert isinstance(entry, Gtk.Entry)
+        tag = entry.get_text().strip().lstrip("#").upper()
+        if not tag:
+            self._deck_status.set_text("Укажи тег игрока (#TAG)")
+            return
+        cpath = str(self._current_collection_path())
+        code = (
+            "from pathlib import Path; "
+            "from ai_bot.state.deck_sync import sync_collection_on_startup; "
+            f"deck, _ = sync_collection_on_startup(Path({cpath!r}), default_tag={tag!r}, timeout_sec=8.0); "
+            "print('✓ Обновлено по API: ' + ', '.join(deck) if len(deck)==8 else '✗ Не удалось получить колоду по API')"
+        )
+        self._run_deck_job("Запрашиваю колоду по API...", code)
+
+    def _on_sync_deck_screen(self, _btn: Gtk.Button) -> None:
+        cpath = str(self._current_collection_path())
+        tdir = str(CONFIGS_DIR / "card_templates")
+        code = (
+            "from pathlib import Path; "
+            "from ai_bot.state.deck_sync import read_deck_from_adb_screen; "
+            f"deck, msg = read_deck_from_adb_screen(Path({tdir!r}), Path({cpath!r})); "
+            "print(('✓ ' if len(deck)==8 else '✗ ') + msg)"
+        )
+        self._run_deck_job("Снимаю скриншот вкладки «Колода»...", code)
 
     def _apply_cfg_to_widgets(self, cfg: dict) -> None:
         for key, w in self._widgets.items():
@@ -442,6 +547,7 @@ class BotLauncherWindow(Gtk.Window):
                 w.set_active_id(str(val))
             elif isinstance(w, Gtk.Entry):
                 w.set_text(str(val or ""))
+        self._refresh_deck_label()
 
     def _read_cfg(self) -> dict:
         out = dict(DEFAULTS)
