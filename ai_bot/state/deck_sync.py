@@ -179,8 +179,11 @@ class LiveDeckDetector:
     def observe(self, stable_hand: list[str]) -> list[str] | None:
         """
         Принимает стабилизированную руку (4 слота).
-        Возвращает новую 8-карточную колоду, если она только что полностью определена и сохранена, иначе None.
+        Если уже задана 8-карточная колода (deck_prior), НЕ сбрасываем её и НЕ перезаписываем collection.json
+        (иначе один сглючивший evo/hero слот навсегда портит колоду).
         """
+        if len(self._deck_slugs) == 8:
+            return None
         for raw in stable_hand[:4]:
             if not raw or raw == "unknown" or raw.startswith("slot_"):
                 continue

@@ -11,8 +11,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 
-GPU_WARM, GPU_HOT, GPU_CRIT = 78.0, 84.0, 90.0
-CPU_WARM, CPU_HOT, CPU_CRIT = 82.0, 89.0, 95.0
+GPU_WARM, GPU_HOT, GPU_CRIT = 80.0, 86.0, 91.0
+CPU_WARM, CPU_HOT, CPU_CRIT = 88.0, 93.0, 97.0
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def zone(temps: Temps) -> str:
 
 
 # Добавка к паузе цикла (сек) по зоне. critical = заметное охлаждение без 3.5с «слепоты» в бою.
-EXTRA_SLEEP = {"ok": 0.0, "warm": 0.12, "hot": 0.40, "critical": 1.25}
+EXTRA_SLEEP = {"ok": 0.0, "warm": 0.08, "hot": 0.28, "critical": 0.90}
 
 
 class ThermalGuard:

@@ -101,7 +101,7 @@ class HandRecognizer:
         return [self._slot_crop(frame, cal, slot) for slot in range(len(cal.card_slots))]
 
     # Порог, ниже которого карту из колоды не принимаем, и условия «карта вне колоды» (смена колоды)
-    RESTRICTED_MIN_SCORE = 0.30
+    RESTRICTED_MIN_SCORE = 0.22
     OUTSIDE_DECK_MIN_SCORE = 0.76
     OUTSIDE_DECK_MARGIN = 0.25
 
@@ -156,10 +156,10 @@ class HandRecognizer:
                 r_row = masked[row_i]
                 r_idx = int(r_row.argmax())
                 r_sc = float(r_row[r_idx])
-                outside_ok = u_sc >= self.OUTSIDE_DECK_MIN_SCORE and u_sc - r_sc >= self.OUTSIDE_DECK_MARGIN
+                # Если задана конкретная 8-карточная колода (deck_prior), НИКОГДА не подставляем чужие карты из 124
+                strict_deck = (allowed is not None) and (len(allowed) <= 10)
+                outside_ok = (not strict_deck) and (u_sc >= self.OUTSIDE_DECK_MIN_SCORE and u_sc - r_sc >= self.OUTSIDE_DECK_MARGIN)
                 if not outside_ok:
-                    # Строгий deck_prior: не подставляем чужие карты из 124 (mortar/vines/berserker),
-                    # если карта в слоте не набрала убедительный outside_ok; лучше вернуть unknown
                     idx, sc, pool = r_idx, r_sc, r_row
                     min_score_eff = self.RESTRICTED_MIN_SCORE
                 else:

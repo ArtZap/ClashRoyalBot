@@ -101,6 +101,35 @@ class NeuralPolicy(Policy):
             and canon(u.name) not in NON_UNIT_CLASSES
             and canon(u.name) not in {"dirt", "evolution-symbol", "king-tower-bar"}
         ]
+        # 1a. Мгновенная защита от Goblin Barrel / роя прямо на нашей башне (The Log / Arrows / Barbarian Barrel / Snowball)
+        anti_barrel_spells = {"the-log", "arrows", "barbarian-barrel", "giant-snowball", "zap"}
+        barrel_swarms = {"goblin-barrel", "goblins", "goblin", "skeleton-army", "skeletons", "skeleton"}
+        ally_tw_pts = []
+        if state.towers.ally_left > 0.0:
+            ally_tw_pts.append((3.5, 25.5))
+        if state.towers.ally_right > 0.0:
+            ally_tw_pts.append((14.5, 25.5))
+        if state.towers.ally_king > 0.0 and (state.towers.ally_left <= 0.0 or state.towers.ally_right <= 0.0):
+            ally_tw_pts.append((9.0, 29.0))
+        for twx, twy in ally_tw_pts:
+            sw_near = [
+                u for u in real_enemies
+                if canon(u.name) in barrel_swarms and ((u.x - twx) ** 2 + (u.y - twy) ** 2) <= 12.25
+            ]
+            has_barrel = any(canon(u.name) == "goblin-barrel" for u in sw_near)
+            if has_barrel or len(sw_near) >= 2:
+                for slot_i, cname in enumerate(hand):
+                    lc = canon(cname)
+                    if lc not in anti_barrel_spells:
+                        continue
+                    s_cost = get_card_cost(lc, default_cost=2)
+                    if state.ally_elixir >= s_cost + 0.1:
+                        tx = twx
+                        ty = max(21.5, twy - 1.5) if lc in ("the-log", "barbarian-barrel") else twy
+                        cand = sanitize_action(Action(slot=slot_i, tile_x=tx, tile_y=ty), state)
+                        if cand.slot is not None:
+                            return cand
+                        break
         # 1b. Защитное здание (Tesla/Cannon/Bomb Tower/Inferno Tower/Tombstone/Goblin Cage)
         # против зданий-таргетеров (Hog Rider, Royal Hogs, Balloon, Giant, RG, Golem, Elixir Golem, Wall Breakers)
         def_buildings = {"tesla", "cannon", "bomb-tower", "inferno-tower", "tombstone", "goblin-cage"}
