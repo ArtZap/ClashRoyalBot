@@ -307,6 +307,8 @@ def _worker_loop(
     level_spread: int = 0,
     reward_mode: str = "balanced",
     dr_strong: bool = False,
+    skip_forced_wait: bool = False,
+    action_delay_prob: float = 0.0,
 ) -> None:
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
@@ -387,8 +389,9 @@ def _worker_loop(
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
-        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi
+        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, delayed_blue_sim
         cur_opp_kind = _pick_opponent()
+        delayed_blue_sim = 0
         opp_trackers[0].reset()
         opp_trackers[1].reset()
         vel_trackers[0].reset()
@@ -423,6 +426,7 @@ def _worker_loop(
             return sim_aid
         return int(cur_basic_opp.act(red_raw, red_mask, rng))
 
+    delayed_blue_sim = 0
     try:
         while True:
             cmd, payload = conn.recv()
@@ -435,6 +439,15 @@ def _worker_loop(
                 if blue_mask is not None and not blue_mask[blue_sim]:
                     blue_sim = 0
 
+                # Action-Delay DR: имитирует реальную задержку scrcpy+YOLO+tap на телефоне (0.5с)
+                if delayed_blue_sim != 0:
+                    exec_blue = delayed_blue_sim if (blue_mask is None or blue_mask[delayed_blue_sim]) else 0
+                    delayed_blue_sim = 0
+                    blue_sim = exec_blue if exec_blue != 0 else blue_sim
+                elif action_delay_prob > 0.0 and blue_sim != 0 and float(rng.random()) < action_delay_prob:
+                    delayed_blue_sim = blue_sim
+                    blue_sim = 0
+
                 if cur_opp_kind == "selfplay":
                     red_sim = canonical_action_to_sim(factored_to_flat_action_id(int(red_c), int(red_p)))
                     red_mask = last_raw_obs["red"].get("action_mask")
@@ -443,47 +456,58 @@ def _worker_loop(
                 else:
                     red_sim = _compute_non_selfplay_red()
 
-                last_raw_obs, _, terms, truncs, infos = par.step({"blue": blue_sim, "red": red_sim})
-                done = bool(terms["blue"] or truncs["blue"])
+                def _step_once(b_act: int, r_act: int) -> tuple[Any, Any, float, bool, dict[str, Any]]:
+                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
+                    last_raw_obs, _, terms, truncs, infos = par.step({"blue": b_act, "red": r_act})
+                    done_f = bool(terms["blue"] or truncs["blue"])
+                    ob, cb = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
+                    ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(cb.towers)
+                    dmg_dealt = max(0.0, prev_enemy_hp - enemy_hp)
+                    dmg_taken = max(0.0, prev_ally_hp - ally_hp)
+                    dc_ally = max(0, ally_c - prev_ally_c)
+                    dc_enemy = max(0, enemy_c - prev_enemy_c)
+                    if reward_mode == "win":
+                        rew_f = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
+                        win_bonus, leak_pen = 1.0, 0.001
+                    else:
+                        rew_f = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
+                        win_bonus, leak_pen = 1.5, 0.002
+                    if cb.ally_elixir >= 9.95:
+                        rew_f -= leak_pen
+                    prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
+                    e_info: dict[str, Any] = {}
+                    if done_f:
+                        outcome = int(infos["blue"].get("outcome", 0))
+                        if outcome > 0:
+                            rew_f += win_bonus
+                        elif outcome < 0:
+                            rew_f -= win_bonus
+                        e_info = {
+                            "outcome": outcome,
+                            "opp_kind": cur_opp_kind,
+                            "crowns_ally": ally_c,
+                            "crowns_enemy": enemy_c,
+                        }
+                        ob, or_ = _reset_ep()
+                    else:
+                        or_ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)[0] if cur_opp_kind == "selfplay" else None
+                    return ob, or_, float(rew_f), done_f, e_info
 
-                obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
-                ally_hp, enemy_hp, ally_c, enemy_c = _tower_hp_sum(can_blue.towers)
+                obs_blue, obs_red, reward, done, ep_info = _step_once(blue_sim, red_sim)
 
-                dmg_dealt = max(0.0, prev_enemy_hp - enemy_hp)
-                dmg_taken = max(0.0, prev_ally_hp - ally_hp)
-                dc_ally = max(0, ally_c - prev_ally_c)
-                dc_enemy = max(0, enemy_c - prev_enemy_c)
-                if reward_mode == "win":
-                    reward = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
-                    win_bonus = 1.0
-                    leak_pen = 0.001
-                else:
-                    # Чистый сбалансированный shaping (проверено в v3_2_polish, без шумного trade_delta)
-                    reward = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
-                    win_bonus = 1.5
-                    leak_pen = 0.002
-                if can_blue.ally_elixir >= 9.95:
-                    reward -= leak_pen
-                prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
-
-                ep_info: dict[str, Any] = {}
-                if done:
-                    outcome = int(infos["blue"].get("outcome", 0))
-                    if outcome > 0:
-                        reward += win_bonus
-                    elif outcome < 0:
-                        reward -= win_bonus
-                    ep_info = {
-                        "outcome": outcome,
-                        "opp_kind": cur_opp_kind,
-                        "crowns_ally": ally_c,
-                        "crowns_enemy": enemy_c,
-                    }
-                    obs_blue, obs_red = _reset_ep()
-                else:
-                    obs_red = None
-                    if cur_opp_kind == "selfplay":
-                        obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
+                # Decision-Point Stepping: пропускаем тривиальные тики, где у агента (и в selfplay у врага) нет ходов кроме WAIT
+                if skip_forced_wait and not done and delayed_blue_sim == 0:
+                    skips = 0
+                    while (
+                        skips < 4
+                        and not done
+                        and not obs_blue["slot_mask"][1:].any()
+                        and (obs_red is None or not obs_red["slot_mask"][1:].any())
+                    ):
+                        r_next = 0 if cur_opp_kind == "selfplay" else _compute_non_selfplay_red()
+                        obs_blue, obs_red, r_k, done, ep_info = _step_once(0, r_next)
+                        reward += r_k
+                        skips += 1
 
                 conn.send((obs_blue, obs_red, float(reward), done, ep_info))
             elif cmd == "set_opp_probs":
@@ -513,10 +537,15 @@ class SubprocClashVecEnv:
         level_spread: int = 0,
         reward_mode: str = "balanced",
         dr_strong: bool = False,
+        skip_forced_wait: bool = False,
+        action_delay_prob: float = 0.0,
     ) -> None:
         self.num_envs = num_envs
         self._init_probs = dict(opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
-        self._worker_cfg = (seed, domain_randomization, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode, dr_strong)
+        self._worker_cfg = (
+            seed, domain_randomization, deck_mode, any_decks, twink_prob,
+            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob,
+        )
         self._respawn_count = 0
         self._ctx = mp.get_context("spawn")
         self._conns: list[Connection] = []
@@ -527,11 +556,18 @@ class SubprocClashVecEnv:
             self._procs.append(p)
 
     def _spawn_worker(self, worker_id: int, seed_override: int) -> tuple[Connection, mp.Process]:
-        _, dr, deck_mode, any_decks, twink_prob, enable_forms, level_spread, reward_mode, dr_strong = self._worker_cfg
+        (
+            _, dr, deck_mode, any_decks, twink_prob,
+            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob,
+        ) = self._worker_cfg
         parent_c, child_c = self._ctx.Pipe()
         p = self._ctx.Process(
             target=_worker_loop,
-            args=(child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob, dict(self._init_probs), enable_forms, level_spread, reward_mode, dr_strong),
+            args=(
+                child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob,
+                dict(self._init_probs), enable_forms, level_spread, reward_mode, dr_strong,
+                skip_forced_wait, action_delay_prob,
+            ),
             daemon=True,
         )
         p.start()

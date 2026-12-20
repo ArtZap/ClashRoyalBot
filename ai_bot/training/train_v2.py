@@ -809,6 +809,8 @@ def run_ppo(
         level_spread=args.level_spread,
         reward_mode=args.reward_mode,
         dr_strong=getattr(args, "dr_strong", False),
+        skip_forced_wait=getattr(args, "skip_forced_wait", False),
+        action_delay_prob=float(getattr(args, "action_delay_prob", 0.0)),
     )
 
     # PFSP Self-play лига прошлых чекпоинтов: каждый слот = [state_dict, wins, games, label]
@@ -904,13 +906,21 @@ def run_ppo(
 
         adv = np.zeros((T, N), dtype=np.float32)
         last_gae = np.zeros(N, dtype=np.float32)
+        upgo_ret = np.zeros((T, N), dtype=np.float32)
+        next_upgo = next_val.copy()
         for t in reversed(range(T)):
             non_term = 1.0 - buf_done[t]
             nv = next_val if t == T - 1 else buf_val[t + 1]
             delta = buf_rew[t] + args.gamma * nv * non_term - buf_val[t]
             last_gae = delta + args.gamma * args.gae_lambda * non_term * last_gae
             adv[t] = last_gae
+            # UPGO (AlphaStar): оптимистичная цель — тянем вверх, пока возвраты лучше предсказания критика
+            boot = np.where(next_upgo >= nv, next_upgo, nv)
+            g_upgo = buf_rew[t] + args.gamma * non_term * boot
+            upgo_ret[t] = g_upgo
+            next_upgo = g_upgo
         ret = adv + buf_val
+        upgo_adv = upgo_ret - buf_val
 
         flat_obs = {k: buf_obs[k].reshape(T * N, *buf_obs[k].shape[2:]) for k in obs_keys}
         batch = {
@@ -919,6 +929,7 @@ def run_ppo(
             "p": buf_p.reshape(-1),
             "lp": buf_lp.reshape(-1),
             "adv": adv.reshape(-1),
+            "upgo_adv": upgo_adv.reshape(-1),
             "ret": ret.reshape(-1),
         }
         return cur_obs, cur_red_list, batch, ep_outcomes
@@ -1029,6 +1040,9 @@ def run_ppo(
 
             adv = batch["adv"]
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+            upgo_adv = batch["upgo_adv"]
+            upgo_adv = (upgo_adv - upgo_adv.mean()) / (upgo_adv.std() + 1e-8)
+            upgo_coef = float(getattr(args, "upgo_coef", 0.0))
 
             model.train()
             total_b = T * N
@@ -1075,6 +1089,10 @@ def run_ppo(
                     surr1 = ratio * adv_b.float()
                     surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b.float()
                     policy_loss = -torch.min(surr1, surr2).mean()
+                    if upgo_coef > 1e-6:
+                        upgo_b = torch.from_numpy(upgo_adv[idx]).to(device, non_blocking=True)
+                        upgo_loss = -(torch.clamp(ratio, max=1.0 + args.clip_eps) * upgo_b.float()).mean()
+                        policy_loss = (1.0 - upgo_coef) * policy_loss + upgo_coef * upgo_loss
                     value_loss = F.smooth_l1_loss(val, ret_b.float())
 
                     if ref_c_all is not None and kl_beta > 1e-6:
@@ -1249,6 +1267,9 @@ def main() -> None:
     ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
     ap.add_argument("--league-seed-checkpoint", type=str, default=None, help="Один или несколько чекпоинтов через запятую (ckpt1.pt,ckpt2.pt), добавляемых в PFSP-лигу со старта")
     ap.add_argument("--exploiter-target", type=Path, default=None, help="Режим AlphaStar Main Exploiter: 100%% selfplay против фиксированного Main Agent для поиска его слабостей")
+    ap.add_argument("--upgo-coef", type=float, default=0.0, help="Доля AlphaStar UPGO (Upgoing Policy Update, например 0.35) в policy_loss")
+    ap.add_argument("--skip-forced-wait", action="store_true", help="Decision-Point Stepping: пропускать тики, где у игрока (и в selfplay у врага) нет ходов кроме WAIT")
+    ap.add_argument("--action-delay-prob", type=float, default=0.0, help="Action-Delay DR: вероятность 1-тиковой (0.5с) задержки исполнения хода под реальный телефон")
     ap.add_argument("--no-dr", action="store_true", help="Отключить Domain Randomization (чистая среда для максимального пика силы)")
     ap.add_argument("--amp", action="store_true", help="Включить bfloat16 AMP на L4/A100")
     ap.add_argument("--seed", type=int, default=42)
