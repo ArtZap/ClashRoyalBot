@@ -21,8 +21,10 @@ from ai_bot.policy.encoder_v2 import (
     factored_to_flat_action_id,
     merge_sim_mask_v2,
 )
+from ai_bot.policy.params import UniversalParams
 from ai_bot.policy.tactical import SmartTacticalPolicy
 from ai_bot.policy.universal import UniversalPolicy
+from ai_bot.state.schema import Action
 from ai_bot.training.deck_gen import sample_decks
 from ai_bot.training.selfplay import (
     _engine_card_names,
@@ -294,6 +296,109 @@ class SimOpponentDeckTracker:
         return known_hand, list(self._seen_order)
 
 
+_PUNISH_BRIDGE_CARDS: frozenset[str] = frozenset({
+    "hog-rider", "ram-rider", "battle-ram", "royal-hogs", "wall-breakers",
+    "bandit", "dark-prince", "prince", "balloon", "lumberjack",
+    "elite-barbarians", "royal-giant", "skeleton-barrel", "royal-ghost",
+    "mini-pekka", "boss-bandit", "golden-knight", "mighty-miner",
+})
+_PUNISH_REMOTE_CARDS: frozenset[str] = frozenset({
+    "goblin-barrel", "miner", "goblin-drill",
+})
+
+
+class _PunishAggroPolicy:
+    """Агрессивный оппонент: наказывает противоположный фланг, если враг поставил дорогого юнита в тылу."""
+
+    def __init__(self, base: UniversalPolicy) -> None:
+        self.base = base
+
+    def select_action(self, state) -> Action:
+        from ai_bot.policy.base import NON_UNIT_CLASSES, get_card_cost
+        from ai_bot.state.card_db import canon, load_db
+
+        # Не наказываем, если на своей половине уже есть угроза врага
+        if not any(u.team == "enemy" and u.y >= 17.5 and canon(u.name) not in NON_UNIT_CLASSES for u in state.units):
+            db = load_db()
+            heavy_x: float | None = None
+            for u in state.units:
+                if u.team != "enemy" or u.y > 9.5:
+                    continue
+                slug = canon(u.name)
+                if not slug or slug in NON_UNIT_CLASSES:
+                    continue
+                info = db.get(slug)
+                if info is not None and info.kind == "building":
+                    continue
+                cost = float(info.cost) if info is not None else float(get_card_cost(slug, default_cost=3))
+                if cost >= 5.0:
+                    heavy_x = float(u.x)
+                    break
+
+            if heavy_x is not None:
+                # Наказываем противоположный фланг
+                opp_right = heavy_x < 9.0
+                if opp_right and state.towers.enemy_right <= 0.0 and state.towers.enemy_left > 0.0:
+                    opp_right = False
+                elif (not opp_right) and state.towers.enemy_left <= 0.0 and state.towers.enemy_right > 0.0:
+                    opp_right = True
+                tx = 14.5 if opp_right else 3.5
+
+                for slot, cname in enumerate(state.hand):
+                    slug = canon(cname)
+                    if slug not in _PUNISH_BRIDGE_CARDS and slug not in _PUNISH_REMOTE_CARDS:
+                        continue
+                    cost = float(get_card_cost(slug, default_cost=4))
+                    if state.ally_elixir >= cost + 0.15:
+                        ty = 6.5 if slug in _PUNISH_REMOTE_CARDS else 17.5
+                        return Action(slot=slot, tile_x=tx, tile_y=ty)
+
+        return self.base.select_action(state)
+
+
+def _build_diverse_universal_pool() -> tuple[list[Any], np.ndarray]:
+    """Пул из 4 стилей оппонентов (PSRO/Style-Diverse Pool) для борьбы с однородностью self-play."""
+    balanced = UniversalPolicy(score_aware=True)
+    aggro_rush = _PunishAggroPolicy(
+        UniversalPolicy(
+            params=UniversalParams(
+                push_base_1x=6.2,
+                push_base_2x=5.2,
+                fast_push_min=4.2,
+                push_vs_counter=7.0,
+                cycle_min_elixir=7.2,
+                support_min_elixir=3.0,
+            ),
+            score_aware=True,
+        )
+    )
+    patient_beatdown = UniversalPolicy(
+        params=UniversalParams(
+            push_base_1x=9.5,
+            push_base_2x=8.2,
+            push_vs_counter=9.8,
+            fast_push_min=7.5,
+            support_min_elixir=3.0,
+            cycle_min_elixir=9.6,
+        ),
+        score_aware=True,
+    )
+    control_turtle = UniversalPolicy(
+        params=UniversalParams(
+            push_base_1x=9.2,
+            push_base_2x=7.8,
+            push_vs_counter=9.8,
+            lead_hold_sec=75.0,
+            trail_push_sec=45.0,
+            cycle_min_elixir=9.0,
+        ),
+        score_aware=True,
+    )
+    pool = [balanced, aggro_rush, patient_beatdown, control_turtle]
+    weights = np.array([0.40, 0.20, 0.20, 0.20], dtype=np.float64)
+    return pool, weights
+
+
 def _worker_loop(
     conn: Connection,
     worker_id: int,
@@ -326,7 +431,7 @@ def _worker_loop(
     par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator, action_parser=parser)
     eng = par.engine
 
-    univ_pol = UniversalPolicy()
+    univ_pool, univ_weights = _build_diverse_universal_pool()
     tact_pol = SmartTacticalPolicy()
     basic_opps = [
         royalegym.DefendOpponent(),
@@ -337,6 +442,7 @@ def _worker_loop(
 
     opp_probs = dict(init_opp_probs)
     cur_opp_kind = "universal"
+    cur_univ_opp = univ_pool[0]
     cur_basic_opp = basic_opps[0]
     last_raw_obs: dict[str, dict[str, np.ndarray]] = {}
 
@@ -349,14 +455,16 @@ def _worker_loop(
     vel_trackers = (SimVelocityTracker(), SimVelocityTracker())
 
     def _pick_opponent() -> str:
-        nonlocal cur_basic_opp
+        nonlocal cur_basic_opp, cur_univ_opp
         kinds = list(opp_probs.keys())
         weights = np.array([max(0.0, float(opp_probs[k])) for k in kinds], dtype=np.float64)
         if weights.sum() <= 0:
             weights = np.ones_like(weights)
         weights /= weights.sum()
         kind = str(rng.choice(kinds, p=weights))
-        if kind == "bots":
+        if kind == "universal":
+            cur_univ_opp = univ_pool[int(rng.choice(len(univ_pool), p=univ_weights))]
+        elif kind == "bots":
             cur_basic_opp = basic_opps[int(rng.integers(0, len(basic_opps)))]
         return kind
 
@@ -414,7 +522,7 @@ def _worker_loop(
         red_mask = red_raw.get("action_mask")
         if cur_opp_kind == "universal":
             can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=1)
-            sim_aid = canonical_action_to_sim(encode_action_id(univ_pol.select_action(can)))
+            sim_aid = canonical_action_to_sim(encode_action_id(cur_univ_opp.select_action(can)))
             if red_mask is not None and not red_mask[sim_aid]:
                 return 0
             return sim_aid
