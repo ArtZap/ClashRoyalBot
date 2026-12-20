@@ -57,9 +57,9 @@ DEFAULTS: dict = {
     "usb_vpn": True,
     "policy": "neural",
     "checkpoint": str(_DEFAULT_CKPT),
-    "temperature": 0.40,
+    "temperature": 0.25,
     "tile_temp": 0.15,
-    "cooldown": 0.90,
+    "cooldown": 0.75,
     "play_mode": "tap",
     "record": True,
     "auto_menu": False,
@@ -72,9 +72,9 @@ DEFAULTS: dict = {
     "sync_profile": False,
     "deck_prior": True,
     "verify_plays": True,
-    "stream_fps": 15,
-    "ui_fps": 15,
-    "imgsz": 640,
+    "stream_fps": 10,
+    "ui_fps": 10,
+    "imgsz": 512,
 }
 
 CSS = b"""
@@ -355,7 +355,7 @@ class BotLauncherWindow(Gtk.Window):
         self._add_switch(grid3, 4, "Deck prior (8 карт)", "deck_prior")
         self._add_switch(grid3, 5, "Проверка тапов (verify)", "verify_plays")
         self._add_spin(grid3, 6, "Tower missing (сек):", "tower_missing_sec", 0.0, 10.0, 0.5, digits=1)
-        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["640", "512"])
+        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["640", "512", "480"])
 
         # Предпросмотр команды
         self._preview_lbl = Gtk.Label(xalign=0.0)

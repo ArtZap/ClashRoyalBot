@@ -147,6 +147,7 @@ class HandRecognizer:
         result: list[str] = []
         evo_flags: list[bool] = []
         hero_flags: list[bool] = []
+        slot_meta: list[tuple[float, np.ndarray, float]] = []  # (score, pool, min_score_eff)
         for row_i, crop in enumerate(crops):
             row = scores[row_i]
             u_idx = int(row.argmax())
@@ -190,6 +191,43 @@ class HandRecognizer:
             result.append(base_name)
             evo_flags.append(is_evo)
             hero_flags.append(is_hero)
+            slot_meta.append((sc if base_name != "unknown" else -1.0, pool, min_score_eff))
+
+        # В Clash Royale в 4 слотах руки не может быть двух одинаковых карт одновременно:
+        # при дубликате оставляем карту в слоте с максимальным скором, а остальным даём лучшего свободного кандидата.
+        for _ in range(len(result)):
+            seen: dict[str, int] = {}
+            dup_slot: int | None = None
+            for i, name in enumerate(result):
+                if name == "unknown":
+                    continue
+                if name not in seen:
+                    seen[name] = i
+                else:
+                    prev_i = seen[name]
+                    loser = i if slot_meta[prev_i][0] >= slot_meta[i][0] else prev_i
+                    dup_slot = loser
+                    break
+            if dup_slot is None:
+                break
+            taken = {n for j, n in enumerate(result) if j != dup_slot and n != "unknown"}
+            _, pool, min_sc = slot_meta[dup_slot]
+            order = np.argsort(pool)[::-1]
+            replacement = "unknown"
+            rep_evo, rep_hero, rep_sc = False, False, -1.0
+            for cand_idx in order:
+                c_sc = float(pool[cand_idx])
+                if c_sc < min_sc:
+                    break
+                c_base, c_evo, c_hero = self._strip_variant(self._names[int(cand_idx)])
+                if c_base not in taken:
+                    replacement, rep_evo, rep_hero, rep_sc = c_base, c_evo, c_hero, c_sc
+                    break
+            result[dup_slot] = replacement
+            evo_flags[dup_slot] = rep_evo
+            hero_flags[dup_slot] = rep_hero
+            slot_meta[dup_slot] = (rep_sc, pool, min_sc)
+
         self.last_evo_ready = evo_flags
         self.last_is_hero = hero_flags
         return result
