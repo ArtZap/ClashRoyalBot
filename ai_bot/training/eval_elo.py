@@ -173,18 +173,18 @@ def play_matchup(
                 raw_obs, _, terms, truncs, infos = par.step(acts)
                 done = any(terms.values()) or any(truncs.values())
 
-            winner = infos.get("blue", {}).get("winner")
-            a_side = "blue" if a_team == 0 else "red"
-            b_side = "red" if a_team == 0 else "blue"
+            blue_out = int(infos.get("blue", {}).get("outcome", 0))
+            a_out = blue_out if a_team == 0 else -blue_out
             rec = by_arch.setdefault(arch_label, [0, 0])
             rec[1] += 1
-            if winner == a_side:
+            if a_out > 0:
                 w_a += 1
                 rec[0] += 1
-            elif winner == b_side:
+            elif a_out < 0:
                 l_a += 1
             else:
                 d_a += 1
+    par.close()
     return w_a, l_a, d_a, by_arch
 
 
