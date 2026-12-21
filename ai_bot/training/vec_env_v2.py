@@ -26,6 +26,7 @@ from ai_bot.policy.tactical import SmartTacticalPolicy
 from ai_bot.policy.universal import UniversalPolicy
 from ai_bot.state.schema import Action
 from ai_bot.training.deck_gen import sample_decks
+from ai_bot.training.ghost_opponents import GhostReplayPolicy, load_ghost_pool
 from ai_bot.training.selfplay import (
     _engine_card_names,
     battle_state_to_canonical_for_team,
@@ -160,6 +161,31 @@ HERO_CAPABLE_NAMES: frozenset[str] = frozenset({
     "MiniPekka", "IceWizard", "DarkPrince", "Bowler", "IceGolemite", "MegaMinion",
     "ElectroWizard", "EliteArcher", "Berserker", "Tombstone", "BarbLog",
 })
+
+
+class _RedDeckOverrideMutator:
+    """Позволяет подменить колоду red-игрока на реальную колоду из GhostMatch."""
+
+    def __init__(self, base_mutator) -> None:
+        self._base = base_mutator
+        self.red_deck_override: list[int] | None = None
+
+    def build(self, rng, cards):
+        setup = self._base.build(rng, cards)
+        if self.red_deck_override is None or len(setup.decks) < 2:
+            return setup
+        return royalegym.MatchSetup(
+            decks=[list(setup.decks[0]), list(self.red_deck_override)],
+            shuffle=setup.shuffle,
+            start_tick=setup.start_tick,
+            elixir_milli=setup.elixir_milli,
+            tower_hp=setup.tower_hp,
+            spawns=setup.spawns,
+            crowns_from_destroyed_towers=setup.crowns_from_destroyed_towers,
+            forms=getattr(setup, "forms", None),
+            levels=getattr(setup, "levels", None),
+            tower_levels=getattr(setup, "tower_levels", None),
+        )
 
 
 class _FormsAndLevelsMutator:
@@ -414,19 +440,21 @@ def _worker_loop(
     dr_strong: bool = False,
     skip_forced_wait: bool = False,
     action_delay_prob: float = 0.0,
+    ghost_file: str | None = None,
 ) -> None:
     rng = np.random.default_rng(seed + worker_id * 1009)
     engine = royalegym.RustEngine()
     base_mutator = _build_balanced_mutator(engine, deck_mode, any_decks, twink_prob)
+    red_override_mut = _RedDeckOverrideMutator(base_mutator)
     cards = engine.cards() if callable(engine.cards) else engine.cards
     id_to_name = {c.card_id: c.name for c in cards}
+    champ_cids = {c.card_id for c in cards if getattr(c, "champion", False)}
     if enable_forms or level_spread > 0:
         evo_cids = {c.card_id for c in cards if getattr(c, "evo_cycle", 0) > 0}
         hero_cids = {c.card_id for c in cards if c.name in HERO_CAPABLE_NAMES}
-        champ_cids = {c.card_id for c in cards if getattr(c, "champion", False)}
-        mutator = _FormsAndLevelsMutator(base_mutator, evo_cids, hero_cids, champ_cids, enable_forms=enable_forms, level_spread=level_spread)
+        mutator = _FormsAndLevelsMutator(red_override_mut, evo_cids, hero_cids, champ_cids, enable_forms=enable_forms, level_spread=level_spread)
     else:
-        mutator = base_mutator
+        mutator = red_override_mut
     parser = royalegym.TileActionParser(ability_buttons=enable_forms)
     par = royalegym.ClashParallelEnv(engine=engine, state_mutator=mutator, action_parser=parser)
     eng = par.engine
@@ -439,8 +467,12 @@ def _worker_loop(
         royalegym.PatientOpponent(),
         royalegym.RandomLegalOpponent(),
     ]
+    ghost_pool = load_ghost_pool(ghost_file, cards, champ_cids) if ghost_file else []
+    ghost_pol = GhostReplayPolicy()
 
     opp_probs = dict(init_opp_probs)
+    if not ghost_pool:
+        opp_probs.pop("ghost", None)
     cur_opp_kind = "universal"
     cur_univ_opp = univ_pool[0]
     cur_basic_opp = basic_opps[0]
@@ -462,10 +494,15 @@ def _worker_loop(
             weights = np.ones_like(weights)
         weights /= weights.sum()
         kind = str(rng.choice(kinds, p=weights))
+        red_override_mut.red_deck_override = None
         if kind == "universal":
             cur_univ_opp = univ_pool[int(rng.choice(len(univ_pool), p=univ_weights))]
         elif kind == "bots":
             cur_basic_opp = basic_opps[int(rng.integers(0, len(basic_opps)))]
+        elif kind == "ghost" and ghost_pool:
+            gm = ghost_pool[int(rng.integers(0, len(ghost_pool)))]
+            ghost_pol.reset(gm)
+            red_override_mut.red_deck_override = list(gm.deck_cids)
         return kind
 
     def _encode_team(team: int, sim_mask: np.ndarray | None, dr: bool) -> tuple[dict[str, np.ndarray], Any]:
@@ -532,6 +569,8 @@ def _worker_loop(
             if red_mask is not None and not red_mask[sim_aid]:
                 return 0
             return sim_aid
+        if cur_opp_kind == "ghost":
+            return ghost_pol.act(eng.state(), red_mask, id_to_name, univ_pool[0])
         return int(cur_basic_opp.act(red_raw, red_mask, rng))
 
     delayed_blue_sim = 0
@@ -647,12 +686,13 @@ class SubprocClashVecEnv:
         dr_strong: bool = False,
         skip_forced_wait: bool = False,
         action_delay_prob: float = 0.0,
+        ghost_file: str | None = None,
     ) -> None:
         self.num_envs = num_envs
         self._init_probs = dict(opp_probs or {"selfplay": 0.45, "universal": 0.35, "tactical": 0.15, "bots": 0.05})
         self._worker_cfg = (
             seed, domain_randomization, deck_mode, any_decks, twink_prob,
-            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob,
+            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob, ghost_file,
         )
         self._respawn_count = 0
         self._ctx = mp.get_context("spawn")
@@ -666,7 +706,7 @@ class SubprocClashVecEnv:
     def _spawn_worker(self, worker_id: int, seed_override: int) -> tuple[Connection, mp.Process]:
         (
             _, dr, deck_mode, any_decks, twink_prob,
-            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob,
+            enable_forms, level_spread, reward_mode, dr_strong, skip_forced_wait, action_delay_prob, ghost_file,
         ) = self._worker_cfg
         parent_c, child_c = self._ctx.Pipe()
         p = self._ctx.Process(
@@ -674,7 +714,7 @@ class SubprocClashVecEnv:
             args=(
                 child_c, worker_id, seed_override, dr, deck_mode, any_decks, twink_prob,
                 dict(self._init_probs), enable_forms, level_spread, reward_mode, dr_strong,
-                skip_forced_wait, action_delay_prob,
+                skip_forced_wait, action_delay_prob, ghost_file,
             ),
             daemon=True,
         )

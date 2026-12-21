@@ -99,6 +99,7 @@ def main() -> None:
     parser.add_argument("--cooldown", type=float, default=0.9, help="Мин. пауза (сек) между постановками карт")
     parser.add_argument("--temperature", type=float, default=0.7, help="neural: температура выбора КАРТЫ/WAIT")
     parser.add_argument("--tile-temp", type=float, default=0.30, help="neural: температура выбора КЛЕТКИ (0 = argmax, -1 = старый полный сэмплинг)")
+    parser.add_argument("--wait-bias", type=float, default=0.0, help="neural v2: сдвиг логита WAIT при низкой температуре (>0 терпеливее, <0 активнее)")
     parser.add_argument("--tank-guard-elixir", type=float, default=0.0, help="neural: не ставить Giant/Golem без саппорта при эликсире ниже X (0 = выключено; пробуйте 6.5)")
     parser.add_argument(
         "--online-learn",
@@ -199,6 +200,7 @@ def main() -> None:
             temperature=args.temperature,
             tile_temperature=(None if args.tile_temp < 0 else args.tile_temp),
             tank_guard_elixir=args.tank_guard_elixir,
+            wait_bias=args.wait_bias,
         )
     elif args.policy == "universal":
         print(f"Активирована универсальная политика {UNIVERSAL_VERSION} (любая колода + OpponentTracker)")

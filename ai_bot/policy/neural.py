@@ -29,6 +29,7 @@ class NeuralPolicy(Policy):
         temperature: float = 0.7,
         tile_temperature: float | None = 0.30,
         tank_guard_elixir: float = 0.0,
+        wait_bias: float = 0.0,
     ) -> None:
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self.deterministic = deterministic
@@ -37,6 +38,7 @@ class NeuralPolicy(Policy):
         # None = старое поведение (один Categorical по всем 2305 действиям; даёт «размазанные» позиции).
         self.tile_temperature = tile_temperature
         self.tank_guard_elixir = tank_guard_elixir  # 0 = выкл.; иначе не ставить «голый» Giant ниже этого эликсира
+        self.wait_bias = float(wait_bias)  # калибровка логита WAIT для низкой температуры (>0 терпеливее, <0 активнее)
 
         ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
         self.arch = str(ckpt.get("arch", "v1"))
@@ -308,6 +310,7 @@ class NeuralPolicy(Policy):
             deterministic=self.deterministic,
             temperature=max(0.1, self.temperature),
             pos_temperature=max(0.05, pos_temp),
+            wait_bias=self.wait_bias,
         )
         c_id = int(card_act.item())
         p_id = int(pos_act.item())

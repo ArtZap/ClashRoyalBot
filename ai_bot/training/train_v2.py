@@ -797,6 +797,10 @@ def run_ppo(
         "tactical": args.opp_tactical,
         "bots": args.opp_bots,
     }
+    ghost_file_arg = getattr(args, "ghost_file", None)
+    opp_ghost = float(getattr(args, "opp_ghost", 0.0))
+    if ghost_file_arg and opp_ghost > 0.0:
+        init_opp_probs["ghost"] = opp_ghost
     vec_env = SubprocClashVecEnv(
         num_envs=args.num_envs,
         seed=args.seed,
@@ -811,6 +815,7 @@ def run_ppo(
         dr_strong=getattr(args, "dr_strong", False),
         skip_forced_wait=getattr(args, "skip_forced_wait", False),
         action_delay_prob=float(getattr(args, "action_delay_prob", 0.0)),
+        ghost_file=(str(ghost_file_arg) if ghost_file_arg else None),
     )
 
     # PFSP Self-play лига прошлых чекпоинтов: каждый слот = [state_dict, wins, games, label]
@@ -1253,6 +1258,8 @@ def main() -> None:
     ap.add_argument("--opp-universal", type=float, default=0.35)
     ap.add_argument("--opp-tactical", type=float, default=0.15)
     ap.add_argument("--opp-bots", type=float, default=0.0)
+    ap.add_argument("--opp-ghost", type=float, default=0.0, help="Доля матчей против Ghost Opponents (реальных человеческих реплеев)")
+    ap.add_argument("--ghost-file", type=Path, default=None, help="Путь к ghosts.jsonl (создаётся через python -m ai_bot.training.ghost_opponents)")
     ap.add_argument("--eval-interval", type=int, default=100_000)
     ap.add_argument("--league-interval", type=int, default=50_000)
     ap.add_argument("--league-wr-margin", type=float, default=2.0, help="Макс. отставание от best_wr (п.п.) для допуска чекпоинта в PFSP-лигу")

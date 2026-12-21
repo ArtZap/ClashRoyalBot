@@ -59,6 +59,7 @@ DEFAULTS: dict = {
     "checkpoint": str(_DEFAULT_CKPT),
     "temperature": 0.25,
     "tile_temp": 0.15,
+    "wait_bias": 0.0,
     "cooldown": 0.75,
     "play_mode": "tap",
     "record": True,
@@ -168,6 +169,7 @@ def build_command(cfg: dict) -> list[str]:
         "--calibration", str(cfg["calibration"]),
         "--temperature", f"{float(cfg['temperature']):.2f}",
         "--tile-temp", f"{float(cfg['tile_temp']):.2f}",
+        "--wait-bias", f"{float(cfg.get('wait_bias', 0.0)):.2f}",
         "--cooldown", f"{float(cfg['cooldown']):.2f}",
         "--play-mode", str(cfg["play_mode"]),
         "--read-timer", "on" if cfg["read_timer"] else "off",
@@ -330,8 +332,9 @@ class BotLauncherWindow(Gtk.Window):
 
         self._add_spin(grid1, 2, "Температура карты:", "temperature", 0.05, 1.5, 0.05, digits=2)
         self._add_spin(grid1, 3, "Температура клетки:", "tile_temp", 0.0, 1.0, 0.05, digits=2)
-        self._add_spin(grid1, 4, "Кулдаун ходов (сек):", "cooldown", 0.3, 3.0, 0.1, digits=2)
-        self._add_combo(grid1, 5, "Режим клика:", "play_mode", ["tap", "drag"])
+        self._add_spin(grid1, 4, "Сдвиг WAIT (bias):", "wait_bias", -3.0, 3.0, 0.10, digits=2)
+        self._add_spin(grid1, 5, "Кулдаун ходов (сек):", "cooldown", 0.3, 3.0, 0.1, digits=2)
+        self._add_combo(grid1, 6, "Режим клика:", "play_mode", ["tap", "drag"])
 
         # 2. Две колонки: «Режим и нагрузка» + «Зрение и трекеры»
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

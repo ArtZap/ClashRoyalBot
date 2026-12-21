@@ -377,6 +377,7 @@ class UniversalClashNet(nn.Module):
         deterministic: bool = False,
         temperature: float = 1.0,
         pos_temperature: float = 1.0,
+        wait_bias: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Возвращает (card_act, pos_act, total_log_prob, value)."""
         card_logits, pos_logits, value = self.forward_dict(obs)
@@ -384,6 +385,9 @@ class UniversalClashNet(nn.Module):
         card_logits = card_logits.float()
         pos_logits = pos_logits.float()
         value = value.float()
+        if wait_bias != 0.0:
+            card_logits = card_logits.clone()
+            card_logits[:, 0] = card_logits[:, 0] + float(wait_bias)
 
         with torch.amp.autocast(device_type=card_logits.device.type, enabled=False):
             if deterministic:
