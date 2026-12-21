@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -160,6 +161,8 @@ def main() -> None:
                         help="Не учиться и не адаптироваться на боях с сомнительным результатом")
     parser.add_argument("--read-timer", choices=["on", "off"], default="off",
                         help="Читать часы боя с экрана (кадр 600x1000), иначе считать от первого кадра")
+    parser.add_argument("--keep-adb", action="store_true",
+                        help="Не выключать adb сервер и gnirehtet при остановке бота")
     args = parser.parse_args()
     battle_clock = BattleClock() if args.read_timer == "on" else None
 
@@ -840,6 +843,28 @@ def main() -> None:
             cv2.destroyAllWindows()
         if log_file is not None:
             log_file.close()
+        if not restart_requested and not args.keep_adb:
+            try:
+                subprocess.run(
+                    ["pkill", "-x", "gnirehtet"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            try:
+                subprocess.run(
+                    ["adb", "kill-server"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                print("[CLEANUP] ADB сервер и USB-VPN остановлены.")
+            except Exception:
+                pass
 
     if restart_requested:
         os.execv(sys.executable, [sys.executable, *sys.argv])
