@@ -64,8 +64,12 @@ class HandRecognizer:
                 img = cv2.imread(str(path))
                 if img is not None:
                     self.templates[path.stem] = self._prep_vec(img)
-        if tdir.exists():
+        if tdir.exists() and tdir != all_dir:
             for path in sorted(tdir.glob("*.png")):
+                # Не перезаписываем чистые официальные PNG из card_templates_all старыми планшетными кропами;
+                # подхватываем только отсутствующие там варианты (например, valkyrie-hero.png)
+                if path.stem in self.templates:
+                    continue
                 img = cv2.imread(str(path))
                 if img is not None:
                     self.templates[path.stem] = self._prep_vec(img)
