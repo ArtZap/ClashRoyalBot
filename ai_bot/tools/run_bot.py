@@ -81,10 +81,15 @@ DEFAULT_DEPLOY_SEC = 1.35
 
 
 def is_in_battle(units, elixir: float, hand: list[str]) -> bool:
-    """Бой активен только если видна хотя бы одна башня, >= 2 разные карты в руке И есть эликсир (>= 0.3)."""
-    has_tower = any("tower" in u.name.lower() and "bar" not in u.name.lower() for u in units)
+    """Бой активен если есть эликсир + карты в руке (2+ с башней/tower-bar, либо 3+ при эликсире >= 1.0)."""
     unique_cards = {c for c in hand if c != "unknown"}
-    return has_tower and len(unique_cards) >= 2 and elixir >= 0.3
+    if elixir < 0.3 or len(unique_cards) < 2:
+        return False
+    has_tower = any("tower" in u.name.lower() for u in units)
+    if has_tower:
+        return True
+    # На ранних аренах / нестандартных скинах YOLO может не видеть башни, но 3+ карт в руке + эликсир >= 1.0 — 100% бой
+    return len(unique_cards) >= 3 and elixir >= 1.0
 
 
 def main() -> None:
