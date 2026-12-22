@@ -26,7 +26,7 @@ from ai_bot.policy.neural import NeuralPolicy  # noqa: E402
 from ai_bot.policy.rule_based import RuleBasedPolicy  # noqa: E402
 from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
 from ai_bot.policy.universal import POLICY_VERSION as UNIVERSAL_VERSION, UniversalPolicy  # noqa: E402
-from ai_bot.state.schema import Action, CanonicalState, OpponentEstimate, TowerState, UnitEntity  # noqa: E402
+from ai_bot.state.schema import Action, CanonicalState, OpponentEstimate, RecentPlayTracker, TowerState, UnitEntity  # noqa: E402
 from ai_bot.state.tracker import OpponentTracker  # noqa: E402
 from ai_bot.state.velocity import UnitVelocityTracker  # noqa: E402
 from ai_bot.tools.hud import dashboard_hit_test, render_dashboard  # noqa: E402
@@ -193,6 +193,7 @@ def main() -> None:
     own_cycle = OwnCycleTracker(deck=deck_allowed, normalize=_slug)
     anomaly = AnomalyDumper(ROOT / "ai_bot" / "logs" / "anomalies") if args.dump_anomalies == "on" else None
     tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
+    recent_tracker = RecentPlayTracker()
     vel_tracker = UnitVelocityTracker()
     tower_est = TowerEstimator(missing_sec=args.tower_missing_sec or None, monotonic=args.tower_monotonic == "on")
     elixir_filter = ElixirFilter() if args.elixir_filter == "on" else None
@@ -406,6 +407,7 @@ def main() -> None:
 
             if in_battle and not was_in_battle:
                 tracker.reset()
+                recent_tracker.reset()
                 vel_tracker.reset()
                 tower_est.reset()
                 if elixir_filter is not None:
@@ -464,6 +466,9 @@ def main() -> None:
             if in_battle and elapsed_battle > 10.0 and menu_auto is not None:
                 menu_auto.mark_battle_active(towers)
             opp = tracker.update(ts, units, elixir_rate=elixir_rate) if in_battle else OpponentEstimate()
+            if in_battle and tracker.last_new_plays:
+                for p_card, p_x, p_y in tracker.last_new_plays:
+                    recent_tracker.record(p_card, False, p_x, p_y, ts)
 
             # elixir остаётся сырым (верификатор, аномалии), политика видит state_elixir
             state_elixir = elixir
@@ -496,6 +501,7 @@ def main() -> None:
                 hand_evo_ready=hand_evo,
                 hand_is_hero=hand_hero,
                 abilities=abilities,
+                recent_plays=recent_tracker.snapshot(ts) if in_battle else [],
             )
 
             with shared_lock:
@@ -571,6 +577,7 @@ def main() -> None:
                 elif action.slot is not None:
                     card_name = state.hand[action.slot]
                     deck_mem.record_play(card_name)
+                    recent_tracker.record(card_name, True, action.tile_x, action.tile_y, ts)
                     role = getattr(policy, "last_role", "general")
                     cur_move_id = move_eval.register_move(state, action, card_name, role=role)
                     mm, ss = divmod(int(elapsed_battle), 60)

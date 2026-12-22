@@ -34,6 +34,8 @@ NUM_ABILITY_BUTTONS = 3
 NUM_CARD_ACTIONS = 1 + 4 + NUM_ABILITY_BUTTONS  # 8: [WAIT, slot0..3, ability0..2]
 OPP_DECK_SLOTS = 8
 OPP_CARD_FEAT_DIM = CARD_FEAT_DIM + 2  # 24 стата карты + likely_in_hand + opp_affordable
+RECENT_PLAYS_SLOTS = 8
+RECENT_PLAY_FEAT_DIM = CARD_FEAT_DIM + 5  # 24 стата карты + is_ally + x/18 + y/32 + exp(-age/15) + min(age/60, 1)
 
 # Координаты 6 башен в канонической сетке (x, y)
 TOWER_LAYOUT: tuple[tuple[str, bool, bool, float, float], ...] = (
@@ -346,6 +348,24 @@ def encode_state_v2(
         opp_card_ids[k] = card_vocab_id(slug)
         opp_card_mask[k] = True
 
+    # 6. История последних розыгрышей (до 8 ходов: кто, что, куда и как давно сыграл — v7)
+    recent_plays = np.zeros((RECENT_PLAYS_SLOTS, RECENT_PLAY_FEAT_DIM), dtype=np.float32)
+    recent_play_card_ids = np.zeros((RECENT_PLAYS_SLOTS,), dtype=np.int64)
+    recent_play_mask = np.zeros((RECENT_PLAYS_SLOTS,), dtype=np.bool_)
+    for idx, rp in enumerate((state.recent_plays or ())[:RECENT_PLAYS_SLOTS]):
+        slug = canon(rp.card_name)
+        if not slug or slug == "unknown":
+            continue
+        age = max(0.0, float(rp.age_sec))
+        recent_plays[idx, :CARD_FEAT_DIM] = card_features_v2(slug)
+        recent_plays[idx, CARD_FEAT_DIM] = 1.0 if rp.is_ally else 0.0
+        recent_plays[idx, CARD_FEAT_DIM + 1] = float(np.clip(rp.x / ARENA_WIDTH_TILES, 0.0, 1.0))
+        recent_plays[idx, CARD_FEAT_DIM + 2] = float(np.clip(rp.y / ARENA_HEIGHT_TILES, 0.0, 1.0))
+        recent_plays[idx, CARD_FEAT_DIM + 3] = float(np.exp(-age / 15.0))
+        recent_plays[idx, CARD_FEAT_DIM + 4] = float(min(age / 60.0, 1.0))
+        recent_play_card_ids[idx] = card_vocab_id(slug)
+        recent_play_mask[idx] = True
+
     return {
         "spatial": spatial,
         "global_vec": global_vec,
@@ -357,6 +377,9 @@ def encode_state_v2(
         "opp_cards": opp_cards,
         "opp_card_ids": opp_card_ids,
         "opp_card_mask": opp_card_mask,
+        "recent_plays": recent_plays,
+        "recent_play_card_ids": recent_play_card_ids,
+        "recent_play_mask": recent_play_mask,
         "slot_mask": slot_mask,
         "pos_mask": pos_mask,
     }

@@ -24,6 +24,7 @@ from ai_bot.policy.encoder_v2 import (
     NUM_POSITIONS,
     OPP_CARD_FEAT_DIM,
     PRIV_STATE_DIM,
+    RECENT_PLAY_FEAT_DIM,
     SPATIAL_CHANNELS_V2,
 )
 from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES
@@ -73,6 +74,7 @@ class UniversalClashNet(nn.Module):
         n_layers: int = 3,
         spatial_channels: int = 96,
         id_dropout: float = 0.15,
+        use_history: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -80,6 +82,7 @@ class UniversalClashNet(nn.Module):
         self.n_layers = n_layers
         self.spatial_channels = spatial_channels
         self.id_dropout = id_dropout
+        self.use_history = bool(use_history)
 
         # Общий эмбеддинг ID карт (с dropout при обучении для опоры на числовые статы)
         self.card_id_emb = nn.Embedding(CARD_VOCAB_SIZE, d_model, padding_idx=0)
@@ -116,8 +119,21 @@ class UniversalClashNet(nn.Module):
         nn.init.normal_(self.opp_card_proj[-1].weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.opp_card_proj[-1].bias)
 
-        # Типы токенов: 0=global, 1=hand_slot (общий для всех 4!), 2=next_card, 3=entity, 4=opp_card
-        self.token_type_emb = nn.Embedding(5, d_model)
+        # История последних розыгрышей (v7): включается при use_history=True
+        if self.use_history:
+            self.history_proj = nn.Sequential(
+                nn.Linear(RECENT_PLAY_FEAT_DIM, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            nn.init.normal_(self.history_proj[-1].weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.history_proj[-1].bias)
+        else:
+            self.history_proj = None
+
+        # Типы токенов: 0=global, 1=hand_slot (общий для всех 4!), 2=next_card, 3=entity, 4=opp_card, [5=recent_play]
+        self.token_type_emb = nn.Embedding(6 if self.use_history else 5, d_model)
 
         # Entity + Hand + Global Transformer (46 токенов)
         enc_layer = nn.TransformerEncoderLayer(
@@ -250,6 +266,9 @@ class UniversalClashNet(nn.Module):
         opp_card_ids: torch.Tensor | None = None,
         opp_card_mask: torch.Tensor | None = None,
         priv_state: torch.Tensor | None = None,
+        recent_plays: torch.Tensor | None = None,
+        recent_play_card_ids: torch.Tensor | None = None,
+        recent_play_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Возвращает:
@@ -274,15 +293,29 @@ class UniversalClashNet(nn.Module):
 
         prefix_valid = torch.ones((B, 6), dtype=torch.bool, device=device)
         M = entities.shape[1]
+        tok_parts = [g_tok, h_tok, e_tok]
+        mask_parts = [prefix_valid, entity_mask.bool()]
         if opp_cards is not None and opp_card_ids is not None and opp_card_mask is not None:
             o_tok = self.opp_card_proj(opp_cards) + self._embed_card_ids(opp_card_ids) + self.token_type_emb(
                 torch.full((B, opp_cards.shape[1]), 4, dtype=torch.long, device=device)
             )
-            tokens = torch.cat([g_tok, h_tok, e_tok, o_tok], dim=1)
-            key_padding_mask = ~torch.cat([prefix_valid, entity_mask.bool(), opp_card_mask.bool()], dim=1)
-        else:
-            tokens = torch.cat([g_tok, h_tok, e_tok], dim=1)
-            key_padding_mask = ~torch.cat([prefix_valid, entity_mask.bool()], dim=1)
+            tok_parts.append(o_tok)
+            mask_parts.append(opp_card_mask.bool())
+        if (
+            self.use_history
+            and self.history_proj is not None
+            and recent_plays is not None
+            and recent_play_card_ids is not None
+            and recent_play_mask is not None
+        ):
+            r_tok = self.history_proj(recent_plays) + self._embed_card_ids(recent_play_card_ids) + self.token_type_emb(
+                torch.full((B, recent_plays.shape[1]), 5, dtype=torch.long, device=device)
+            )
+            tok_parts.append(r_tok)
+            mask_parts.append(recent_play_mask.bool())
+
+        tokens = torch.cat(tok_parts, dim=1)
+        key_padding_mask = ~torch.cat(mask_parts, dim=1)
 
         t_out = self.post_norm(self.transformer(tokens, src_key_padding_mask=key_padding_mask))
         g_out = t_out[:, 0]  # (B, d)
@@ -368,6 +401,9 @@ class UniversalClashNet(nn.Module):
             opp_card_ids=obs.get("opp_card_ids"),
             opp_card_mask=obs.get("opp_card_mask"),
             priv_state=obs.get("priv_state"),
+            recent_plays=obs.get("recent_plays"),
+            recent_play_card_ids=obs.get("recent_play_card_ids"),
+            recent_play_mask=obs.get("recent_play_mask"),
         )
 
     @torch.inference_mode()
@@ -477,7 +513,12 @@ class UniversalClashNet(nn.Module):
             pad = torch.zeros(cur[tk].shape[0] - sd[tk].shape[0], sd[tk].shape[1], dtype=sd[tk].dtype, device=sd[tk].device)
             sd[tk] = torch.cat([sd[tk], pad], dim=0)
         for key in cur:
-            if (key.startswith("ability_head.") or key.startswith("opp_card_proj.") or key.startswith("priv_critic_proj.")) and key not in sd:
+            if (
+                key.startswith("ability_head.")
+                or key.startswith("opp_card_proj.")
+                or key.startswith("priv_critic_proj.")
+                or key.startswith("history_proj.")
+            ) and key not in sd:
                 sd[key] = cur[key].to(dtype=ref_dtype)
         return super().load_state_dict(sd, strict=strict, **kwargs)
 
@@ -489,6 +530,7 @@ class UniversalClashNet(nn.Module):
             "n_layers": self.n_layers,
             "spatial_channels": self.spatial_channels,
             "id_dropout": self.id_dropout,
+            "use_history": self.use_history,
         }
 
 
@@ -500,4 +542,5 @@ def build_model_v2(cfg: dict | None = None) -> UniversalClashNet:
         n_layers=int(cfg.get("n_layers", 3)),
         spatial_channels=int(cfg.get("spatial_channels", 96)),
         id_dropout=float(cfg.get("id_dropout", 0.15)),
+        use_history=bool(cfg.get("use_history", False)),
     )

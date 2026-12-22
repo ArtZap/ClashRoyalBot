@@ -38,9 +38,14 @@ from ai_bot.policy.encoder import encode_action_id
 from ai_bot.policy.encoder_v2 import encode_state_v2, merge_sim_mask_v2
 from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2
 from ai_bot.state.card_db import canon
-from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action
+from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, RecentPlayTracker
 from ai_bot.training.selfplay import battle_state_to_canonical_for_team, canonical_action_to_sim
-from ai_bot.training.vec_env_v2 import HERO_CAPABLE_NAMES, SimOpponentDeckTracker, SimVelocityTracker
+from ai_bot.training.vec_env_v2 import (
+    HERO_CAPABLE_NAMES,
+    SimOpponentDeckTracker,
+    SimVelocityTracker,
+    record_sim_step_history,
+)
 
 IL_REPLAY_SHARD_URL = (
     "https://huggingface.co/datasets/VanguardX101/IL_Replay/"
@@ -327,6 +332,7 @@ def _redrive_worker(args: tuple) -> dict[str, Any]:
         "spatial", "global_vec", "entities", "entity_card_ids", "entity_mask",
         "hand", "hand_card_ids", "slot_mask", "pos_mask",
         "opp_cards", "opp_card_ids", "opp_card_mask",
+        "recent_plays", "recent_play_card_ids", "recent_play_mask",
     ]
     buckets: dict[str, list[np.ndarray]] = {k: [] for k in obs_keys}
     card_acts: list[int] = []
@@ -349,6 +355,7 @@ def _redrive_worker(args: tuple) -> dict[str, Any]:
         matched = [0, 0]
         opp_tracker = SimOpponentDeckTracker()
         vel_tracker = SimVelocityTracker()
+        hist_trackers = (RecentPlayTracker(), RecentPlayTracker())
         ep_samples: list[tuple[dict[str, np.ndarray], int, int]] = []
         done = False
         max_steps = 720  # 6 минут (360с)
@@ -394,6 +401,7 @@ def _redrive_worker(args: tuple) -> dict[str, Any]:
             w_can.opponent.known_hand = kh
             w_can.opponent.seen_cards = sc
             vel_tracker.apply(st, w_can, winner)
+            w_can.recent_plays = hist_trackers[winner].snapshot(float(cur_tick) / 20.0)
             w_obs = encode_state_v2(w_can)
             sm, pm = merge_sim_mask_v2(w_obs["slot_mask"], w_obs["pos_mask"], w_mask)
             w_obs["slot_mask"] = sm
@@ -407,6 +415,7 @@ def _redrive_worker(args: tuple) -> dict[str, Any]:
                 ep_samples.append((w_obs, 0, 0))
 
             try:
+                record_sim_step_history(st, sim_aids[0], sim_aids[1], id_to_name, hist_trackers)
                 raw_obs, _, terms, truncs, _ = par.step({"blue": sim_aids[0], "red": sim_aids[1]})
             except Exception:
                 done = True
@@ -625,6 +634,7 @@ def main() -> None:
     ap.add_argument("--n-heads", type=int, default=6)
     ap.add_argument("--n-layers", type=int, default=4)
     ap.add_argument("--spatial-channels", type=int, default=96)
+    ap.add_argument("--use-history", action="store_true", help="Включить v7 токены истории последних 8 ходов (recent_plays)")
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--wait-keep", type=float, default=0.22)
     ap.add_argument("--min-match-rate", type=float, default=0.55)
@@ -637,7 +647,16 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
-    shards = [int(x.strip()) for x in args.shards.split(",") if x.strip()]
+    shards: list[int] = []
+    for tok in args.shards.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            shards.extend(range(int(a), int(b) + 1))
+        else:
+            shards.append(int(tok))
     matches = load_matches_from_shards(shards, args.cache_dir, args.max_matches, min_plays=args.min_plays)
     if args.export_ghosts is not None:
         export_ghosts_from_matches(matches, args.export_ghosts)
@@ -664,8 +683,13 @@ def main() -> None:
             n_heads=args.n_heads,
             n_layers=args.n_layers,
             spatial_channels=args.spatial_channels,
+            use_history=args.use_history,
         ).to(device)
-        print(f"[HUMAN BC] Создана новая UniversalClashNet v2 ({sum(p.numel() for p in model.parameters()):,} params)")
+        print(
+            f"[HUMAN BC] Создана новая UniversalClashNet "
+            f"{'v7 (history)' if args.use_history else 'v2'} "
+            f"({sum(p.numel() for p in model.parameters()):,} params)"
+        )
 
     train_human_bc(
         model=model,

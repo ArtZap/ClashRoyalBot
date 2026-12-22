@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from ai_bot.state.card_db import card as card_info
+from ai_bot.state.schema import RecentPlayTracker
 from ai_bot.policy.encoder import encode_action_id
 from ai_bot.policy.encoder_v2 import (
     encode_state_v2,
@@ -38,6 +39,7 @@ from ai_bot.training.vec_env_v2 import (
     SimOpponentDeckTracker,
     SimVelocityTracker,
     _FormsAndLevelsMutator,
+    record_sim_step_history,
 )
 
 
@@ -138,6 +140,7 @@ def play_matchup(
             raw_obs, _ = par.reset(seed=seed_base + ep)
             opp_trs = [SimOpponentDeckTracker(), SimOpponentDeckTracker()]
             vel_trs = [SimVelocityTracker(), SimVelocityTracker()]
+            hist_trs = [RecentPlayTracker(), RecentPlayTracker()]
             a_deck = [id_to_name[cid] for cid in eng.state().players[a_team].deck]
             arch_label = deck_archetype([card_info(n) for n in a_deck]) if a_deck else "other"
 
@@ -156,6 +159,7 @@ def play_matchup(
                         can.opponent.known_hand = kh
                         can.opponent.seen_cards = sc
                         vel_trs[t_idx].apply(st, can, t_idx)
+                        can.recent_plays = hist_trs[t_idx].snapshot(float(getattr(st, "tick", 0)) / 20.0)
                         obs = encode_state_v2(can)
                         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], mask)
                         obs["slot_mask"] = sm
@@ -170,6 +174,7 @@ def play_matchup(
                         aid = 0
                     acts[key] = aid
 
+                record_sim_step_history(st, acts["blue"], acts["red"], id_to_name, hist_trs)
                 raw_obs, _, terms, truncs, infos = par.step(acts)
                 done = any(terms.values()) or any(truncs.values())
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import multiprocessing as mp
 import sys
 import time
@@ -44,7 +45,7 @@ from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2  # noqa: 
 from ai_bot.policy.tactical import SmartTacticalPolicy  # noqa: E402
 from ai_bot.policy.universal import UniversalPolicy  # noqa: E402
 from ai_bot.state.card_db import card as card_info  # noqa: E402
-from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES  # noqa: E402
+from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, RecentPlayTracker  # noqa: E402
 from ai_bot.training.deck_gen import archetype as deck_archetype  # noqa: E402
 from ai_bot.training.selfplay import (  # noqa: E402
     battle_state_to_canonical_for_team,
@@ -58,6 +59,7 @@ from ai_bot.training.vec_env_v2 import (  # noqa: E402
     SimVelocityTracker,
     SubprocClashVecEnv,
     _FormsAndLevelsMutator,
+    record_sim_step_history,
 )
 
 
@@ -686,6 +688,7 @@ def evaluate_holdout_v2(
             raw_obs, _ = par.reset(seed=seed_base + ep)
             opp_tr = SimOpponentDeckTracker()
             vel_tr = SimVelocityTracker()
+            hist_trs = [RecentPlayTracker(), RecentPlayTracker()]
             own_deck = [id_to_name[cid] for cid in eng.state().players[cand_team].deck]
             arch_label = deck_archetype([card_info(n) for n in own_deck]) if own_deck else "other"
             done = False
@@ -701,6 +704,7 @@ def evaluate_holdout_v2(
                         can.opponent.known_hand = kh
                         can.opponent.seen_cards = sc
                         vel_tr.apply(st, can, t_idx)
+                        can.recent_plays = hist_trs[t_idx].snapshot(float(getattr(st, "tick", 0)) / 20.0)
                         obs = encode_state_v2(can)
                         sm, pm = merge_sim_mask_v2(obs["slot_mask"], obs["pos_mask"], mask)
                         obs["slot_mask"] = sm
@@ -713,6 +717,7 @@ def evaluate_holdout_v2(
                     if mask is not None and not mask[aid]:
                         aid = 0
                     acts[key] = aid
+                record_sim_step_history(st, acts["blue"], acts["red"], id_to_name, hist_trs)
                 raw_obs, _, terms, truncs, infos = par.step(acts)
                 done = bool(terms["blue"] or truncs["blue"])
             blue_out = int(infos["blue"].get("outcome", 0))
@@ -818,18 +823,21 @@ def run_ppo(
         ghost_file=(str(ghost_file_arg) if ghost_file_arg else None),
     )
 
-    # PFSP Self-play лига прошлых чекпоинтов: каждый слот = [state_dict, wins, games, label]
+    # PFSP Self-play лига прошлых чекпоинтов (гетерогенная: поддерживает v6 и v7 в одной лиге):
+    # каждый слот = [state_dict, wins, games, label, model_cfg]
+    own_cfg = model.config_dict()
     league: deque[list] = deque(maxlen=24)
     exploiter_target = getattr(args, "exploiter_target", None)
     if exploiter_target is not None and Path(exploiter_target).exists():
         # Режим AlphaStar Main Exploiter: фиксируем лигу только на целевом Main Agent
         t_ckpt = torch.load(str(exploiter_target), map_location="cpu", weights_only=False)
-        league.append([t_ckpt["model_state_dict"], 0, 0, f"TARGET:{Path(exploiter_target).name}"])
+        t_cfg = t_ckpt.get("model_config") or own_cfg
+        league.append([t_ckpt["model_state_dict"], 0, 0, f"TARGET:{Path(exploiter_target).name}", t_cfg])
         init_opp_probs = {"selfplay": 1.0, "universal": 0.0, "tactical": 0.0, "bots": 0.0}
         vec_env.set_opp_probs(init_opp_probs)
         print(f"[EXPLOITER] Режим AlphaStar Main Exploiter против {Path(exploiter_target).name} (100% selfplay)")
     else:
-        league.append([{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, 0, 0, "init"])
+        league.append([{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, 0, 0, "init", own_cfg])
         seed_opp_raw = getattr(args, "league_seed_checkpoint", None)
         if seed_opp_raw:
             for item in str(seed_opp_raw).split(","):
@@ -838,13 +846,28 @@ def run_ppo(
                     continue
                 try:
                     s_ckpt = torch.load(str(p_item), map_location="cpu", weights_only=False)
-                    league.append([s_ckpt["model_state_dict"], 0, 0, p_item.name])
-                    print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {p_item.name}")
+                    s_cfg = s_ckpt.get("model_config") or own_cfg
+                    league.append([s_ckpt["model_state_dict"], 0, 0, p_item.name, s_cfg])
+                    print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {p_item.name} (history={bool(s_cfg.get('use_history', False))}, L={s_cfg.get('n_layers', '?')})")
                 except Exception as exc:
                     print(f"[LEAGUE] Не удалось загрузить league-seed-checkpoint {p_item}: {exc}")
-    opp_model = copy.deepcopy(model).to(device).eval()
-    for p in opp_model.parameters():
-        p.requires_grad_(False)
+
+    opp_model_cache: dict[str, UniversalClashNet] = {}
+
+    def _load_opp_from_league(idx: int) -> UniversalClashNet:
+        entry = league[idx]
+        sd, cfg = entry[0], (entry[4] if len(entry) > 4 and entry[4] is not None else own_cfg)
+        cfg_key = json.dumps(cfg, sort_keys=True)
+        m = opp_model_cache.get(cfg_key)
+        if m is None:
+            m = build_model_v2(cfg).to(device).eval()
+            for p in m.parameters():
+                p.requires_grad_(False)
+            opp_model_cache[cfg_key] = m
+        m.load_state_dict({k: v.to(device, non_blocking=True) for k, v in sd.items()})
+        return m
+
+    opp_model = _load_opp_from_league(0)
 
     obs, red_obs_list = vec_env.reset()
     obs_keys = list(obs.keys())
@@ -1023,8 +1046,7 @@ def run_ppo(
                 )
                 weights /= weights.sum()
                 chosen_idx = int(rng_py.choice(len(league), p=weights))
-                chosen_sd = league[chosen_idx][0]
-                opp_model.load_state_dict({k: v.to(device, non_blocking=True) for k, v in chosen_sd.items()})
+                opp_model = _load_opp_from_league(chosen_idx)
 
             t_it = time.perf_counter()
             obs, red_obs_list, batch, ep_outcomes = _collect_batch(obs, red_obs_list)
@@ -1183,7 +1205,7 @@ def run_ppo(
 
                 # Гейт в PFSP-лигу: добавляем только сильные чекпоинты (в режиме Exploiter пул фиксирован на TARGET)
                 if exploiter_target is None and wr >= best_wr - args.league_wr_margin:
-                    league.append([snap_eval, 0, 0, f"step_{steps}_wr{wr:.1f}"])
+                    league.append([snap_eval, 0, 0, f"step_{steps}_wr{wr:.1f}", own_cfg])
                     print(f"  [LEAGUE] +step_{steps} (WR={wr:.1f}%, size={len(league)})")
 
                 if wr > best_wr:
@@ -1221,6 +1243,7 @@ def main() -> None:
     ap.add_argument("--n-heads", type=int, default=4)
     ap.add_argument("--n-layers", type=int, default=3)
     ap.add_argument("--spatial-channels", type=int, default=96)
+    ap.add_argument("--use-history", action="store_true", help="Включить v7 токены истории последних 8 ходов (recent_plays)")
     # BC
     ap.add_argument("--bc-episodes", type=int, default=400)
     ap.add_argument("--bc-epochs", type=int, default=10)
@@ -1297,8 +1320,12 @@ def main() -> None:
             n_heads=args.n_heads,
             n_layers=args.n_layers,
             spatial_channels=args.spatial_channels,
+            use_history=args.use_history,
         ).to(device)
-        print(f"[INIT] Создана UniversalClashNet v2 ({sum(p.numel() for p in model.parameters()):,} params)")
+        print(
+            f"[INIT] Создана UniversalClashNet {'v7 (history)' if args.use_history else 'v2'} "
+            f"({sum(p.numel() for p in model.parameters()):,} params)"
+        )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bc_path = args.out_dir / "policy_v2_bc.pt"

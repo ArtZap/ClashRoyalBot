@@ -217,11 +217,13 @@ class OpponentTracker:
         # _static_candidates: list of [team, name, x, y, first_ts, last_ts, hits]
         self._static_candidates: list[list] = []
         self._phantom_spots: list[tuple[str, str, float, float]] = []
+        self.last_new_plays: list[tuple[str, float, float]] = []
 
     def reset(self, initial_elixir: float = 5.0) -> None:
         self.elixir = initial_elixir
         self._last_ts = None
         self._last_alive_ts.clear()
+        self.last_new_plays.clear()
         self._pending_hits.clear()
         self._pending_miss.clear()
         self._seen_order.clear()
@@ -363,8 +365,10 @@ class OpponentTracker:
                 ally_pos.setdefault(cname, []).append((u.x, u.y))
 
         # Ищем уверенные вражеские карты (строгие пороги против фантомов YOLO)
+        self.last_new_plays = []
         enemy_cards_now: set[str] = set()
         seen_units: dict[str, int] = {}
+        enemy_coords: dict[str, list[tuple[float, float]]] = {}
         for u in units:
             # Экстраполированные «призраки» velocity-tracker не доказательство розыгрыша карты врагом
             if u.team != "enemy" or u.is_ghost:
@@ -418,6 +422,7 @@ class OpponentTracker:
             if u.confidence >= req_conf:
                 enemy_cards_now.add(name)
                 seen_units[name] = seen_units.get(name, 0) + 1
+                enemy_coords.setdefault(name, []).append((float(u.x), float(u.y)))
 
         # Мягкий сброс: терпим 1 пропущенный кадр YOLO, сбрасываем при 2 пропусках подряд
         for card in list(self._pending_hits.keys()):
@@ -469,6 +474,10 @@ class OpponentTracker:
             # при редких кадрах пауза «карты не было» не может быть короче пропуска одного кадра
             if timestamp - last_alive > max(self._respawn_gap_sec, 2.5 * min(frame_dt, 5.0)):
                 self._register_play(card, timestamp)
+                pts = enemy_coords.get(card) or [(9.0, 10.0)]
+                mx = sum(p[0] for p in pts) / len(pts)
+                my = sum(p[1] for p in pts) / len(pts)
+                self.last_new_plays.append((card, mx, my))
                 self._copies[card] = copies
                 self._extra_hits[card] = 0
             elif copies > self._copies.get(card, 0) > 0:
@@ -476,6 +485,10 @@ class OpponentTracker:
                 self._extra_hits[card] = self._extra_hits.get(card, 0) + 1
                 if self._extra_hits[card] >= 3:
                     self._register_play(card, timestamp)
+                    pts = enemy_coords.get(card) or [(9.0, 10.0)]
+                    mx = sum(p[0] for p in pts) / len(pts)
+                    my = sum(p[1] for p in pts) / len(pts)
+                    self.last_new_plays.append((card, mx, my))
                     self._copies[card] = copies
                     self._extra_hits[card] = 0
             else:

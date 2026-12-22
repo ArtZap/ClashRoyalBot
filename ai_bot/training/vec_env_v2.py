@@ -24,7 +24,7 @@ from ai_bot.policy.encoder_v2 import (
 from ai_bot.policy.params import UniversalParams
 from ai_bot.policy.tactical import SmartTacticalPolicy
 from ai_bot.policy.universal import UniversalPolicy
-from ai_bot.state.schema import Action
+from ai_bot.state.schema import ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES, Action, RecentPlayTracker
 from ai_bot.training.deck_gen import sample_decks
 from ai_bot.training.ghost_opponents import GhostReplayPolicy, load_ghost_pool
 from ai_bot.training.selfplay import (
@@ -261,6 +261,33 @@ class _FormsAndLevelsMutator:
         )
 
 
+def record_sim_step_history(
+    st_before,
+    blue_sim_aid: int,
+    red_sim_aid: int,
+    id_to_name: dict[int, str],
+    hist_trackers: tuple[RecentPlayTracker, RecentPlayTracker] | list[RecentPlayTracker],
+) -> None:
+    """Записывает фактически сыгранные карты (blue/red) в оба трекера истории с зеркалированием 180°."""
+    now_sec = float(getattr(st_before, "tick", 0)) / 20.0
+    max_card_aid = 4 * ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES  # 2304
+    for team, aid in ((0, int(blue_sim_aid)), (1, int(red_sim_aid))):
+        if not (1 <= aid <= max_card_aid):
+            continue
+        slot, rem = divmod(aid - 1, ARENA_HEIGHT_TILES * ARENA_WIDTH_TILES)
+        sim_y, sim_x = divmod(rem, ARENA_WIDTH_TILES)
+        hand_cids = st_before.players[team].hand
+        if slot >= len(hand_cids):
+            continue
+        cname = id_to_name.get(int(hand_cids[slot]), "")
+        if not cname:
+            continue
+        cx = float(sim_x) + 0.5
+        cy = float(ARENA_HEIGHT_TILES - 1 - sim_y) + 0.5
+        hist_trackers[team].record(cname, True, cx, cy, now_sec)
+        hist_trackers[1 - team].record(cname, False, float(ARENA_WIDTH_TILES) - cx, float(ARENA_HEIGHT_TILES) - cy, now_sec)
+
+
 class SimVelocityTracker:
     """Вычисляет точные скорости (vx, vy) в тайлах/сек для юнитов RoyaleSim по их uid."""
 
@@ -485,6 +512,7 @@ def _worker_loop(
     prev_phi = 0.0
     opp_trackers = (SimOpponentDeckTracker(), SimOpponentDeckTracker())
     vel_trackers = (SimVelocityTracker(), SimVelocityTracker())
+    hist_trackers = (RecentPlayTracker(), RecentPlayTracker())
 
     def _pick_opponent() -> str:
         nonlocal cur_basic_opp, cur_univ_opp
@@ -518,6 +546,7 @@ def _worker_loop(
         can.opponent.known_hand = known_h
         can.opponent.seen_cards = seen_c
         vel_trackers[team].apply(st, can, team)
+        can.recent_plays = hist_trackers[team].snapshot(float(getattr(st, "tick", 0)) / 20.0)
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
@@ -541,6 +570,8 @@ def _worker_loop(
         opp_trackers[1].reset()
         vel_trackers[0].reset()
         vel_trackers[1].reset()
+        hist_trackers[0].reset()
+        hist_trackers[1].reset()
         for _attempt in range(16):
             try:
                 last_raw_obs, _ = par.reset(seed=int(rng.integers(1, 2_000_000_000)))
@@ -605,6 +636,7 @@ def _worker_loop(
 
                 def _step_once(b_act: int, r_act: int) -> tuple[Any, Any, float, bool, dict[str, Any]]:
                     nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
+                    record_sim_step_history(eng.state(), b_act, r_act, id_to_name, hist_trackers)
                     last_raw_obs, _, terms, truncs, infos = par.step({"blue": b_act, "red": r_act})
                     done_f = bool(terms["blue"] or truncs["blue"])
                     ob, cb = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)

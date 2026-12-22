@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -53,6 +54,51 @@ class OpponentEstimate:
 
 
 @dataclass(slots=True)
+class RecentPlay:
+    """Событие недавнего розыгрыша карты (своего или соперника) в канонической сетке."""
+
+    card_name: str
+    is_ally: bool
+    x: float  # [0.0, 18.0]
+    y: float  # [0.0, 32.0]
+    age_sec: float = 0.0  # сколько секунд назад сыграна (0.0 = только что)
+
+
+class RecentPlayTracker:
+    """Кольцевой буфер последних разыгранных карт для v7 (единый для RoyaleSim и POCO)."""
+
+    def __init__(self, maxlen: int = 8) -> None:
+        self._maxlen = int(maxlen)
+        self._buf: deque[tuple[str, bool, float, float, float]] = deque(maxlen=self._maxlen)
+
+    def reset(self) -> None:
+        self._buf.clear()
+
+    def record(self, card_name: str, is_ally: bool, x: float, y: float, now_sec: float) -> None:
+        if not card_name or card_name == "unknown":
+            return
+        self._buf.append((str(card_name), bool(is_ally), float(x), float(y), float(now_sec)))
+
+    def snapshot(self, now_sec: float, max_items: int | None = None) -> list[RecentPlay]:
+        limit = self._maxlen if max_items is None else int(max_items)
+        out: list[RecentPlay] = []
+        # От самого свежего хода к более ранним
+        for card_name, is_ally, x, y, t_sec in reversed(self._buf):
+            out.append(
+                RecentPlay(
+                    card_name=card_name,
+                    is_ally=is_ally,
+                    x=x,
+                    y=y,
+                    age_sec=max(0.0, float(now_sec) - t_sec),
+                )
+            )
+            if len(out) >= limit:
+                break
+        return out
+
+
+@dataclass(slots=True)
 class CanonicalState:
     """Общий контракт состояния для политики (не зависит от источника: планшет или симулятор)."""
 
@@ -71,6 +117,7 @@ class CanonicalState:
     hand_evo_ready: list[bool] = field(default_factory=list)  # до 5 (4 руки + next)
     hand_is_hero: list[bool] = field(default_factory=list)  # до 5 (4 руки + next)
     abilities: list[tuple[bool, int, float, str]] = field(default_factory=list)  # (available, cost, cooldown_sec, card_name)
+    recent_plays: list[RecentPlay] = field(default_factory=list)  # до 8 последних ходов (сначала свежие)
 
 
 @dataclass(slots=True)
