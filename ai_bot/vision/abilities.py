@@ -60,7 +60,8 @@ def get_ability_centers(width: int, height: int) -> tuple[tuple[float, float], .
     return ABILITY_BUTTON_CENTERS_TABLET
 
 
-def _button_colorful_ratio(frame: np.ndarray, cx: float, cy: float) -> float:
+def _button_color_stats(frame: np.ndarray, cx: float, cy: float) -> tuple[float, float]:
+    """Возвращает (доля не-зелёных ярких пикселей, доля фиолетовых пикселей капли эликсира)."""
     h, w = frame.shape[:2]
     rx, ry = int(round(w * 0.045)), int(round(h * 0.032))
     px, py = int(round(cx * w)), int(round(cy * h))
@@ -68,11 +69,20 @@ def _button_colorful_ratio(frame: np.ndarray, cx: float, cy: float) -> float:
     y1, y2 = max(0, py - ry), min(h, py + ry)
     crop = frame[y1:y2, x1:x2]
     if crop.size == 0:
-        return 0.0
+        return 0.0, 0.0
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
-    return float(((sat > 95) & (val > 110)).mean())
+    # Исключаем зелёную траву арены (H в 28..92), чтобы обычные карты на 1-й арене не считались Героями
+    is_green = (hue >= 28) & (hue <= 92)
+    non_green = float(((sat > 95) & (val > 110) & (~is_green)).mean())
+    purple = float(((hue >= 130) & (hue <= 172) & (sat > 110) & (val > 110)).mean())
+    return non_green, purple
+
+
+def _button_colorful_ratio(frame: np.ndarray, cx: float, cy: float) -> float:
+    return _button_color_stats(frame, cx, cy)[0]
 
 
 def _button_is_bright_ready(frame: np.ndarray, cx: float, cy: float, thresh: float = 0.28) -> bool:
@@ -114,14 +124,14 @@ def detect_abilities(
     out: list[tuple[bool, int, float, str]] = []
     for idx, (slug, cost, is_hero_only) in enumerate(active_entries[: len(centers)]):
         cx, cy = centers[idx]
-        ratio = _button_colorful_ratio(frame, cx, cy)
+        non_green, purple = _button_color_stats(frame, cx, cy)
         if is_hero_only:
-            # Для Героев требуем более яркую кнопку (>0.45), чтобы не срабатывать на обычную версию карты
-            if ratio < 0.45:
+            # Для Героев требуем реальную кнопку с фиолетовой каплей эликсира (0 ложных срабатываний на траве!)
+            if non_green < 0.30 or purple < 0.035:
                 continue
             ready_visual = True
         else:
-            ready_visual = ratio > 0.28
+            ready_visual = (non_green > 0.25) and (purple > 0.025)
         available = ready_visual and (ally_elixir + 0.05 >= cost)
         cd_est = 0.0 if ready_visual else 5.0
         out.append((available, cost, cd_est, slug))

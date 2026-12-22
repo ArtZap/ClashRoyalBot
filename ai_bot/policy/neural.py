@@ -319,6 +319,28 @@ class NeuralPolicy(Policy):
         raw_action = decode_action_v2(c_id, p_id)
         final_action = sanitize_action(raw_action, state)
 
+        # Защита от слива атакующего заклинания в пустоту / уже разрушенную башню (без единой цели рядом)
+        if final_action.slot is not None and 0 <= final_action.slot < len(state.hand):
+            chosen_sp = canon(state.hand[final_action.slot])
+            dmg_spells = {"fireball", "arrows", "rocket", "lightning", "poison", "zap", "giant-snowball", "earthquake"}
+            if chosen_sp in dmg_spells:
+                fx, fy = final_action.tile_x, final_action.tile_y
+                alive_et = (
+                    (3.5, 6.0, state.towers.enemy_left),
+                    (14.5, 6.0, state.towers.enemy_right),
+                    (9.0, 3.0, state.towers.enemy_king),
+                )
+                hits_tower = any(hp > 0.0 and ((tx - fx) ** 2 + (ty - fy) ** 2) ** 0.5 <= 3.6 for tx, ty, hp in alive_et)
+                _sp_ignore = NON_UNIT_CLASSES | {"dirt", "evolution-symbol", "king-tower-bar"}
+                hits_enemy = any(
+                    u.team == "enemy"
+                    and canon(u.name) not in _sp_ignore
+                    and ((u.x - fx) ** 2 + (u.y - fy) ** 2) ** 0.5 <= 4.0
+                    for u in state.units
+                )
+                if not hits_tower and not hits_enemy:
+                    final_action = Action(slot=None)
+
         # Дисциплина эликсира (анти-спам дешёвых карт на 3-4 эликсира в пустое поле):
         # если на нашей стороне и у моста нет врагов, не сливаем эликсир ниже 7.8 — копим на пуш / win-condition!
         if final_action.slot is not None and 0 <= final_action.slot < len(state.hand) and state.ally_elixir < 7.8:
