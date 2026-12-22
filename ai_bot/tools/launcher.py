@@ -75,7 +75,7 @@ DEFAULTS: dict = {
     "verify_plays": True,
     "stream_fps": 10,
     "ui_fps": 10,
-    "imgsz": 640,
+    "imgsz": 896,
 }
 
 CSS = b"""
@@ -358,7 +358,7 @@ class BotLauncherWindow(Gtk.Window):
         self._add_switch(grid3, 4, "Deck prior (8 карт)", "deck_prior")
         self._add_switch(grid3, 5, "Проверка тапов (verify)", "verify_plays")
         self._add_spin(grid3, 6, "Tower missing (сек):", "tower_missing_sec", 0.0, 10.0, 0.5, digits=1)
-        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["800", "640", "512", "480"])
+        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["896", "800", "640", "512", "480"])
 
         # Предпросмотр команды
         self._preview_lbl = Gtk.Label(xalign=0.0)

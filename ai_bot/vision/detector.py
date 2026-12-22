@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -172,17 +173,36 @@ def _measure_unit_hp_bar(
     return float(np.clip(ratio, 0.05, 1.0))
 
 
+class _ByteTrackDetStub:
+    """Минимальная обёртка детекций для ultralytics BYTETracker.update()."""
+
+    __slots__ = ("xywh", "conf", "cls")
+
+    def __init__(self, xywh: np.ndarray, conf: np.ndarray, cls: np.ndarray) -> None:
+        self.xywh = xywh
+        self.conf = conf
+        self.cls = cls
+
+    def __len__(self) -> int:
+        return int(self.conf.shape[0])
+
+    def __getitem__(self, idx):
+        return _ByteTrackDetStub(self.xywh[idx], self.conf[idx], self.cls[idx])
+
+
 class ArenaDetector:
-    """Детектирует юнитов и башни на арене, возвращая UnitEntity в координатах 18x32."""
+    """Детектирует юнитов и башни на арене (YOLOv8 + ByteTrack), возвращая UnitEntity в координатах 18x32."""
 
     def __init__(
         self,
         weight_paths: list[str | Path],
-        conf: float = 0.50,
+        conf: float = 0.38,
         iou_threshold: float = 0.55,
-        imgsz: int = 640,
+        imgsz: int = 896,
         device: str | None = None,
         half: bool = False,
+        use_bytetrack: bool = True,
+        low_conf: float = 0.12,
     ) -> None:
         _ensure_katacr_on_path()
         from katacr.constants.label_list import idx2unit, unit2idx
@@ -190,10 +210,16 @@ class ArenaDetector:
         self.unit2idx = unit2idx
         self.idx2unit = idx2unit
         self.conf = conf
+        self.low_conf = min(float(low_conf), float(conf))
         self.iou_threshold = iou_threshold
         self.imgsz = imgsz
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self.half = half and (self.device.type == "cuda")
+        self.use_bytetrack = bool(use_bytetrack)
+        self._tracker = None
+        self._track_team_votes: dict[int, int] = {}  # track_id -> баланс голосов (>0 enemy, <0 ally)
+        if self.use_bytetrack:
+            self.reset_tracker()
 
         existing = [Path(p) for p in weight_paths if Path(p).exists()]
         if not existing:
@@ -228,6 +254,27 @@ class ArenaDetector:
         }
         self._bar_ids_t = torch.tensor(sorted(self._bar_global_ids), dtype=torch.long, device=self.device)
 
+    def reset_tracker(self) -> None:
+        """Сбрасывает ByteTrack между боями (и при старте)."""
+        self._track_team_votes.clear()
+        if not self.use_bytetrack:
+            self._tracker = None
+            return
+        try:
+            from ultralytics.trackers.byte_tracker import BYTETracker
+
+            bt_args = SimpleNamespace(
+                track_high_thresh=max(0.35, min(0.50, float(self.conf))),
+                track_low_thresh=float(self.low_conf),
+                new_track_thresh=max(0.42, min(0.55, float(self.conf) + 0.05)),
+                track_buffer=4,
+                match_thresh=0.82,
+                fuse_score=True,
+            )
+            self._tracker = BYTETracker(bt_args)
+        except Exception:
+            self._tracker = None
+
     @torch.inference_mode()
     def detect(
         self,
@@ -253,6 +300,7 @@ class ArenaDetector:
         tensor /= 255.0
 
         all_preds: list[torch.Tensor] = []
+        raw_conf_thr = self.low_conf if (self.use_bytetrack and self._tracker is not None) else self.conf
         for model, class_ids in self.models:
             out = model(tensor)
             pred = out[0] if isinstance(out, (tuple, list)) else out
@@ -261,7 +309,7 @@ class ArenaDetector:
             nc = p.shape[1] - 4
             boxes_xywh, cls_scores, bel_scores = p.split((4, nc - 1, 1), dim=1)
             confs, cls_ids = cls_scores.max(dim=1, keepdim=True)
-            selected = (confs.squeeze(1) > self.conf).nonzero(as_tuple=True)[0]
+            selected = (confs.squeeze(1) > raw_conf_thr).nonzero(as_tuple=True)[0]
             if selected.numel() == 0:
                 continue
 
@@ -297,8 +345,9 @@ class ArenaDetector:
         hp_bars: list[tuple[int, int, int, int, str, float]] = []
         raw_boxes: list[tuple[int, int, int, int, str, str, float]] = []
 
+        # Разделяем статичные объекты (башни и полоски HP — по self.conf) и боевые юниты (через ByteTrack с low_conf=0.12)
+        combat_rows: list[tuple[float, float, float, float, float, int, float]] = []
         for bx1, by1, bx2, by2, conf, cls_idx, bel in dets:
-            # Обратное преобразование из letterbox -> crop -> полный кадр
             fx1 = int(round((bx1 - pad_l) / ratio + cx1))
             fy1 = int(round((by1 - pad_t) / ratio + cy1))
             fx2 = int(round((bx2 - pad_l) / ratio + cx1))
@@ -312,24 +361,89 @@ class ArenaDetector:
             name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
             lname = name.lower()
             is_bar = lname in _BAR_CLASSES
-            # Полоски Короля лежат выше/ниже игровой сетки (ty ~ -3.5 и +33) — не отбрасываем их!
+            is_tower = "tower" in lname
             y_min, y_max = (-4.5, 34.5) if is_bar else (-0.5, 32.5)
             if not (-0.1 <= tx <= 18.1 and y_min <= ty <= y_max):
                 continue
-            model_team = "enemy" if int(round(bel)) == 1 else "ally"
-            if lname in ("bar", "bar-level"):
-                hp_r = _measure_unit_hp_bar(frame, fx1, fy1, fx2, fy2, model_team)
-                if hp_r is not None:
-                    hp_bars.append((fx1, fy1, fx2, fy2, model_team, hp_r))
+
+            if is_bar or is_tower:
+                if conf < self.conf:
+                    continue
+                model_team = "enemy" if int(round(bel)) == 1 else "ally"
+                if lname in ("bar", "bar-level"):
+                    hp_r = _measure_unit_hp_bar(frame, fx1, fy1, fx2, fy2, model_team)
+                    if hp_r is not None:
+                        hp_bars.append((fx1, fy1, fx2, fy2, model_team, hp_r))
+                    continue
+                if lname in DROP_NON_COMBAT_CLASSES:
+                    continue
+                team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
+                units.append(
+                    UnitEntity(
+                        class_id=cls_id,
+                        name=name,
+                        team=team,
+                        x=round(float(tx), 2),
+                        y=round(float(ty), 2),
+                        confidence=round(float(conf), 3),
+                    )
+                )
+                unit_boxes.append((fx1, fy1, fx2, fy2))
+                if return_raw_boxes:
+                    raw_boxes.append((fx1, fy1, fx2, fy2, name, team, float(conf)))
+            else:
+                if lname in DROP_NON_COMBAT_CLASSES:
+                    continue
+                combat_rows.append((float(fx1), float(fy1), float(fx2), float(fy2), float(conf), cls_id, float(bel)))
+
+        # Прогоняем боевые юниты через ByteTrack (держит юнитов сквозь дым/перекрытия до conf=0.12, отсекая шум!)
+        tracked_combat: list[tuple[int, int, int, int, float, int, float, int | None]] = []
+        if self._tracker is not None:
+            if combat_rows:
+                arr_c = np.asarray(combat_rows, dtype=np.float32)
+                xywh = np.empty((len(combat_rows), 4), dtype=np.float32)
+                xywh[:, 0] = 0.5 * (arr_c[:, 0] + arr_c[:, 2])
+                xywh[:, 1] = 0.5 * (arr_c[:, 1] + arr_c[:, 3])
+                xywh[:, 2] = np.maximum(2.0, arr_c[:, 2] - arr_c[:, 0])
+                xywh[:, 3] = np.maximum(2.0, arr_c[:, 3] - arr_c[:, 1])
+                stub = _ByteTrackDetStub(xywh, arr_c[:, 4], arr_c[:, 5])
+                tracks = self._tracker.update(stub)
+                if tracks is not None and len(tracks) > 0:
+                    for tr in tracks:
+                        tx1, ty1, tx2, ty2, tid, tconf, tcls, src_i = tr[:8]
+                        si = int(round(src_i))
+                        bel_v = combat_rows[si][6] if 0 <= si < len(combat_rows) else 0.0
+                        tracked_combat.append((int(round(tx1)), int(round(ty1)), int(round(tx2)), int(round(ty2)), float(tconf), int(round(tcls)), bel_v, int(round(tid))))
+            else:
+                empty = np.zeros((0, 4), dtype=np.float32)
+                self._tracker.update(_ByteTrackDetStub(empty, np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)))
+        else:
+            for fx1, fy1, fx2, fy2, conf, cls_id, bel in combat_rows:
+                if conf >= self.conf:
+                    tracked_combat.append((int(round(fx1)), int(round(fy1)), int(round(fx2)), int(round(fy2)), conf, cls_id, bel, None))
+
+        for fx1, fy1, fx2, fy2, conf, cls_id, bel, tid in tracked_combat:
+            foot_x = 0.5 * (fx1 + fx2)
+            foot_y = fy1 + 0.78 * (fy2 - fy1)
+            tx, ty = cal.pixels_to_tile(foot_x, foot_y, w, h)
+            if not (-0.1 <= tx <= 18.1 and -0.5 <= ty <= 32.5):
                 continue
-            if lname in DROP_NON_COMBAT_CLASSES:
-                continue
-            # Нормализуем эволюционные суффиксы (valkyrie-evolution -> valkyrie) и канонизируем имя
+            name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
+            lname = name.lower()
             if lname.endswith("-evolution"):
                 name = lname[: -len("-evolution")]
-            if "tower" not in name.lower():
-                name = canon(name)
+            name = canon(name)
+            model_team = "enemy" if int(round(bel)) == 1 else "ally"
             team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
+            if tid is not None:
+                prev_v = self._track_team_votes.get(tid, 0)
+                vote = prev_v + (1 if team == "enemy" else -1)
+                vote = max(-6, min(6, vote))
+                self._track_team_votes[tid] = vote
+                team = "enemy" if vote > 0 else ("ally" if vote < 0 else team)
+                if len(self._track_team_votes) > 256:
+                    for old_k in list(self._track_team_votes.keys())[:128]:
+                        self._track_team_votes.pop(old_k, None)
 
             units.append(
                 UnitEntity(

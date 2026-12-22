@@ -455,6 +455,7 @@ def main() -> None:
                 in_battle = raw_battle or hand_alive or (was_in_battle and (ts - last_seen_battle_ts < 8.0))
 
             if in_battle and not was_in_battle:
+                detector.reset_tracker()
                 tracker.reset()
                 recent_tracker.reset()
                 vel_tracker.reset()
