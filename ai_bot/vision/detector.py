@@ -210,7 +210,8 @@ class ArenaDetector:
         h, w = frame.shape[:2]
         ax1, ay1, ax2, ay2 = cal.arena.to_pixels(w, h)
         pad_x = int(round(w * 0.04))
-        pad_top = int(round(h * 0.06))
+        # На вытянутых телефонах (9:20) полоска HP вражеского Короля лежит на y~0.075 — не обрезаем её!
+        pad_top = int(round(h * (0.095 if (h / max(1, w)) > 1.85 else 0.06)))
         pad_bot = int(round(h * 0.03))
         cx1, cy1 = max(0, ax1 - pad_x), max(0, ay1 - pad_top)
         cx2, cy2 = min(w, ax2 + pad_x), min(h, ay2 + pad_bot)

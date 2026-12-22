@@ -54,20 +54,25 @@ def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: s
 
 def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
     """
-    Читает полоску HP вражеского Короля напрямую из фиксированного ROI (x: 0.44..0.58, y: 0.028..0.040),
-    когда YOLO не поймал king-tower-bar (часто при низком HP < 25%).
+    Читает полоску HP вражеского Короля напрямую из фиксированного ROI,
+    когда YOLO не поймал king-tower-bar (часто при низком HP < 25% или на 1-й арене).
     Вызывается только когда король уже активирован (сломана хотя бы одна принцесса врага).
     """
     h, w = frame.shape[:2]
-    strip = frame[int(h * 0.028) : int(h * 0.040), int(w * 0.44) : int(w * 0.58)]
+    if (h / max(1, w)) > 1.85:
+        # Вытянутый телефон (9:20, POCO F4 GT)
+        strip = frame[int(h * 0.070) : int(h * 0.086), int(w * 0.43) : int(w * 0.62)]
+    else:
+        # Планшет (3:5)
+        strip = frame[int(h * 0.028) : int(h * 0.040), int(w * 0.44) : int(w * 0.58)]
     if strip.size == 0 or strip.shape[1] < 10:
         return None
     b = strip[:, :, 0].astype(np.int16)
     g = strip[:, :, 1].astype(np.int16)
     r = strip[:, :, 2].astype(np.int16)
 
-    red_col = ((r > 150) & (r - g > 40)).mean(axis=0) > 0.25
-    dark_col = ((r < 105) & (g < 95) & (b < 95)).mean(axis=0) > 0.25
+    red_col = ((r > 145) & (r - g > 30)).mean(axis=0) > 0.22
+    dark_col = ((r < 110) & (g < 105) & (b < 105)).mean(axis=0) > 0.22
     if float((red_col | dark_col).mean()) < 0.48:
         return None
     return float(np.clip(red_col.mean(), 0.02, 1.0))
@@ -143,10 +148,12 @@ class TowerEstimator:
 
         for u, box in zip(units, raw_boxes):
             name = u.name.lower()
+            is_center_king_zone = 6.5 <= u.x <= 11.5
             side = "left" if u.x < 9.0 else "right"
 
             if name in PRINCESS_TOWERS:
-                key = f"{u.team}_{side}"
+                # Если YOLO перепутал Короля в центре (x~9.0) с Принцессой — не засчитываем это как живую боковую башню!
+                key = f"{u.team}_king" if is_center_king_zone else f"{u.team}_{side}"
                 seen_tower_body.add(key)
                 self._ever_seen[key] = True
                 self._missing[key] = 0
@@ -156,10 +163,12 @@ class TowerEstimator:
                 self._ever_seen[key] = True
                 self._missing[key] = 0
             elif name in ("tower-bar", "dagger-duchess-tower-bar"):
-                key = f"{u.team}_{side}"
+                key = f"{u.team}_king" if is_center_king_zone else f"{u.team}_{side}"
                 seen_tower_body.add(key)
                 self._ever_seen[key] = True
                 self._missing[key] = 0
+                if key == "enemy_king":
+                    seen_enemy_king_bar = True
                 self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team))
             elif name == "king-tower-bar":
                 key = f"{u.team}_king"
