@@ -107,9 +107,14 @@ def _button_layout(gh: int, pw: int = PANEL_WIDTH) -> dict[str, tuple[int, int, 
     """Единый источник координат кнопок (в координатах боковой панели x: 0..pw, y: 0..gh)."""
     pad = 14
     gap = 8
+    # Ряд 0 (обновление колоды на лету: API и экран вкладки «Колода»)
+    r0_y1, r0_y2 = gh - 134, gh - 100
+    half_w = (pw - 2 * pad - gap) // 2
+    deck_api_box = (pad, r0_y1, pad + half_w, r0_y2)
+    deck_screen_box = (pad + half_w + gap, r0_y1, pw - pad, r0_y2)
+
     # Ряд 1 (тумблеры ECO и AUTO-MENU)
     r1_y1, r1_y2 = gh - 92, gh - 58
-    half_w = (pw - 2 * pad - gap) // 2
     eco_box = (pad, r1_y1, pad + half_w, r1_y2)
     menu_box = (pad + half_w + gap, r1_y1, pw - pad, r1_y2)
 
@@ -130,6 +135,8 @@ def _button_layout(gh: int, pw: int = PANEL_WIDTH) -> dict[str, tuple[int, int, 
     quit_box = (x, r2_y1, x + w4, r2_y2)
 
     return {
+        "deck_api": deck_api_box,
+        "deck_screen": deck_screen_box,
         "toggle_eco": eco_box,
         "toggle_menu": menu_box,
         "pause": pause_box,
@@ -405,7 +412,7 @@ def render_dashboard(
         y += ev_h + 10
 
     # --- RECENT ACTIONS CARD (занимает всё оставшееся место до статуса/кнопок) ---
-    status_y = h - 104
+    status_y = h - 146
     act_card_y2 = status_y - 12
     if act_card_y2 - y >= 64:
         _fill_rounded_rect(panel, pad, y, pw - pad, act_card_y2, BG_CARD, radius=10, border_color=BORDER_CARD)
@@ -426,9 +433,21 @@ def render_dashboard(
         note_col = (70, 185, 255) if "WARN" in status_note else (140, 225, 165)
         cv2.putText(panel, status_note[:48], (pad, status_y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, note_col, 1, cv2.LINE_AA)
 
-    # --- КНОПКИ УПРАВЛЕНИЯ (2 ряда) ---
+    # --- КНОПКИ УПРАВЛЕНИЯ (3 ряда) ---
     layout = _button_layout(h, pw)
     btn_specs = [
+        (
+            "deck_api",
+            "DECK: API [A]",
+            (135, 85, 42),
+            (205, 155, 105),
+        ),
+        (
+            "deck_screen",
+            "DECK: SCREEN [S]",
+            (125, 65, 115),
+            (195, 130, 185),
+        ),
         (
             "toggle_eco",
             "ECO LOAD: ON [E]" if eco_mode else "ECO LOAD: OFF [E]",

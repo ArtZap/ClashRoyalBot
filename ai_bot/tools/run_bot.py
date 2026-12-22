@@ -41,7 +41,7 @@ from ai_bot.vision.hand import HandRecognizer  # noqa: E402
 from ai_bot.vision.hand_filter import HandStabilizer  # noqa: E402
 from ai_bot.policy.base import get_card_cost  # noqa: E402
 from ai_bot.state.card_db import canon  # noqa: E402
-from ai_bot.state.deck_sync import LiveDeckDetector, load_collection, sync_collection_on_startup  # noqa: E402
+from ai_bot.state.deck_sync import LiveDeckDetector, load_collection, read_deck_from_frame, sync_collection_on_startup  # noqa: E402
 from ai_bot.state.own_cycle import OwnCycleTracker  # noqa: E402
 from ai_bot.tools.anomaly_dump import AnomalyDumper  # noqa: E402
 from ai_bot.tools.play_verifier import PendingPlay, PlayVerifier  # noqa: E402
@@ -322,7 +322,51 @@ def main() -> None:
         "eco_mode": args.eco,
         "value_est": None,
         "action_conf": None,
+        "deck_note": "",
+        "deck_note_until": 0.0,
     }
+    deck_sync_busy = threading.Lock()
+
+    def _trigger_deck_sync(mode: str, snap_frame=None) -> None:
+        if not deck_sync_busy.acquire(blocking=False):
+            return
+        with shared_lock:
+            shared["deck_note"] = "DECK: обновляю по API..." if mode == "api" else "DECK: считываю с экрана..."
+            shared["deck_note_until"] = time.perf_counter() + 12.0
+
+        def _job() -> None:
+            try:
+                if mode == "api":
+                    deck, unlocked = sync_collection_on_startup(collection_path, default_tag=sync_tag, timeout_sec=8.0)
+                    if len(deck) == 8:
+                        live_deck.set_deck(deck, unlocked)
+                        hand_stab.reset()
+                        note = f"DECK API OK: {', '.join(deck[:3])}..."
+                        print(f"[DECK UI] Обновлено по API ({sync_tag}): {', '.join(deck)}")
+                    else:
+                        note = "WARN: API не вернул 8 карт колоды"
+                        print(f"[DECK UI] {note}")
+                else:
+                    tdir = ROOT / "ai_bot" / "configs" / "card_templates"
+                    deck, msg = read_deck_from_frame(snap_frame, tdir, collection_path)
+                    if len(deck) == 8:
+                        live_deck.set_deck(deck)
+                        hand_stab.reset()
+                        note = f"DECK SCREEN OK: {', '.join(deck[:3])}..."
+                        print(f"[DECK UI] Считано с экрана: {', '.join(deck)} ({msg})")
+                    else:
+                        note = f"WARN: {msg[:42]}"
+                        print(f"[DECK UI] {msg}")
+            except Exception as exc:
+                note = f"WARN: deck err: {exc}"
+                print(f"[DECK UI] Ошибка обновления колоды: {exc}")
+            finally:
+                with shared_lock:
+                    shared["deck_note"] = note
+                    shared["deck_note_until"] = time.perf_counter() + 8.0
+                deck_sync_busy.release()
+
+        threading.Thread(target=_job, daemon=True).start()
     stop_event = threading.Event()
     restart_requested = False
 
@@ -750,7 +794,9 @@ def main() -> None:
                         is_eco = shared["eco_mode"]
                         val_est = shared["value_est"]
                         act_conf = shared["action_conf"]
+                        deck_note = shared["deck_note"] if time.perf_counter() < shared["deck_note_until"] else ""
 
+                    status_msg = deck_note or (menu_auto.status_message if not in_battle else "")
                     dash = render_dashboard(
                         frame=frame,
                         cal=cal,
@@ -767,7 +813,7 @@ def main() -> None:
                         stream_fps=bridge.fps,
                         value_est=val_est,
                         action_conf=act_conf,
-                        status_note=(menu_auto.status_message if not in_battle else ""),
+                        status_note=status_msg,
                         auto_menu=is_auto_menu,
                         session_wl=(menu_auto.wins, menu_auto.losses),
                         eco_mode=is_eco,
@@ -837,6 +883,10 @@ def main() -> None:
                             else:
                                 shared["auto_menu"] = not shared["auto_menu"]
                             print(f"[UI] Auto-Menu: {'ON (бой + меню/прокачка)' if shared['auto_menu'] else 'OFF (только автобой)'}")
+                    elif key == ord("a") or click_act == "deck_api" or ext_cmd == "deck_api":
+                        _trigger_deck_sync("api")
+                    elif key == ord("s") or click_act == "deck_screen" or ext_cmd == "deck_screen":
+                        _trigger_deck_sync("screen", frame.copy())
                     elif key == ord("g"):
                         with shared_lock:
                             shared["show_grid"] = not shared["show_grid"]

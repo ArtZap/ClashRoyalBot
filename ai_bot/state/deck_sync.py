@@ -171,6 +171,19 @@ class LiveDeckDetector:
         self._mismatch_hits.clear()
         self._mismatch_detected = False
 
+    def set_deck(self, current_deck: list[str], unlocked: list[str] | None = None) -> None:
+        """Обновляет активную колоду на лету без перезапуска бота."""
+        if unlocked:
+            self._unlocked_list = list(unlocked)
+            self._unlocked_map = {_slug(c): c for c in self._unlocked_list}
+        slugs = {_slug(c) for c in current_deck if c}
+        if len(slugs) == 8:
+            self._deck_slugs = slugs
+            self.allowed = list(current_deck)
+            self._mismatch_detected = False
+            self._mismatch_hits.clear()
+            self._seen_battle.clear()
+
     def _pretty_name(self, slug: str) -> str:
         if slug in self._unlocked_map:
             return self._unlocked_map[slug]
@@ -188,36 +201,17 @@ def collection_path_for_tag(configs_dir: Path, tag: str) -> Path:
     return configs_dir / "collection.json"
 
 
-def read_deck_from_adb_screen(
+def read_deck_from_frame(
+    frame,
     templates_dir: Path,
     collection_path: Path,
-    serial: str | None = None,
 ) -> tuple[list[str], str]:
-    """Считывает 8 карт со вкладки «Колода» подключённого Android-устройства через ADB screencap.
-
-    Возвращает (список_8_карт, сообщение_статуса). При ошибке возвращает ([], описание).
-    """
-    import subprocess
-    import cv2
+    """Считывает 8 карт со вкладки «Колода» по готовому BGR-кадру OpenCV."""
     import numpy as np
     from ai_bot.vision.hand import HandRecognizer
 
-    cmd = ["adb"]
-    if serial:
-        cmd += ["-s", serial]
-    cmd += ["exec-out", "screencap", "-p"]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=6.0)
-    except Exception as exc:
-        return [], f"Ошибка ADB: {exc}"
-    if proc.returncode != 0 or not proc.stdout:
-        err = proc.stderr.decode("utf-8", errors="ignore").strip()
-        return [], f"Устройство не найдено по USB ({err or 'проверь adb devices'})"
-
-    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None or frame.size == 0:
-        return [], "Не удалось декодировать скриншот с устройства"
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return [], "Пустой кадр с устройства"
 
     h, w = frame.shape[:2]
     is_tall = (h / max(1, w)) > 1.85
@@ -272,7 +266,7 @@ def read_deck_from_adb_screen(
             best_cards = picked_slugs
 
     avg_sc = best_score_sum / 8.0
-    if len(best_cards) != 8 or avg_sc < 0.34:
+    if len(best_cards) != 8 or avg_sc < 0.48:
         return [], f"Не похоже на вкладку «Колода» (уверенность {avg_sc:.2f}). Открой вкладку с 8 картами колоды и повтори."
 
     cfg = load_collection(collection_path)
@@ -284,3 +278,35 @@ def read_deck_from_adb_screen(
     cfg["current_deck"] = pretty_deck
     save_collection(collection_path, cfg)
     return pretty_deck, f"Считано с экрана (уверенность {avg_sc:.2f})"
+
+
+def read_deck_from_adb_screen(
+    templates_dir: Path,
+    collection_path: Path,
+    serial: str | None = None,
+) -> tuple[list[str], str]:
+    """Считывает 8 карт со вкладки «Колода» подключённого Android-устройства через ADB screencap.
+
+    Возвращает (список_8_карт, сообщение_статуса). При ошибке возвращает ([], описание).
+    """
+    import subprocess
+    import cv2
+    import numpy as np
+
+    cmd = ["adb"]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += ["exec-out", "screencap", "-p"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=6.0)
+    except Exception as exc:
+        return [], f"Ошибка ADB: {exc}"
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        return [], f"Устройство не найдено по USB ({err or 'проверь adb devices'})"
+
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        return [], "Не удалось декодировать скриншот с устройства"
+    return read_deck_from_frame(frame, templates_dir, collection_path)
