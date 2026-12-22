@@ -207,31 +207,52 @@ def read_deck_from_frame(
     collection_path: Path,
 ) -> tuple[list[str], str]:
     """Считывает 8 карт со вкладки «Колода» по готовому BGR-кадру OpenCV."""
+    import cv2
     import numpy as np
-    from ai_bot.vision.hand import HandRecognizer
 
     if frame is None or getattr(frame, "size", 0) == 0:
         return [], "Пустой кадр с устройства"
 
+    def _prep_color(bgr: np.ndarray) -> np.ndarray:
+        rs = cv2.resize(bgr, (48, 60))
+        # Отрезаем кружок эликсира слева-сверху и подпись уровня снизу
+        roi = rs[6:44, 7:43].astype(np.float32).reshape(-1)
+        roi -= roi.mean()
+        n = float(np.linalg.norm(roi))
+        return roi / n if n > 1e-6 else roi
+
+    # Используем чистые официальные цветные иконки из card_templates_all (1-в-1 со вкладкой «Колода»)
+    all_dir = templates_dir.parent / "card_templates_all"
+    src_dir = all_dir if all_dir.exists() else templates_dir
+    names: list[str] = []
+    tvecs: list[np.ndarray] = []
+    for p in sorted(src_dir.glob("*.png")):
+        img = cv2.imread(str(p))
+        if img is not None:
+            sl = re.sub(r"-(evo|hero)$", "", _slug(p.stem))
+            if sl:
+                names.append(sl)
+                tvecs.append(_prep_color(img))
+    if not tvecs:
+        return [], "Не загружены шаблоны карт"
+    mat = np.stack(tvecs, axis=0)  # (N, D)
+
     h, w = frame.shape[:2]
     is_tall = (h / max(1, w)) > 1.85
     if is_tall:
-        x_centers = (0.165, 0.388, 0.612, 0.835)
-        y_base = (0.275, 0.415)
-        half_w = max(16, int(round(w * 0.088)))
+        x_centers = (0.134, 0.376, 0.616, 0.858)
+        y_base = (0.299, 0.475)
+        half_w = max(16, int(round(w * 0.102)))
+        half_h = max(18, int(round(half_w * 1.22)))
     else:
         x_centers = (0.220, 0.407, 0.593, 0.780)
-        y_base = (0.270, 0.420)
-        half_w = max(16, int(round(w * 0.072)))
-    half_h = max(18, int(round(half_w * 1.15)))
-
-    rec = HandRecognizer(templates_dir, normalize=_slug)
-    if rec._matrix is None or not rec._names:
-        return [], "Не загружены шаблоны карт"
+        y_base = (0.275, 0.450)
+        half_w = max(16, int(round(w * 0.075)))
+        half_h = max(18, int(round(half_w * 1.22)))
 
     best_score_sum = -1e9
     best_cards: list[str] = []
-    for dy in (-0.04, -0.02, 0.0, 0.02, 0.04):
+    for dy in (-0.025, -0.012, 0.0, 0.012, 0.025):
         crops = []
         for ry in y_base:
             cy = int(round((ry + dy) * h))
@@ -240,8 +261,8 @@ def read_deck_from_frame(
                 x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
                 y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
                 crops.append(frame[y1:y2, x1:x2])
-        vecs = np.stack([rec._prep_vec(c) for c in crops], axis=0)  # (8, D)
-        scores = vecs @ rec._matrix.T  # (8, N)
+        vecs = np.stack([_prep_color(c) for c in crops], axis=0)  # (8, D)
+        scores = vecs @ mat.T  # (8, N)
         picked_slugs: list[str] = []
         used: set[str] = set()
         sc_sum = 0.0
@@ -250,9 +271,8 @@ def read_deck_from_frame(
             order = np.argsort(row)[::-1]
             chosen_slug = ""
             chosen_sc = -1.0
-            for idx in order[:15]:
-                base_name, _, _ = rec._strip_variant(rec._names[int(idx)])
-                sl = _slug(base_name)
+            for idx in order[:20]:
+                sl = names[int(idx)]
                 if sl and sl not in used:
                     chosen_slug = sl
                     chosen_sc = float(row[int(idx)])
@@ -266,7 +286,7 @@ def read_deck_from_frame(
             best_cards = picked_slugs
 
     avg_sc = best_score_sum / 8.0
-    if len(best_cards) != 8 or avg_sc < 0.48:
+    if len(best_cards) != 8 or avg_sc < 0.65:
         return [], f"Не похоже на вкладку «Колода» (уверенность {avg_sc:.2f}). Открой вкладку с 8 картами колоды и повтори."
 
     cfg = load_collection(collection_path)
