@@ -27,7 +27,6 @@ USB_VPN_SH = ROOT / "start_usb_vpn.sh"
 
 ACCOUNTS: list[tuple[str, str]] = [
     ("#9R2YQ88UY", "Основа (#9R2YQ88UY)"),
-    ("#VCQ9UJG2V", "Твинк (#VCQ9UJG2V)"),
 ]
 
 CALIBRATION_LABELS: dict[str, str] = {

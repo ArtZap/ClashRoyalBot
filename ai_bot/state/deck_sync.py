@@ -74,7 +74,7 @@ def save_collection(path: Path, data: dict) -> None:
 
 def sync_collection_on_startup(
     collection_path: Path,
-    default_tag: str = "VCQ9UJG2V",
+    default_tag: str = "9R2YQ88UY",
     timeout_sec: float = 5.0,
 ) -> tuple[list[str], list[str]]:
     """

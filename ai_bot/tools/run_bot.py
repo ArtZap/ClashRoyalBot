@@ -178,7 +178,7 @@ def main() -> None:
         sync_tag = clean_tag
     else:
         collection_path = ROOT / "ai_bot" / "configs" / "collection.json"
-        sync_tag = "VCQ9UJG2V"
+        sync_tag = "9R2YQ88UY"
     if args.sync_profile == "on":
         deck_cards, unlocked_cards = sync_collection_on_startup(collection_path, default_tag=sync_tag)
     else:
