@@ -182,9 +182,13 @@ class HandRecognizer:
                 picked = self._lifted_card(frame, cal, row_i, mask)
             elif sc < 0.45 and pool.shape[0] >= 2:
                 # Серые (недоступные по эликсиру) карты дают скор ~0.36..0.45:
-                # принимаем, только если есть уверенный отрыв от второго кандидата
-                part = np.partition(pool, -2)
-                if sc - float(part[-2]) >= 0.04:
+                # сравниваем отрыв от лучшего шаблона ДРУГОЙ базовой карты (иначе evo и base гасят друг друга!)
+                best_base = self._norm_names[idx]
+                second_other = max(
+                    (float(pool[j]) for j in range(len(pool)) if self._norm_names[j] != best_base),
+                    default=-1.0,
+                )
+                if sc - second_other >= 0.04:
                     picked = self._names[idx]
                 else:
                     picked = self._lifted_card(frame, cal, row_i, mask)

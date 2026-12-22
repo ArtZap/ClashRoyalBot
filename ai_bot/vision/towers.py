@@ -35,15 +35,18 @@ def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: s
         # Сине-голубая полоска HP
         color_mask = (b > 140) & (b - r > 30)
     else:
-        # Красно-малиновая полоска HP врага
-        color_mask = (r > 145) & (r - g > 30)
+        # Строгий малиново-красный HP врага (r-g > 55 отсекает золотую/оранжевую рамку полоски справа!)
+        color_mask = (r > 155) & (r - g > 55)
 
-    dark_mask = (r < 110) & (g < 105) & (b < 105)
-    col_filled = color_mask.mean(axis=0) > 0.22
-    col_dark = dark_mask.mean(axis=0) > 0.22
+    dark_mask = (r < 115) & (g < 110) & (b < 110)
+    # Белые цифры HP на узкой полоске телефона тоже принадлежат полоске (не считаем их перекрытием!)
+    white_mask = (r > 180) & (g > 180) & (b > 180)
+    col_filled = color_mask.mean(axis=0) > 0.20
+    col_dark = dark_mask.mean(axis=0) > 0.20
+    col_white = white_mask.mean(axis=0) > 0.15
 
-    # Если полоска перекрыта юнитом/взрывом (мало и цвета, и тёмного фона полоски) — игнорируем кадр!
-    if float((col_filled | col_dark).mean()) < 0.40:
+    # Если полоска перекрыта юнитом/взрывом (мало и цвета, и тёмного фона/цифр полоски) — игнорируем кадр!
+    if float((col_filled | col_dark | col_white).mean()) < 0.35:
         return None
 
     if not np.any(col_filled):
@@ -72,10 +75,14 @@ def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
     r = strip[:, :, 2].astype(np.int16)
 
     red_col = ((r > 145) & (r - g > 30)).mean(axis=0) > 0.22
-    dark_col = ((r < 110) & (g < 105) & (b < 105)).mean(axis=0) > 0.22
-    if float((red_col | dark_col).mean()) < 0.48:
+    dark_col = ((r < 115) & (g < 110) & (b < 110)).mean(axis=0) > 0.20
+    white_col = ((r > 180) & (g > 180) & (b > 180)).mean(axis=0) > 0.15
+    if float((red_col | dark_col | white_col).mean()) < 0.45:
         return None
-    return float(np.clip(red_col.mean(), 0.02, 1.0))
+    if not np.any(red_col):
+        return 0.02
+    rightmost = int(np.where(red_col)[0][-1]) + 1
+    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.02, 1.0))
 
 
 class TowerEstimator:
@@ -101,6 +108,7 @@ class TowerEstimator:
         self._missing = {k: 0 for k in self.hp}
         self._missing_time = {k: 0.0 for k in self.hp}
         self._rise_confirm = {k: 0 for k in self.hp}
+        self._drop_confirm: dict[str, int] = {}
         self._last_ts: float | None = None
         self._hist: dict[str, deque[float]] = {k: deque(maxlen=7) for k in self.hp}
 

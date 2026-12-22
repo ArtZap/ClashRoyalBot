@@ -9,9 +9,16 @@ import cv2
 import numpy as np
 
 TEMPLATES = Path(__file__).with_name("timer_digits.json")
-DIGIT_BOX = (0.847, 0.022, 0.987, 0.055)   # x1, y1, x2, y2 в долях кадра
+DIGIT_BOX = (0.847, 0.022, 0.987, 0.055)   # x1, y1, x2, y2 для планшета 3:5
 BACK_BOX = (0.847, 0.030, 0.860, 0.050)    # фон плашки: красный в дополнительное время
+DIGIT_BOX_PHONE = (0.838, 0.052, 0.992, 0.082)  # для вытянутого телефона 9:20 (POCO F4 GT)
+BACK_BOX_PHONE = (0.840, 0.038, 0.870, 0.055)
 SIZE = (12, 18)
+
+
+def _is_tall(frame: np.ndarray) -> bool:
+    h, w = frame.shape[:2]
+    return (h / max(1, w)) > 1.85
 
 
 def _crop(frame: np.ndarray, box) -> np.ndarray:
@@ -21,7 +28,8 @@ def _crop(frame: np.ndarray, box) -> np.ndarray:
 
 def digit_masks(frame: np.ndarray) -> list[np.ndarray]:
     """Три маски цифр М:СС слева направо или пустой список."""
-    crop = cv2.resize(_crop(frame, DIGIT_BOX), (168, 66), interpolation=cv2.INTER_CUBIC).astype(np.int16)
+    dbox = DIGIT_BOX_PHONE if _is_tall(frame) else DIGIT_BOX
+    crop = cv2.resize(_crop(frame, dbox), (168, 66), interpolation=cv2.INTER_CUBIC).astype(np.int16)
     b, g, r = crop[..., 0], crop[..., 1], crop[..., 2]
     white = (b > 190) & (g > 190) & (r > 190)
     red = (r > 190) & (g < 80) & (b < 80)       # последние секунды
@@ -59,7 +67,8 @@ def read_timer(frame: np.ndarray, templates: dict[int, np.ndarray]) -> tuple[int
     if len(digits) != 3 or None in digits or digits[1] > 5:
         return None
     left = digits[0] * 60 + digits[1] * 10 + digits[2]
-    back = _crop(frame, BACK_BOX).astype(np.int16)
+    bbox = BACK_BOX_PHONE if _is_tall(frame) else BACK_BOX
+    back = _crop(frame, bbox).astype(np.int16)
     overtime = float(((back[..., 2] - back[..., 1] > 60) & (back[..., 2] > 150)).mean()) > 0.5
     return (left, overtime) if left <= (120 if overtime else 180) else None
 

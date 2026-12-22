@@ -35,29 +35,28 @@ class UnitVelocityTracker:
                 px = max(0.0, min(18.0, hu.x + hu.vx * dt_hold))
                 py = max(0.0, min(32.0, hu.y + hu.vy * dt_hold))
                 has_real = any(
-                    u.team == hu.team and u.name == hu.name and ((u.x - px) ** 2 + (u.y - py) ** 2) ** 0.5 <= 2.2
+                    u.team == hu.team and canon(u.name) == canon(hu.name) and ((u.x - px) ** 2 + (u.y - py) ** 2) ** 0.5 <= 2.2
                     for u in units
                 )
                 if not has_real:
-                    units.append(
-                        UnitEntity(
-                            class_id=hu.class_id,
-                            name=hu.name,
-                            team=hu.team,
-                            x=round(px, 2),
-                            y=round(py, 2),
-                            vx=hu.vx,
-                            vy=hu.vy,
-                            hp_ratio=hu.hp_ratio,
-                            confidence=round(hu.confidence * 0.85, 3),
-                            is_ghost=True,
-                        )
+                    ghost = UnitEntity(
+                        class_id=hu.class_id,
+                        name=hu.name,
+                        team=hu.team,
+                        x=round(px, 2),
+                        y=round(py, 2),
+                        vx=hu.vx,
+                        vy=hu.vy,
+                        hp_ratio=hu.hp_ratio,
+                        confidence=round(hu.confidence * 0.85, 3),
+                        is_ghost=True,
                     )
-                    alive_held.append((exp_ts, hu, st))
+                    units.append(ghost)
+                    alive_held.append((exp_ts, ghost, st))
             self._held = alive_held
 
         cur_streaks = [1] * len(units)
-        if self._prev_ts is not None and 0.04 <= (timestamp - self._prev_ts) <= 0.8:
+        if self._prev_ts is not None and 0.04 <= (timestamp - self._prev_ts) <= 1.2:
             dt = timestamp - self._prev_ts
             used: set[int] = set()
             unmatched: list[int] = []
@@ -107,7 +106,7 @@ class UnitVelocityTracker:
                     u.vy = round(self.alpha * raw_vy + (1.0 - self.alpha) * pu.vy, 2)
 
             for i, pu in enumerate(self._prev_units):
-                if i not in used and self._prev_streaks[i] >= 2 and "tower" not in pu.name.lower():
+                if i not in used and not pu.is_ghost and self._prev_streaks[i] >= 2 and "tower" not in pu.name.lower():
                     self._held.append((timestamp + self.hold_ttl_sec, pu, self._prev_streaks[i]))
 
         self._prev_ts = timestamp

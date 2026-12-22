@@ -487,19 +487,22 @@ def main() -> None:
                     own_cycle.set_deck(updated_deck)
             next_card = own_cycle.update(hand) if in_battle else None
 
+            # Читаем HP башен ДО фильтра фантомов и velocity-призраков, пока units и raw_boxes строго 1-к-1!
+            towers = tower_est.update(frame, units, raw_boxes, now=time.perf_counter()) if in_battle else TowerState()
+
             if in_battle:
                 units = tracker.filter_static_phantoms(ts, units)
                 vel_tracker.update(ts, units)
 
             elapsed_battle = (ts - battle_start_ts) if in_battle else 0.0
-            time_left_sec = max(0.0, 180.0 - elapsed_battle)
+            overtime = elapsed_battle >= 180.0
+            time_left_sec = max(0.0, (300.0 - elapsed_battle) if overtime else (180.0 - elapsed_battle))
             if elapsed_battle < 120.0:
                 elixir_rate = 1
             elif elapsed_battle < 240.0:
                 elixir_rate = 2
             else:
                 elixir_rate = 3
-            overtime = False
             clock = battle_clock.update(frame, ts) if battle_clock is not None and in_battle else None
             if clock is not None:
                 time_left_sec, overtime, elapsed_battle = clock
@@ -511,7 +514,6 @@ def main() -> None:
             pending_plays[:] = [(exp, u) for exp, u in pending_plays if exp > now_perf]
             all_units = list(units) + [u for _, u in pending_plays]
 
-            towers = tower_est.update(frame, units, raw_boxes, now=time.perf_counter()) if in_battle else TowerState()
             if in_battle and elapsed_battle > 10.0 and menu_auto is not None:
                 menu_auto.mark_battle_active(towers)
             opp = tracker.update(ts, units, elixir_rate=elixir_rate) if in_battle else OpponentEstimate()

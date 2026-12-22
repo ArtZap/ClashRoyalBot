@@ -27,7 +27,22 @@ DROP_NON_COMBAT_CLASSES: set[str] = {
     "bar-level",
     "clock",
     "padding_belong",
+    "padding_0",
+    "padding_1",
+    "padding_2",
 }
+_UI_DROP_BEFORE_NMS: set[str] = {
+    "elixir",
+    "emote",
+    "emblem",
+    "text",
+    "clock",
+    "padding_belong",
+    "padding_0",
+    "padding_1",
+    "padding_2",
+}
+_BAR_CLASSES: set[str] = {"bar", "bar-level", "tower-bar", "king-tower-bar", "dagger-duchess-tower-bar"}
 
 
 def _ensure_katacr_on_path() -> None:
@@ -86,8 +101,9 @@ def _verify_team_by_hp_badge(
     h, w = frame.shape[:2]
     rx1 = max(0, x1 - 4)
     rx2 = min(w, x2 + 4)
-    ry1 = max(0, y1 - 24)
-    ry2 = min(h, y1 + max(8, (y2 - y1) // 3))
+    # Смотрим строго НАД телом юнита (область полоски HP), не залезая в красную/синюю броню или волосы самого юнита
+    ry1 = max(0, y1 - 22)
+    ry2 = min(h, y1 + 3)
     roi = frame[ry1:ry2, rx1:rx2]
     if roi.size == 0:
         return model_team
@@ -98,16 +114,16 @@ def _verify_team_by_hp_badge(
     v_ch = hsv[:, :, 2]
 
     # Маски в HSV устойчивы к оранжевому песку и заклинаниям (высокая насыщенность и яркость)
-    valid = (s_ch >= 110) & (v_ch >= 110)
-    red_px = int((valid & ((h_ch <= 8) | (h_ch >= 165))).sum())
+    valid = (s_ch >= 115) & (v_ch >= 115)
+    red_px = int((valid & ((h_ch <= 7) | (h_ch >= 166))).sum())
     blue_px = int((valid & (h_ch >= 100) & (h_ch <= 130)).sum())
     # Штраф за фиолетовый (эволюции), который может попадать в край красного спектра
     evo_px = int((valid & (h_ch >= 132) & (h_ch <= 155)).sum())
     red_px = max(0, red_px - evo_px // 2)
 
-    if red_px >= 6 and red_px > blue_px * 1.5:
+    if red_px >= 10 and red_px > blue_px * 1.8:
         return "enemy"
-    if blue_px >= 6 and blue_px > red_px * 1.5:
+    if blue_px >= 10 and blue_px > red_px * 1.8:
         return "ally"
     return model_team
 
@@ -189,8 +205,16 @@ class ArenaDetector:
             model = (ckpt.get("ema") or ckpt["model"]).float().eval()
             model.fuse(verbose=False)
             names = dict(model.names)
+            # Неизвестные/padding классы помечаем -1 (выбрасываются ДО NMS, не превращаясь в battle-healer/furnace/zappy)
+            mapped_ids = []
+            for i in range(model.model[-1].nc):
+                nm = str(names.get(i, "")).lower()
+                if nm in _UI_DROP_BEFORE_NMS or nm.startswith("padding"):
+                    mapped_ids.append(-1)
+                else:
+                    mapped_ids.append(self.unit2idx.get(names.get(i, ""), -1))
             class_ids = torch.tensor(
-                [self.unit2idx.get(names.get(i, ""), i) for i in range(model.model[-1].nc)],
+                mapped_ids,
                 dtype=torch.float32,
                 device=self.device,
             )
@@ -198,6 +222,11 @@ class ArenaDetector:
             if self.half:
                 model.half()
             self.models.append((model, class_ids))
+
+        self._bar_global_ids = {
+            cid for cid, nm in self.idx2unit.items() if str(nm).lower() in _BAR_CLASSES
+        }
+        self._bar_ids_t = torch.tensor(sorted(self._bar_global_ids), dtype=torch.long, device=self.device)
 
     @torch.inference_mode()
     def detect(
@@ -250,7 +279,17 @@ class ArenaDetector:
             return [], []
 
         merged = torch.cat(all_preds, dim=0)
-        keep = torchvision.ops.nms(merged[:, :4], merged[:, 4], iou_threshold=self.iou_threshold)
+        # Отбрасываем служебные/padding классы ДО NMS, чтобы они не подавляли реальных юнитов
+        valid_mask = merged[:, 5] >= 0
+        if not valid_mask.any():
+            return [], []
+        merged = merged[valid_mask]
+        # Раздельный NMS: полоски HP (группа 1) не могут подавлять тела юнитов и башен (группа 0)
+        if self._bar_ids_t.numel() > 0:
+            nms_groups = torch.isin(merged[:, 5].long(), self._bar_ids_t).long()
+        else:
+            nms_groups = torch.zeros(merged.shape[0], dtype=torch.long, device=merged.device)
+        keep = torchvision.ops.batched_nms(merged[:, :4], merged[:, 4], nms_groups, iou_threshold=self.iou_threshold)
         dets = merged[keep].cpu().numpy()
 
         units: list[UnitEntity] = []
@@ -269,13 +308,14 @@ class ArenaDetector:
             foot_y = fy1 + 0.78 * (fy2 - fy1)
             tx, ty = cal.pixels_to_tile(foot_x, foot_y, w, h)
 
-            # Отбрасываем ложные срабатывания за пределами игровой сетки (камни/декор по краям)
-            if not (-0.1 <= tx <= 18.1 and -0.5 <= ty <= 32.5):
-                continue
-
             cls_id = int(round(cls_idx))
             name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
             lname = name.lower()
+            is_bar = lname in _BAR_CLASSES
+            # Полоски Короля лежат выше/ниже игровой сетки (ty ~ -3.5 и +33) — не отбрасываем их!
+            y_min, y_max = (-4.5, 34.5) if is_bar else (-0.5, 32.5)
+            if not (-0.1 <= tx <= 18.1 and y_min <= ty <= y_max):
+                continue
             model_team = "enemy" if int(round(bel)) == 1 else "ally"
             if lname in ("bar", "bar-level"):
                 hp_r = _measure_unit_hp_bar(frame, fx1, fy1, fx2, fy2, model_team)
