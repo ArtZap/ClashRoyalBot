@@ -452,13 +452,10 @@ def main() -> None:
                 units, raw_boxes = [], []
                 infer_ms = 0.0
             else:
-                # Охлаждение без «слепых» пауз в бою: при нагреве плавно снижаем imgsz, а не тормозим реакцию
+                # Охлаждение без «слепых» пауз в бою: при нагреве снижаем imgsz до 640 (но не ниже —
+                # ниже 640 KataCR YOLO начинает терять башни и мелких юнитов!).
                 base_sz = int(args.imgsz)
-                if thermal.zone == "critical":
-                    detector.imgsz = min(base_sz, 512)
-                elif thermal.zone == "hot":
-                    detector.imgsz = min(base_sz, 576)
-                elif thermal.zone == "warm":
+                if thermal.zone in ("warm", "hot", "critical"):
                     detector.imgsz = min(base_sz, 640)
                 else:
                     detector.imgsz = base_sz
@@ -763,9 +760,8 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # В бою без тепловых пауз (чтобы не пропускать пуш) — охлаждаем только через снижение imgsz выше;
-            # доп. пауза ThermalGuard применяется только вне боя (в лобби/меню).
-            base_sleep = (0.15 if in_battle else 0.90) if is_eco_now else (0.10 if in_battle else 0.50)
+            # В бою без тепловых пауз (чтобы не пропускать пуш); в ECO 0.24с (~2.5 FPS на 640) держит MX450 заметно холоднее.
+            base_sleep = (0.24 if in_battle else 0.90) if is_eco_now else (0.14 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone

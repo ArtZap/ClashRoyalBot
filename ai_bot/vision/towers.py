@@ -45,14 +45,14 @@ def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: s
     col_dark = dark_mask.mean(axis=0) > 0.20
     col_white = white_mask.mean(axis=0) > 0.15
 
-    # Если полоска перекрыта юнитом/взрывом (мало и цвета, и тёмного фона/цифр полоски) — игнорируем кадр!
+    # Если полоска перекрыта юнитом/взрывом или бокс съехал на тёмный фон (нет цветных пикселей HP) — игнорируем кадр!
     if float((col_filled | col_dark | col_white).mean()) < 0.35:
         return None
 
-    if not np.any(col_filled):
-        return 0.02
+    if int(col_filled.sum()) < 2:
+        return None
     rightmost = int(np.where(col_filled)[0][-1]) + 1
-    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.02, 1.0))
+    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.04, 1.0))
 
 
 def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
@@ -79,10 +79,10 @@ def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
     white_col = ((r > 180) & (g > 180) & (b > 180)).mean(axis=0) > 0.15
     if float((red_col | dark_col | white_col).mean()) < 0.45:
         return None
-    if not np.any(red_col):
-        return 0.02
+    if int(red_col.sum()) < 2:
+        return None
     rightmost = int(np.where(red_col)[0][-1]) + 1
-    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.02, 1.0))
+    return float(np.clip(rightmost / max(1, strip.shape[1]), 0.04, 1.0))
 
 
 class TowerEstimator:
@@ -126,11 +126,13 @@ class TowerEstimator:
             self._rise_confirm[key] = 0
         if not hasattr(self, "_drop_confirm"):
             self._drop_confirm: dict[str, int] = {}
-        if self._hist[key] and clipped < self.hp.get(key, 1.0) - 0.08:
+        if self._hist[key] and clipped < self.hp.get(key, 1.0) - 0.12:
             self._drop_confirm[key] = self._drop_confirm.get(key, 0) + 1
-            if self._drop_confirm[key] >= 2:
+            if self._drop_confirm[key] >= 3:
                 self._hist[key].clear()
                 self._drop_confirm[key] = 0
+            else:
+                return
         else:
             self._drop_confirm[key] = 0
         self._hist[key].append(clipped)

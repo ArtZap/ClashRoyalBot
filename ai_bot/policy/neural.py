@@ -292,13 +292,16 @@ class NeuralPolicy(Policy):
 
     @torch.inference_mode()
     def _select_action_v2(self, state: CanonicalState) -> Action:
-        override = self._v2_tactical_override(state)
-        if override is not None:
-            self.last_value = 0.85
-            self.last_confidence = 1.0
-            self.last_raw_action = override
-            self.last_sanitized_changed = False
-            return override
+        # Для v7+ (use_history=True, 91%+ holdout) не вмешиваемся старыми костылями v3.1 —
+        # нейросеть сама принимает все решения (добивание, спеллы, танки и защиту).
+        if not getattr(self.model, "use_history", False):
+            override = self._v2_tactical_override(state)
+            if override is not None:
+                self.last_value = 0.85
+                self.last_confidence = 1.0
+                self.last_raw_action = override
+                self.last_sanitized_changed = False
+                return override
 
         obs_np = encode_state_v2(state)
         if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():
@@ -341,9 +344,14 @@ class NeuralPolicy(Policy):
                 if not hits_tower and not hits_enemy:
                     final_action = Action(slot=None)
 
-        # Дисциплина эликсира (анти-спам дешёвых карт на 3-4 эликсира в пустое поле):
-        # если на нашей стороне и у моста нет врагов, не сливаем эликсир ниже 7.8 — копим на пуш / win-condition!
-        if final_action.slot is not None and 0 <= final_action.slot < len(state.hand) and state.ally_elixir < 7.8:
+        # Для старых моделей без истории (v3–v6) оставляем анти-спам костыль;
+        # для v7+ (обучена на ранговых игроках Path of Legends) не блокируем её защиту и цикл!
+        if (
+            not getattr(self.model, "use_history", False)
+            and final_action.slot is not None
+            and 0 <= final_action.slot < len(state.hand)
+            and state.ally_elixir < 7.8
+        ):
             chosen_card = canon(state.hand[final_action.slot])
             win_cons = {
                 "royal-giant", "giant", "golem", "pekka", "lava-hound", "goblin-giant",
