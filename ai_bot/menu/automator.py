@@ -172,8 +172,8 @@ class MenuAutomator:
 
     def find_post_battle_ok(self, frame: np.ndarray) -> tuple[float, float] | None:
         """Ищет голубую кнопку OK: после боя (по центру/справа) или внизу на Пути славы."""
-        # Никогда не считаем экран пост-боевым, если внизу видна полоска эликсира боя!
-        if self._has_battle_elixir_bar(frame):
+        # Никогда не считаем экран пост-боевым, если внизу видна полоска эликсира боя или мы уже в лобби!
+        if self._has_battle_elixir_bar(frame) or self.is_lobby(frame):
             return None
         fh, fw = frame.shape[:2]
         is_tall_phone = (fh / max(1, fw)) > 1.85
@@ -252,8 +252,12 @@ class MenuAutomator:
         )
 
     def is_lobby(self, frame: np.ndarray) -> bool:
-        """Большая жёлто-оранжевая кнопка 'В бой' в главном лобби (калибровано по MatePad 600x1000)."""
-        btn = _crop_norm(frame, 0.35, 0.73, 0.67, 0.83)
+        """Большая жёлто-оранжевая кнопка 'В бой' в главном лобби (поддержка 9:20 POCO и 3:5 MatePad)."""
+        fh, fw = frame.shape[:2]
+        if (fh / max(1, fw)) > 1.85:
+            btn = _crop_norm(frame, 0.33, 0.78, 0.68, 0.86)
+        else:
+            btn = _crop_norm(frame, 0.35, 0.73, 0.67, 0.83)
         return _yellow_ratio(btn) > 0.35
 
     def _tap_through_chest(self, bridge: TabletBridge, max_taps: int = 10) -> None:
@@ -314,11 +318,20 @@ class MenuAutomator:
         _tap_norm(bridge, 0.30, 0.95, delay=1.1)
 
         # Точные координаты 8 карт активной колоды (4x2) и зелёных полосок прогресса под ними
-        cols = [0.16, 0.38, 0.61, 0.84]
-        rows = [
-            (0.33, 0.405, 0.435, 0.45),  # (центр карты y, полоска y1, полоска y2, выпадающая кнопка 'Улучшить' y)
-            (0.56, 0.630, 0.660, 0.68),
-        ]
+        f0, _ = bridge.get_frame(copy=True)
+        is_tall = f0 is not None and (f0.shape[0] / max(1, f0.shape[1])) > 1.85
+        if is_tall:
+            cols = [0.134, 0.376, 0.616, 0.858]
+            rows = [
+                (0.299, 0.362, 0.392, 0.415),
+                (0.475, 0.538, 0.568, 0.590),
+            ]
+        else:
+            cols = [0.16, 0.38, 0.61, 0.84]
+            rows = [
+                (0.33, 0.405, 0.435, 0.45),  # (центр карты y, полоска y1, полоска y2, выпадающая кнопка 'Улучшить' y)
+                (0.56, 0.630, 0.660, 0.68),
+            ]
 
         for card_y, bar_y1, bar_y2, drop_y in rows:
             for col_x in cols:
@@ -544,7 +557,9 @@ class MenuAutomator:
                     self.upgrade_active_deck(bridge)
             self.status_message = "В лобби -> запускаю бой"
             print(f"[MENU] {self.status_message}")
-            _tap_norm(bridge, 0.51, 0.78, delay=2.0)
+            fh, fw = frame.shape[:2]
+            btn_y = 0.82 if (fh / max(1, fw)) > 1.85 else 0.78
+            _tap_norm(bridge, 0.51, btn_y, delay=2.0)
             return "started_battle"
 
         # Неизвестный экран (загрузка боя, сундук, выбор награды, всплывающее окно)
