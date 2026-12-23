@@ -406,6 +406,7 @@ def main() -> None:
         was_in_battle = False
         battle_start_ts = 0.0
         last_seen_battle_ts = 0.0
+        end_confirm_streak = 0
         pending_plays: list[tuple[float, UnitEntity]] = []  # (expires_at, virtual_unit)
         while not stop_event.is_set():
             with shared_lock:
@@ -423,32 +424,51 @@ def main() -> None:
                 stop_event.wait(0.05)
                 continue
             last_frame_ts = ts
-            # Если мы явно в лобби, на экране OK или в модалке ивента — не тратим GPU на 2xYOLO
-            is_end_or_lobby = (menu_auto is not None) and (
-                menu_auto.is_post_battle_ok(frame)
-                or menu_auto.is_lobby(frame)
-                or menu_auto.is_event_modal(frame)
-            )
-            if is_end_or_lobby:
-                units, raw_boxes = [], []
-                infer_ms = 0.0
-            else:
-                t0 = time.perf_counter()
-                units, raw_boxes = detector.detect(frame, cal, return_raw_boxes=True)
-                infer_ms = (time.perf_counter() - t0) * 1000.0
 
+            # Читаем эликсир и руку ДО проверки post_battle/lobby (<1 мс на CPU):
+            # во время активного боя рука (2+ карты) или эликсир >= 0.4 железно защищают от ложного выхода в OK!
             elixir = read_ally_elixir(frame, cal)
             frame_verdict = None
             cur_allowed = live_deck.allowed if args.deck_prior == "on" else None
             raw_hand = hand_rec.recognize(frame, cal, allowed=cur_allowed)
+            hand_alive = was_in_battle and (
+                len({c for c in raw_hand if c != "unknown"}) >= 2 or elixir >= 0.4
+            )
+
+            # Если мы явно в лобби, на экране OK или в модалке ивента — не тратим GPU на 2xYOLO
+            raw_end_or_lobby = (menu_auto is not None) and (not hand_alive) and (
+                menu_auto.is_post_battle_ok(frame)
+                or menu_auto.is_lobby(frame)
+                or menu_auto.is_event_modal(frame)
+            )
+            if raw_end_or_lobby:
+                end_confirm_streak += 1
+            else:
+                end_confirm_streak = 0
+            # Из активного боя выходим только после 2 подряд подтверждённых кадров OK/лобби (без случайных сбросов!)
+            is_end_or_lobby = raw_end_or_lobby and (not was_in_battle or end_confirm_streak >= 2)
+
+            if is_end_or_lobby:
+                units, raw_boxes = [], []
+                infer_ms = 0.0
+            else:
+                # Динамическое снижение imgsz при нагреве (сохраняет плавную реакцию и охлаждает MX450)
+                base_sz = int(args.imgsz)
+                if thermal.zone in ("hot", "critical"):
+                    detector.imgsz = min(base_sz, 576)
+                elif thermal.zone == "warm":
+                    detector.imgsz = min(base_sz, 640)
+                else:
+                    detector.imgsz = base_sz
+                t0 = time.perf_counter()
+                units, raw_boxes = detector.detect(frame, cal, return_raw_boxes=True)
+                infer_ms = (time.perf_counter() - t0) * 1000.0
+
             if is_end_or_lobby:
                 raw_battle = False
                 in_battle = False
             else:
                 raw_battle = is_in_battle(units, elixir, raw_hand)
-                # Если мы уже в бою, то 3+ распознанные карты в руке + эликсир — 100% признак активного боя,
-                # даже если YOLO временно не увидел башни (например, в дыму/анимации или при редких кадрах ThermalGuard)
-                hand_alive = was_in_battle and len({c for c in raw_hand if c != "unknown"}) >= 3 and elixir >= 0.3
                 if raw_battle or hand_alive:
                     last_seen_battle_ts = ts
                 # Гистерезис: не сбрасываем бой из-за случайных пропусков (адаптирован к паузам ThermalGuard)
@@ -741,12 +761,15 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # Охлаждение GPU: в обычном режиме ~3 FPS, в ECO — ~2.2 FPS и imgsz=512 (баланс реакции и охлаждения MX450)
-            base_sleep = (0.22 if in_battle else 0.90) if is_eco_now else (0.18 if in_battle else 0.50)
+            # Охлаждение GPU: в обычном режиме ~2.5 FPS, в ECO — ~2.0 FPS + динамический imgsz по температуре
+            base_sleep = (0.28 if in_battle else 0.90) if is_eco_now else (0.20 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone
-                print(f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} (+{extra:.2f}s к паузе)")
+                print(
+                    f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} "
+                    f"(+{extra:.2f}s, imgsz={detector.imgsz})"
+                )
             time.sleep(base_sleep + extra)
 
     try:

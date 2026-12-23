@@ -159,16 +159,22 @@ class MenuAutomator:
 
     @staticmethod
     def _has_battle_elixir_bar(frame: np.ndarray) -> bool:
-        """Защита от ложного post_battle во время боя: проверяет фиолетовую полоску эликсира внизу."""
-        roi = _crop_norm(frame, 0.25, 0.960, 0.96, 0.996)
-        if roi.size == 0:
-            return False
-        b = roi[:, :, 0].astype(np.int16)
-        g = roi[:, :, 1].astype(np.int16)
-        r = roi[:, :, 2].astype(np.int16)
-        # Пурпурный/фиолетовый эликсир: высокий B и R, существенно ниже G
-        purple = (b > 120) & (r > 120) & (g < b - 45) & (g < r - 45)
-        return float(np.mean(purple)) > 0.08
+        """Защита от ложного post_battle во время боя: проверяет фиолетовую полоску эликсира
+        и саму фиолетовую каплю эликсира слева внизу (она видна даже при 0.0 эликсира!)."""
+        for x1, y1, x2, y2, thr in (
+            (0.25, 0.960, 0.96, 0.996, 0.06),  # полоска заполнения эликсира
+            (0.12, 0.920, 0.25, 0.996, 0.06),  # фиолетовая капля слева от полоски (всегда в бою)
+        ):
+            roi = _crop_norm(frame, x1, y1, x2, y2)
+            if roi.size == 0:
+                continue
+            b = roi[:, :, 0].astype(np.int16)
+            g = roi[:, :, 1].astype(np.int16)
+            r = roi[:, :, 2].astype(np.int16)
+            purple = (b > 120) & (r > 120) & (g < b - 45) & (g < r - 45)
+            if float(np.mean(purple)) > thr:
+                return True
+        return False
 
     def find_post_battle_ok(self, frame: np.ndarray) -> tuple[float, float] | None:
         """Ищет голубую кнопку OK: после боя (по центру/справа) или внизу на Пути славы."""
