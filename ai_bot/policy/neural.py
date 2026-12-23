@@ -290,18 +290,97 @@ class NeuralPolicy(Policy):
 
         return None
 
+    def _v7_lethal_spell_override(self, state: CanonicalState) -> Action | None:
+        """Точечная помощь для v7+: только гарантированное добивание башни (0.04 < hp <= порог)
+        и очевидный плюсовой Fireball/Poison по скоплению врагов (>=6 эликсира или юнит+башня)."""
+        hand = state.hand[:4]
+        is_late_or_ot = state.time_left_sec <= 30.0 or state.elixir_rate >= 2
+        lethal_thr = {
+            "rocket": 0.28,
+            "lightning": 0.24,
+            "fireball": 0.16 if is_late_or_ot else 0.14,
+            "poison": 0.15,
+            "arrows": 0.08,
+            "zap": 0.06,
+            "giant-snowball": 0.06,
+            "the-log": 0.06,
+        }
+        tower_targets = [
+            (3.5, 6.0, state.towers.enemy_left),
+            (14.5, 6.0, state.towers.enemy_right),
+        ]
+        if state.towers.enemy_left <= 0.0 or state.towers.enemy_right <= 0.0:
+            tower_targets.append((9.0, 3.0, state.towers.enemy_king))
+
+        for slot_i, cname in enumerate(hand):
+            lc = canon(cname)
+            if lc not in lethal_thr:
+                continue
+            cost = get_card_cost(lc, default_cost=4)
+            if state.ally_elixir < cost + 0.15:
+                continue
+            best_t = min(
+                (t for t in tower_targets if 0.04 < t[2] <= lethal_thr[lc]),
+                key=lambda t: t[2],
+                default=None,
+            )
+            if best_t is not None:
+                cand = sanitize_action(Action(slot=slot_i, tile_x=best_t[0], tile_y=best_t[1]), state)
+                if cand.slot is not None:
+                    return cand
+
+        # Плюсовой Fireball/Poison: по скоплению врагов на >= 6 эликсира ИЛИ юнит >=4 эликсира рядом с живой башней
+        real_enemies = [
+            u for u in state.units
+            if u.team == "enemy"
+            and not getattr(u, "is_ghost", False)
+            and canon(u.name) not in NON_UNIT_CLASSES
+            and canon(u.name) not in {"dirt", "evolution-symbol", "king-tower-bar"}
+        ]
+        if real_enemies:
+            for slot_i, cname in enumerate(hand):
+                lc = canon(cname)
+                if lc not in ("fireball", "poison"):
+                    continue
+                if state.ally_elixir < 4.2:
+                    continue
+                best_val = 0.0
+                best_pt: tuple[float, float] | None = None
+                for u in real_enemies:
+                    cluster = [e for e in real_enemies if ((e.x - u.x) ** 2 + (e.y - u.y) ** 2) <= 6.25]
+                    val = sum(min(5.0, float(get_card_cost(canon(e.name), default_cost=2))) for e in cluster)
+                    cx = sum(e.x for e in cluster) / len(cluster)
+                    cy = sum(e.y for e in cluster) / len(cluster)
+                    # Бонус +2.5 если заклинание одновременно задевает живую вражескую башню
+                    hit_tw = any(
+                        hp > 0.04 and ((tx - cx) ** 2 + (ty - cy) ** 2) <= 9.0
+                        for tx, ty, hp in tower_targets
+                    )
+                    if hit_tw:
+                        val += 2.5
+                    if val >= 6.5 and val > best_val:
+                        best_val = val
+                        best_pt = (cx, cy)
+                if best_pt is not None:
+                    cand = sanitize_action(Action(slot=slot_i, tile_x=best_pt[0], tile_y=best_pt[1]), state)
+                    if cand.slot is not None:
+                        return cand
+        return None
+
     @torch.inference_mode()
     def _select_action_v2(self, state: CanonicalState) -> Action:
         # Для v7+ (use_history=True, 91%+ holdout) не вмешиваемся старыми костылями v3.1 —
-        # нейросеть сама принимает все решения (добивание, спеллы, танки и защиту).
-        if not getattr(self.model, "use_history", False):
+        # оставляем только гарантированное добивание башни и плюсовой Fireball/Poison.
+        if getattr(self.model, "use_history", False):
+            override = self._v7_lethal_spell_override(state)
+        else:
             override = self._v2_tactical_override(state)
-            if override is not None:
-                self.last_value = 0.85
-                self.last_confidence = 1.0
-                self.last_raw_action = override
-                self.last_sanitized_changed = False
-                return override
+        if override is not None:
+            self.last_value = 0.85
+            self.last_confidence = 1.0
+            self.last_raw_action = override
+            self.last_sanitized_changed = False
+            return override
 
         obs_np = encode_state_v2(state)
         if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():
