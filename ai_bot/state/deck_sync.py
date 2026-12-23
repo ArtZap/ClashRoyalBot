@@ -221,18 +221,29 @@ def read_deck_from_frame(
         n = float(np.linalg.norm(roi))
         return roi / n if n > 1e-6 else roi
 
+    # Исключаем ивентовые («super-*», «party-*») и башенные карты — их не бывает в 8-карточной колоде
+    non_deck_slugs = {
+        "baby-goblins", "cannoneer", "dagger-duchess", "party-hut", "party-rocket",
+        "raging-prince", "rocket-silo", "royal-chef", "santa-hog-rider", "terry",
+        "tower-princess", "warmth", "wizard-trio",
+    }
+
     # Используем чистые официальные цветные иконки из card_templates_all (1-в-1 со вкладкой «Колода»)
     all_dir = templates_dir.parent / "card_templates_all"
     src_dir = all_dir if all_dir.exists() else templates_dir
     names: list[str] = []
     tvecs: list[np.ndarray] = []
     for p in sorted(src_dir.glob("*.png")):
+        raw_sl = _slug(p.stem)
+        if not raw_sl or raw_sl.startswith("super-") or raw_sl in non_deck_slugs:
+            continue
+        sl = re.sub(r"-(hero-evolution|evolution|evo|hero)$", "", raw_sl)
+        if not sl or sl.startswith("super-") or sl in non_deck_slugs:
+            continue
         img = cv2.imread(str(p))
         if img is not None:
-            sl = re.sub(r"-(evo|hero)$", "", _slug(p.stem))
-            if sl:
-                names.append(sl)
-                tvecs.append(_prep_color(img))
+            names.append(sl)
+            tvecs.append(_prep_color(img))
     if not tvecs:
         return [], "Не загружены шаблоны карт"
     mat = np.stack(tvecs, axis=0)  # (N, D)

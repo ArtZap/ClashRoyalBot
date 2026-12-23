@@ -57,10 +57,18 @@ class HandRecognizer:
 
     def load_templates(self, templates_dir: str | Path) -> None:
         self.templates.clear()
+        non_deck = {
+            "baby-goblins", "cannoneer", "dagger-duchess", "party-hut", "party-rocket",
+            "raging-prince", "rocket-silo", "royal-chef", "santa-hog-rider", "terry",
+            "tower-princess", "warmth", "wizard-trio",
+        }
         tdir = Path(templates_dir)
         all_dir = tdir.parent / "card_templates_all"
         if all_dir.exists():
             for path in sorted(all_dir.glob("*.png")):
+                st = path.stem.lower()
+                if st.startswith("super-") or st in non_deck:
+                    continue
                 img = cv2.imread(str(path))
                 if img is not None:
                     self.templates[path.stem] = self._prep_vec(img)
