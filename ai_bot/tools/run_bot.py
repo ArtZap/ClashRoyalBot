@@ -452,9 +452,11 @@ def main() -> None:
                 units, raw_boxes = [], []
                 infer_ms = 0.0
             else:
-                # Динамическое снижение imgsz при нагреве (сохраняет плавную реакцию и охлаждает MX450)
+                # Охлаждение без «слепых» пауз в бою: при нагреве плавно снижаем imgsz, а не тормозим реакцию
                 base_sz = int(args.imgsz)
-                if thermal.zone in ("hot", "critical"):
+                if thermal.zone == "critical":
+                    detector.imgsz = min(base_sz, 512)
+                elif thermal.zone == "hot":
                     detector.imgsz = min(base_sz, 576)
                 elif thermal.zone == "warm":
                     detector.imgsz = min(base_sz, 640)
@@ -761,16 +763,17 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # Охлаждение GPU: в обычном режиме ~2.5 FPS, в ECO — ~2.0 FPS + динамический imgsz по температуре
-            base_sleep = (0.28 if in_battle else 0.90) if is_eco_now else (0.20 if in_battle else 0.50)
+            # В бою без тепловых пауз (чтобы не пропускать пуш) — охлаждаем только через снижение imgsz выше;
+            # доп. пауза ThermalGuard применяется только вне боя (в лобби/меню).
+            base_sleep = (0.15 if in_battle else 0.90) if is_eco_now else (0.10 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone
                 print(
                     f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} "
-                    f"(+{extra:.2f}s, imgsz={detector.imgsz})"
+                    f"(imgsz={detector.imgsz}, без пауз в бою)"
                 )
-            time.sleep(base_sleep + extra)
+            time.sleep(base_sleep + (0.0 if in_battle else extra))
 
     try:
         with TabletBridge(max_size=1000, max_fps=max(1, args.stream_fps), calibration_path=args.calibration) as bridge:
