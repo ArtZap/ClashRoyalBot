@@ -329,7 +329,6 @@ class NeuralPolicy(Policy):
                 if cand.slot is not None:
                     return cand
 
-        # Плюсовой Fireball/Poison: по скоплению врагов на >= 6 эликсира ИЛИ юнит >=4 эликсира рядом с живой башней
         real_enemies = [
             u for u in state.units
             if u.team == "enemy"
@@ -337,6 +336,60 @@ class NeuralPolicy(Policy):
             and canon(u.name) not in NON_UNIT_CLASSES
             and canon(u.name) not in {"dirt", "evolution-symbol", "king-tower-bar"}
         ]
+        # Плюсовой малый спелл (Zap / Arrows / The Log / Snowball) по рою (>=3 мелких юнитов в радиусе 2.5
+        # или >=2 мелких у нашего пуша/башни, а для Zap — ещё и сброс Inferno Tower/Dragon под наш танк)
+        if real_enemies:
+            _swarms = {
+                "skeletons", "skeleton", "skeleton-army", "bats", "bat",
+                "goblins", "goblin", "spear-goblins", "spear-goblin", "goblin-gang",
+                "goblin-barrel", "minions", "minion", "minion-horde",
+                "fire-spirit", "ice-spirit", "electro-spirit", "wall-breakers",
+            }
+            _log_air = {"bats", "bat", "minions", "minion", "minion-horde"}
+            for slot_i, cname in enumerate(hand):
+                lc = canon(cname)
+                if lc not in ("zap", "arrows", "the-log", "giant-snowball"):
+                    continue
+                cost = get_card_cost(lc, default_cost=2)
+                if state.ally_elixir < cost + 0.15:
+                    continue
+                rad2 = 12.25 if lc == "arrows" else 6.25
+                best_n = 0
+                best_pt: tuple[float, float] | None = None
+                for u in real_enemies:
+                    if canon(u.name) not in _swarms:
+                        continue
+                    if lc == "the-log" and canon(u.name) in _log_air:
+                        continue
+                    cluster = [
+                        e for e in real_enemies
+                        if canon(e.name) in _swarms
+                        and not (lc == "the-log" and canon(e.name) in _log_air)
+                        and ((e.x - u.x) ** 2 + (e.y - u.y) ** 2) <= rad2
+                    ]
+                    if len(cluster) >= 3 and len(cluster) > best_n:
+                        best_n = len(cluster)
+                        best_pt = (
+                            sum(e.x for e in cluster) / len(cluster),
+                            sum(e.y for e in cluster) / len(cluster),
+                        )
+                # Для Zap дополнительно: сбрасываем Inferno Tower / Inferno Dragon, если наш танк идёт к ней
+                if best_pt is None and lc == "zap":
+                    ally_tank = any(
+                        u.team == "ally" and canon(u.name) in ("giant", "royal-giant", "golem", "pekka", "lava-hound", "goblin-giant", "mega-knight")
+                        and u.y <= 20.0
+                        for u in state.units
+                    )
+                    if ally_tank:
+                        inf = next((e for e in real_enemies if canon(e.name) in ("inferno-tower", "inferno-dragon")), None)
+                        if inf is not None:
+                            best_pt = (inf.x, inf.y)
+                if best_pt is not None:
+                    cand = sanitize_action(Action(slot=slot_i, tile_x=best_pt[0], tile_y=best_pt[1]), state)
+                    if cand.slot is not None:
+                        return cand
+
+        # Плюсовой Fireball/Poison: по скоплению врагов на >= 6 эликсира ИЛИ юнит >=4 эликсира рядом с живой башней
         if real_enemies:
             for slot_i, cname in enumerate(hand):
                 lc = canon(cname)
