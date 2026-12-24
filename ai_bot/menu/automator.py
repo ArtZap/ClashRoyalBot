@@ -189,8 +189,8 @@ class MenuAutomator:
                 return (0.50, 0.83)
             if _blue_ratio(_crop_norm(frame, 0.54, 0.80, 0.78, 0.86)) > 0.35:
                 return (0.66, 0.83)
-            if _blue_ratio(_crop_norm(frame, 0.38, 0.93, 0.62, 0.99)) > 0.35:
-                return (0.50, 0.96)
+            if _blue_ratio(_crop_norm(frame, 0.38, 0.945, 0.62, 0.996)) > 0.35:
+                return (0.50, 0.975)
             return None
         # Планшет (3:5):
         # Вариант 1: две кнопки после боя ('Играть снова' слева + 'OK' справа)
@@ -274,7 +274,7 @@ class MenuAutomator:
             frame, _ = bridge.get_frame(copy=True)
             if self.is_lobby(frame):
                 return
-            if not self._safe_tap(bridge, 0.50, 0.58, delay=0.55):
+            if not self._safe_tap(bridge, 0.50, 0.32, delay=0.55):
                 return
 
     def collect_free_rewards(self, bridge: TabletBridge) -> None:
@@ -551,7 +551,10 @@ class MenuAutomator:
                 return "gift_open"
             self._gift_handled_for_battle = True
             _tap_norm(bridge, ok_pt[0], ok_pt[1], delay=1.2)
-            self._tap_through_chest(bridge, max_taps=8)
+            # После нижней кнопки OK (Путь славы / Коллекция, y >= 0.94) сундуков нет —
+            # тап по центру сразу после неё снова открывал Путь славы по арене!
+            if ok_pt[1] < 0.94:
+                self._tap_through_chest(bridge, max_taps=8)
             return "clicked_ok"
 
         if self.is_lobby(frame):
@@ -579,7 +582,7 @@ class MenuAutomator:
         if self._unknown_streak <= 4:
             self.status_message = f"Не вижу лобби/OK ({self._unknown_streak}/4) -> тап по центру"
             print(f"[MENU] {self.status_message}")
-            self._safe_tap(bridge, 0.50, 0.58, delay=0.8)
+            self._safe_tap(bridge, 0.50, 0.32, delay=0.8)
             return "tap_dialog"
 
         # Watchdog: застряли > 4 циклов — жмём вкладку Бой (скриншот уже сохранён на 4-м цикле выше)
