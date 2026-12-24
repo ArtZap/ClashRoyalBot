@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from ai_bot.bridge.calibration import TabletCalibration
+from ai_bot.state.card_db import card_cost
 
 
 class HandRecognizer:
@@ -23,9 +24,12 @@ class HandRecognizer:
         self.crop_size = crop_size
         self._norm = normalize or (lambda s: s.lower().strip().replace(" ", "-").replace(".", ""))
         self._norm_names: list[str] = []
+        self._costs: np.ndarray = np.zeros(0, dtype=np.float32)
         self.templates: dict[str, np.ndarray] = {}
+        self._color_templates: dict[str, np.ndarray] = {}
         self._names: list[str] = []
-        self._matrix: np.ndarray | None = None  # (N_cards, D) нормированные векторы
+        self._matrix: np.ndarray | None = None  # (N_cards, D) нормированные grayscale векторы
+        self._color_matrix: np.ndarray | None = None  # (N_cards, 3*D) нормированные BGR векторы
         self.last_evo_ready: list[bool] = [False, False, False, False]
         self.last_is_hero: list[bool] = [False, False, False, False]
         if templates_dir is not None:
@@ -55,8 +59,25 @@ class HandRecognizer:
         norm = float(np.linalg.norm(roi))
         return roi / norm if norm > 1e-6 else roi
 
+    def _prep_color_vec(self, bgr: np.ndarray) -> np.ndarray:
+        resized = cv2.resize(bgr, self.crop_size)
+        h, w = resized.shape[:2]
+        roi = resized[int(h * 0.05) : int(h * 0.74), int(w * 0.08) : int(w * 0.92)].astype(np.float32).reshape(-1)
+        roi -= roi.mean()
+        norm = float(np.linalg.norm(roi))
+        return roi / norm if norm > 1e-6 else roi
+
+    def _slot_saturation(self, bgr: np.ndarray) -> float:
+        h, w = bgr.shape[:2]
+        roi = bgr[int(h * 0.05) : int(h * 0.74), int(w * 0.08) : int(w * 0.92)]
+        if roi.size == 0:
+            return 0.0
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return float(hsv[:, :, 1].mean())
+
     def load_templates(self, templates_dir: str | Path) -> None:
         self.templates.clear()
+        self._color_templates.clear()
         non_deck = {
             "baby-goblins", "cannoneer", "dagger-duchess", "party-hut", "party-rocket",
             "raging-prince", "rocket-silo", "royal-chef", "santa-hog-rider", "terry",
@@ -72,6 +93,7 @@ class HandRecognizer:
                 img = cv2.imread(str(path))
                 if img is not None:
                     self.templates[path.stem] = self._prep_vec(img)
+                    self._color_templates[path.stem] = self._prep_color_vec(img)
         if tdir.exists() and tdir != all_dir:
             for path in sorted(tdir.glob("*.png")):
                 # Не перезаписываем чистые официальные PNG из card_templates_all старыми планшетными кропами;
@@ -81,10 +103,15 @@ class HandRecognizer:
                 img = cv2.imread(str(path))
                 if img is not None:
                     self.templates[path.stem] = self._prep_vec(img)
+                    self._color_templates[path.stem] = self._prep_color_vec(img)
 
         self._names = list(self.templates.keys())
         self._norm_names = [self._norm(self._strip_variant(n)[0]) for n in self._names]
+        self._costs = np.array([float(card_cost(n, default=4)) for n in self._norm_names], dtype=np.float32)
         self._matrix = np.stack([self.templates[n] for n in self._names], axis=0) if self._names else None
+        self._color_matrix = (
+            np.stack([self._color_templates[n] for n in self._names], axis=0) if self._names else None
+        )
 
     def _slot_crop(
         self, frame: np.ndarray, cal: TabletCalibration, slot: int, y_offset: float = 0.0,
@@ -140,17 +167,38 @@ class HandRecognizer:
         cal: TabletCalibration,
         min_score: float = 0.36,
         allowed: Collection[str] | None = None,
+        ally_elixir: float | None = None,
     ) -> list[str]:
         """Распознаёт 4 слота. `allowed` — карты текущей колоды: сужает выбор со ~121 шаблона до 8.
 
-        Если лучший шаблон ВНЕ колоды заметно уверенней лучшего внутри (колоду сменили) — доверяем ему.
+        Для цветных (доступных) карт дополнительно использует цветной BGR NCC, а для серых/цветных слотов
+        при известном `ally_elixir` штрафует невозможные по стоимости карты (например, серый Wizard=5 при 3.8 эл.
+        не может быть Mega Minion=3).
         """
         crops = self.extract_slot_crops(frame, cal)
         if self._matrix is None:
             return [f"slot_{i}" for i in range(len(crops))]
 
         vecs = np.stack([self._prep_vec(c) for c in crops], axis=0)  # (4, D)
-        scores = vecs @ self._matrix.T  # (4, N_cards) — мгновенная косинусная корреляция (NCC)
+        scores = vecs @ self._matrix.T  # (4, N_cards) — grayscale NCC
+        if self._color_matrix is not None:
+            cvecs = np.stack([self._prep_color_vec(c) for c in crops], axis=0)
+            cscores = cvecs @ self._color_matrix.T
+        else:
+            cscores = None
+
+        sats = [self._slot_saturation(c) for c in crops]
+        for row_i, sat in enumerate(sats):
+            if cscores is not None and sat >= 42.0:
+                scores[row_i] = 0.55 * cscores[row_i] + 0.45 * scores[row_i]
+            if ally_elixir is not None and ally_elixir >= 0.5 and self._costs.size == scores.shape[1]:
+                if sat < 28.0:
+                    # Карта явно серая (недоступна по эликсиру) — не может быть картой, на которую уже хватает эликсира!
+                    scores[row_i] = np.where(self._costs <= ally_elixir - 0.05, scores[row_i] - 0.35, scores[row_i])
+                elif sat >= 52.0:
+                    # Карта явно цветная (доступна) — не может быть картой, на которую эликсира явно не хватает!
+                    scores[row_i] = np.where(self._costs >= ally_elixir + 0.55, scores[row_i] - 0.35, scores[row_i])
+
         mask = self._allowed_mask(allowed) if allowed else None
         if mask is not None and not mask.any():
             mask = None
@@ -189,14 +237,15 @@ class HandRecognizer:
             elif sc < min_score_eff:
                 picked = self._lifted_card(frame, cal, row_i, mask)
             elif sc < 0.45 and pool.shape[0] >= 2:
-                # Серые (недоступные по эликсиру) карты дают скор ~0.36..0.45:
+                # Серые (недоступные по эликсиру) карты дают скор ~0.32..0.45:
                 # сравниваем отрыв от лучшего шаблона ДРУГОЙ базовой карты (иначе evo и base гасят друг друга!)
                 best_base = self._norm_names[idx]
                 second_other = max(
                     (float(pool[j]) for j in range(len(pool)) if self._norm_names[j] != best_base),
                     default=-1.0,
                 )
-                if sc - second_other >= 0.04:
+                is_strict_8 = (allowed is not None) and (len(allowed) <= 10)
+                if sc - second_other >= 0.04 or (is_strict_8 and sc >= 0.30):
                     picked = self._names[idx]
                 else:
                     picked = self._lifted_card(frame, cal, row_i, mask)

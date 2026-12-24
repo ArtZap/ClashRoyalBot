@@ -430,7 +430,7 @@ def main() -> None:
             elixir = read_ally_elixir(frame, cal)
             frame_verdict = None
             cur_allowed = live_deck.allowed if args.deck_prior == "on" else None
-            raw_hand = hand_rec.recognize(frame, cal, allowed=cur_allowed)
+            raw_hand = hand_rec.recognize(frame, cal, allowed=cur_allowed, ally_elixir=elixir)
             hand_alive = was_in_battle and (
                 len({c for c in raw_hand if c != "unknown"}) >= 2 or elixir >= 0.4
             )
