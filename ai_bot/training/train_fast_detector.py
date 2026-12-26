@@ -51,7 +51,7 @@ def _patch_katacr_dataset_path(dataset_dir: Path, epoch_samples: int) -> None:
     cfg_path.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
 
 
-def _build_single_data_yaml(dataset_dir: Path, out_yaml: Path) -> Path:
+def _build_single_data_yaml(dataset_dir: Path, out_yaml: Path, val_stride: int = 1) -> Path:
     """Создаёт data.yaml со всеми классами KataCR для единого детектора."""
     import yaml
 
@@ -62,11 +62,20 @@ def _build_single_data_yaml(dataset_dir: Path, out_yaml: Path) -> Path:
         raise FileNotFoundError(f"Не найдена папка валидации {val_dir}")
     data["path"] = str(val_dir.resolve())
     data["train"] = None
-    # Ищем аннотации валидации в репозитории датасета
+    val_file = "yolo_annotation.txt"
     for cand in ("yolo_annotation.txt", "val_annotation.txt", "part2_val.txt"):
         if (val_dir / cand).exists():
-            data["val"] = cand
+            val_file = cand
             break
+    if val_stride > 1 and (val_dir / val_file).exists():
+        lines = [ln for ln in (val_dir / val_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        sub = lines[::val_stride]
+        sub_file = val_dir / f"val_sub_s{val_stride}.txt"
+        sub_file.write_text("\n".join(sub) + "\n", encoding="utf-8")
+        data["val"] = sub_file.name
+        print(f"[VAL] Валидация: {len(sub)}/{len(lines)} реальных кадров (stride={val_stride})")
+    else:
+        data["val"] = val_file
     out_yaml.parent.mkdir(parents=True, exist_ok=True)
     out_yaml.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return out_yaml
@@ -105,6 +114,7 @@ def main() -> None:
     parser.add_argument("--epoch-samples", type=int, default=10000, help="Синтетических кадров за эпоху")
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--val-stride", type=int, default=4, help="Брать каждый N-й кадр валидации (ускоряет val в N раз)")
     parser.add_argument("--resume", type=str, default="", help="Путь к last.pt для продолжения обучения")
     parser.add_argument("--no-pretrained", action="store_true")
     args = parser.parse_args()
@@ -121,6 +131,12 @@ def main() -> None:
     os.environ["PYTHONPATH"] = f"{KATACR_ROOT}:{os.environ.get('PYTHONPATH', '')}"
     os.environ["WANDB_DISABLED"] = "true"
     os.environ["WANDB_MODE"] = "disabled"
+
+    # В NumPy 2.x удалён np.trapz (нужен для ultralytics 8.1.24 compute_ap)
+    import numpy as np
+
+    if not hasattr(np, "trapz") and hasattr(np, "trapezoid"):
+        np.trapz = np.trapezoid
 
     # В PyTorch 2.6+ torch.load по умолчанию weights_only=True, что ломает загрузку чекпоинтов ultralytics 8.1.24
     import torch
@@ -139,7 +155,7 @@ def main() -> None:
 
     ul_settings.update({"wandb": False})
 
-    data_yaml = _build_single_data_yaml(dataset_dir, out_dir / "data_single.yaml")
+    data_yaml = _build_single_data_yaml(dataset_dir, out_dir / "data_single.yaml", val_stride=args.val_stride)
     base_cfg = dict(get_cfg(str(KATACR_ROOT / "katacr" / "yolov8" / "ClashRoyale.yaml")))
     base_cfg.update(
         {
