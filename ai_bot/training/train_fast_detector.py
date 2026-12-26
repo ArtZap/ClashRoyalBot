@@ -75,10 +75,12 @@ def _build_single_data_yaml(dataset_dir: Path, out_yaml: Path) -> Path:
 def _transfer_coco_backbone(cr_model, scale: str) -> int:
     """Переносит предобученные веса COCO backbone+neck из yolov8{scale}.pt (пропуская голову Detect)."""
     import torch
-    from ultralytics import YOLO
+    from ultralytics.utils.downloads import attempt_download_asset
 
     try:
-        base = YOLO(f"yolov8{scale}.pt").model
+        pt_path = attempt_download_asset(f"yolov8{scale}.pt")
+        ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+        base = (ckpt.get("ema") or ckpt["model"]).float()
     except Exception as exc:
         print(f"[WARN] Не удалось загрузить yolov8{scale}.pt ({exc}) — обучаем с нуля.")
         return 0
@@ -117,9 +119,25 @@ def main() -> None:
     if str(KATACR_ROOT) not in sys.path:
         sys.path.insert(0, str(KATACR_ROOT))
     os.environ["PYTHONPATH"] = f"{KATACR_ROOT}:{os.environ.get('PYTHONPATH', '')}"
+    os.environ["WANDB_DISABLED"] = "true"
+    os.environ["WANDB_MODE"] = "disabled"
 
+    # В PyTorch 2.6+ torch.load по умолчанию weights_only=True, что ломает загрузку чекпоинтов ultralytics 8.1.24
+    import torch
+
+    _orig_torch_load = torch.load
+
+    def _compat_torch_load(*l_args, **l_kwargs):
+        l_kwargs.setdefault("weights_only", False)
+        return _orig_torch_load(*l_args, **l_kwargs)
+
+    torch.load = _compat_torch_load
+
+    from ultralytics import settings as ul_settings
     from ultralytics.cfg import get_cfg
     from katacr.yolov8.train import YOLO_CR
+
+    ul_settings.update({"wandb": False})
 
     data_yaml = _build_single_data_yaml(dataset_dir, out_dir / "data_single.yaml")
     base_cfg = dict(get_cfg(str(KATACR_ROOT / "katacr" / "yolov8" / "ClashRoyale.yaml")))
