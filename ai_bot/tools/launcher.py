@@ -52,14 +52,14 @@ _DEFAULT_CKPT = next(
 )
 
 DEFAULTS: dict = {
-    "player_tag": "#9R2YQ88UY",
+    "player_tag": "#22YPUC800V",
     "calibration": str(_DEFAULT_CALIB),
     "usb_vpn": True,
     "policy": "neural",
-    "checkpoint": str(_DEFAULT_CKPT),
-    "temperature": 0.25,
+    "checkpoint": str(MODELS_DIR / "policy_v7_2_best.pt") if (MODELS_DIR / "policy_v7_2_best.pt").exists() else str(_DEFAULT_CKPT),
+    "temperature": 0.35,
     "tile_temp": 0.15,
-    "wait_bias": 0.0,
+    "wait_bias": 0.8,
     "cooldown": 0.75,
     "play_mode": "tap",
     "record": True,
@@ -73,9 +73,9 @@ DEFAULTS: dict = {
     "sync_profile": False,
     "deck_prior": True,
     "verify_plays": True,
-    "stream_fps": 10,
-    "ui_fps": 10,
-    "imgsz": 736,
+    "stream_fps": 15,
+    "ui_fps": 15,
+    "imgsz": 896,
 }
 
 CSS = b"""
