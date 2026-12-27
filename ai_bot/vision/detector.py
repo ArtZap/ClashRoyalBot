@@ -305,18 +305,24 @@ class ArenaDetector:
                 dtype=torch.float32,
                 device=self.device,
             )
-            model.to(self.device)
-            if self.half:
-                model.half()
-            runner: object = model
             if self.device.type == "cuda":
                 eng_cands = sorted(path.parent.glob(f"{path.stem}_{self.imgsz}x*.engine"))
                 if eng_cands:
                     try:
+                        # Держим fallback-модель на CPU, чтобы не дублировать ~350 МБ весов в 2 ГБ VRAM MX450
                         runner = _TRTRunner(eng_cands[0], model)
                         print(f"[TRT] Подключён TensorRT engine: {eng_cands[0].name}")
                     except Exception as exc:  # noqa: BLE001
                         print(f"[TRT] Не удалось загрузить {eng_cands[0].name}, работаю на PyTorch: {exc}")
+                        model.to(self.device)
+                        if self.half:
+                            model.half()
+                else:
+                    model.to(self.device)
+                    if self.half:
+                        model.half()
+            else:
+                model.to(self.device)
             self.models.append((runner, class_ids))
 
         # Глобальные id классов каждой модели: при чередовании свежие классы текущей модели

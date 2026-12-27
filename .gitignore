@@ -26,3 +26,7 @@ ai_bot/configs/*_preview.png
 ai_bot/configs/current_screen.png
 ai_bot/configs/sample_*.png
 *.log
+
+# TensorRT / ONNX caches
+*.engine
+*.onnx

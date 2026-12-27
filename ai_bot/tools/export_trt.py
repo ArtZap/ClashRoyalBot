@@ -73,7 +73,12 @@ def build_trt_engine(
 
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    flag = (
+        1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+        if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH")
+        else 0
+    )
+    network = builder.create_network(flag)
     parser = trt.OnnxParser(network, logger)
     if not parser.parse(onnx_path.read_bytes()):
         errs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
@@ -124,7 +129,8 @@ def build_trt_engine(
 
 
 def load_calib_tensors(calib_dir: Path, cal: TabletCalibration, imgsz: int, max_n: int = 120) -> tuple[list[np.ndarray], int, int]:
-    folders = sorted({p.parent for p in calib_dir.rglob("*.png")})
+    # Берём от самых свежих папок (POCO 648x1440) к старым
+    folders = sorted({p.parent for p in calib_dir.rglob("*.png")}, reverse=True)
     step = max(1, len(folders) // max(1, max_n))
     tensors: list[np.ndarray] = []
     th = tw = 0
