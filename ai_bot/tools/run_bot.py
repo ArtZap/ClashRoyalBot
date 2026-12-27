@@ -523,7 +523,12 @@ def main() -> None:
                     own_cycle.set_deck(None)
                 elif updated_deck is not None:
                     own_cycle.set_deck(updated_deck)
-            next_card = own_cycle.update(hand) if in_battle else None
+            if in_battle:
+                deduced_next = own_cycle.update(hand)
+                vis_next = hand_rec.recognize_next_card(frame, cal, allowed=cur_allowed, exclude=hand)
+                next_card = vis_next or deduced_next
+            else:
+                next_card = None
 
             # Читаем HP башен ДО фильтра фантомов и velocity-призраков, пока units и raw_boxes строго 1-к-1!
             towers = tower_est.update(frame, units, raw_boxes, now=time.perf_counter()) if in_battle else TowerState()
@@ -791,10 +796,10 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # В бою без тепловых пауз: на быстром YOLOv8s (~31мс) идём на ~8-10 FPS (0.08с в ECO / 0.05с в обычном),
-            # на тяжёлом 2xYOLOv8l — 0.24с в ECO / 0.14с в обычном.
+            # В бою без длинных тепловых пауз: при чередовании 2xYOLOv8l (~75-80мс) держим ~3.8-4.2 FPS в ECO
+            # с мягкой добавкой при hot/critical, чтобы MX450 не сидела постоянно на 90C
             if fast_cv:
-                base_sleep = (0.08 if in_battle else 0.70) if is_eco_now else (0.05 if in_battle else 0.40)
+                base_sleep = (0.15 if in_battle else 0.70) if is_eco_now else (0.06 if in_battle else 0.40)
             else:
                 base_sleep = (0.24 if in_battle else 0.90) if is_eco_now else (0.14 if in_battle else 0.50)
             extra = thermal.extra_sleep()
@@ -802,9 +807,10 @@ def main() -> None:
                 last_thermal_zone[0] = thermal.zone
                 print(
                     f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} "
-                    f"(imgsz={detector.imgsz}, без пауз в бою)"
+                    f"(imgsz={detector.imgsz}, мягкое охлаждение в бою)"
                 )
-            time.sleep(base_sleep + (0.0 if in_battle else extra))
+            battle_thermal_add = (0.08 if thermal.zone == "critical" else (0.04 if thermal.zone == "hot" else 0.0)) if is_eco_now else 0.0
+            time.sleep(base_sleep + (battle_thermal_add if in_battle else extra))
 
     # На вытянутых телефонах 9:20 (POCO 1080x2400) max_size=1000 режет ширину арены до 421 px;
     # 1440 даёт 648x1440 (ширина арены ~606 px) — чёткая картинка без апскейла мыла при ленивой BGR-конвертации

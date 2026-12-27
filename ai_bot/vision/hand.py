@@ -296,3 +296,49 @@ class HandRecognizer:
         self.last_evo_ready = evo_flags
         self.last_is_hero = hero_flags
         return result
+
+    def recognize_next_card(
+        self,
+        frame: np.ndarray,
+        cal: TabletCalibration,
+        allowed: Collection[str] | None = None,
+        exclude: Collection[str] | None = None,
+        min_score: float = 0.38,
+    ) -> str | None:
+        """Читает иконку следующей карты («След.» слева внизу) тем же векторизованным NCC (<0.2 мс)."""
+        if self._matrix is None:
+            return None
+        h, w = frame.shape[:2]
+        if (h / max(1, w)) > 1.85:
+            # Вытянутый телефон 9:20 (POCO F4 GT)
+            x1, y1, x2, y2 = int(w * 0.055), int(h * 0.946), int(w * 0.132), int(h * 0.992)
+        else:
+            # Планшет 3:5
+            x1, y1, x2, y2 = int(w * 0.085), int(h * 0.918), int(w * 0.165), int(h * 0.985)
+        crop = frame[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+        if crop.size == 0 or crop.shape[0] < 12 or crop.shape[1] < 12:
+            return None
+        crop_r = cv2.resize(crop, self.crop_size)
+        gray_std = float(cv2.cvtColor(crop_r, cv2.COLOR_BGR2GRAY).std())
+        if gray_std < 18.0:
+            return None
+
+        v_g = self._prep_vec(crop_r)
+        v_c = self._prep_color_vec(crop_r)
+        scores = 0.55 * (v_c @ self._color_matrix.T) + 0.45 * (v_g @ self._matrix.T)
+
+        mask = np.ones(len(self._names), dtype=bool)
+        if allowed is not None:
+            mask &= self._allowed_mask(allowed)
+        if exclude:
+            excl = {self._norm(c) for c in exclude if c and c != "unknown"}
+            if excl:
+                mask &= np.array([n not in excl for n in self._norm_names], dtype=bool)
+        if not np.any(mask):
+            return None
+
+        masked = np.where(mask, scores, -1.0)
+        idx = int(masked.argmax())
+        if float(masked[idx]) < min_score:
+            return None
+        return self._norm_names[idx]
