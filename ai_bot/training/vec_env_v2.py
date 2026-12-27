@@ -580,6 +580,9 @@ def _worker_loop(
                 continue
         obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
         prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
+        prev_phi = 0.20 * (prev_ally_c - prev_enemy_c) + 0.15 * (prev_ally_hp - prev_enemy_hp) + 0.015 * (
+            can_blue.ally_elixir - can_blue.opponent.elixir
+        )
         obs_red = None
         if cur_opp_kind == "selfplay":
             obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
@@ -635,7 +638,7 @@ def _worker_loop(
                     red_sim = _compute_non_selfplay_red()
 
                 def _step_once(b_act: int, r_act: int) -> tuple[Any, Any, float, bool, dict[str, Any]]:
-                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c
+                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi
                     record_sim_step_history(eng.state(), b_act, r_act, id_to_name, hist_trackers)
                     last_raw_obs, _, terms, truncs, infos = par.step({"blue": b_act, "red": r_act})
                     done_f = bool(terms["blue"] or truncs["blue"])
@@ -645,7 +648,14 @@ def _worker_loop(
                     dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                     dc_ally = max(0, ally_c - prev_ally_c)
                     dc_enemy = max(0, enemy_c - prev_enemy_c)
-                    if reward_mode == "win":
+                    cur_phi = 0.20 * (ally_c - enemy_c) + 0.15 * (ally_hp - enemy_hp) + 0.015 * (
+                        cb.ally_elixir - cb.opponent.elixir
+                    )
+                    if reward_mode == "potential":
+                        # Potential-Based Reward Shaping (RoyaleLearn): gamma * Phi(s') - Phi(s) не искажает оптимум
+                        rew_f = (0.0 if done_f else 0.995 * cur_phi) - prev_phi
+                        win_bonus, leak_pen = 1.5, 0.001
+                    elif reward_mode == "win":
                         rew_f = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                         win_bonus, leak_pen = 1.0, 0.001
                     else:
@@ -653,7 +663,9 @@ def _worker_loop(
                         win_bonus, leak_pen = 1.5, 0.002
                     if cb.ally_elixir >= 9.95:
                         rew_f -= leak_pen
-                    prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = ally_hp, enemy_hp, ally_c, enemy_c
+                    prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi = (
+                        ally_hp, enemy_hp, ally_c, enemy_c, cur_phi,
+                    )
                     e_info: dict[str, Any] = {}
                     if done_f:
                         outcome = int(infos["blue"].get("outcome", 0))

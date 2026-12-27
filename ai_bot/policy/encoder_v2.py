@@ -24,7 +24,7 @@ GLOBAL_DIM_V2 = 26  # 16 базовых + king_active + 3 * (available, cost, co
 PRIV_STATE_DIM = 16  # Привилегированное состояние для Asymmetric Critic (только в обучении)
 CARD_FEAT_DIM = 24
 HAND_SLOTS_V2 = 5  # 4 карты в руке + 1 next_card
-HAND_FEAT_DIM_V2 = CARD_FEAT_DIM + 4  # статы карты + affordable + deficit + is_evo_ready + is_hero
+HAND_FEAT_DIM_V2 = CARD_FEAT_DIM + 5  # статы карты + affordable + deficit + is_evo_ready + is_hero + spell_lethal_to_tower
 MAX_ENTITIES = 40  # 6 башен + до 34 юнитов
 ENTITY_META_DIM = 12  # x, y, vx, vy, hp_ratio, is_ally, is_tower, is_king_or_ghost, is_evolved, is_hero, is_ability_active, level_norm
 ENTITY_FEAT_DIM = ENTITY_META_DIM + CARD_FEAT_DIM  # 36
@@ -295,6 +295,12 @@ def encode_state_v2(
     hand_cards = [state.hand[i] if i < len(state.hand) else "unknown" for i in range(4)]
     hand_cards.append(state.next_card or "unknown")
 
+    # Минимальное живое HP вражеской башни для признака spell_lethal_to_tower (v8)
+    alive_enemy_hps = [hp for hp in (t.enemy_left, t.enemy_right) if hp > 0.0]
+    if t.enemy_king > 0.0 and (t.enemy_left <= 0.0 or t.enemy_right <= 0.0 or t.enemy_king < 0.999):
+        alive_enemy_hps.append(t.enemy_king)
+    min_enemy_tower_hp = min(alive_enemy_hps) if alive_enemy_hps else 1.0
+
     for i, cname in enumerate(hand_cards):
         slug = canon(cname)
         if not slug or slug == "unknown":
@@ -304,11 +310,20 @@ def encode_state_v2(
         affordable = 1.0 if state.ally_elixir + 0.1 >= cost else 0.0
         deficit = float(np.clip((cost - state.ally_elixir) / 10.0, -1.0, 1.0))
 
+        # Отношение урона заклинания по башне (CardDB base_dmg * tower_pct% / 1000 ≈ доля HP башни на 11 ур.)
+        # к min живому HP башни врага: >= 1.0 означает гарантированное добивание башни этим спеллом.
+        info = db.get(slug)
+        spell_lethal = 0.0
+        if info is not None and info.kind == "spell" and info.spell_damage > 0.0 and info.tower_pct > 0.0:
+            tower_dmg_ratio = (float(info.spell_damage) * (float(info.tower_pct) / 100.0)) / 1000.0
+            spell_lethal = float(np.clip(tower_dmg_ratio / max(0.02, float(min_enemy_tower_hp)), 0.0, 2.0))
+
         hand[i, :CARD_FEAT_DIM] = cfeat
         hand[i, CARD_FEAT_DIM] = affordable
         hand[i, CARD_FEAT_DIM + 1] = deficit
         hand[i, CARD_FEAT_DIM + 2] = 1.0 if (i < len(state.hand_evo_ready) and state.hand_evo_ready[i]) else 0.0
         hand[i, CARD_FEAT_DIM + 3] = 1.0 if (i < len(state.hand_is_hero) and state.hand_is_hero[i]) else 0.0
+        hand[i, CARD_FEAT_DIM + 4] = spell_lethal
         hand_card_ids[i] = card_vocab_id(slug)
 
         if i < 4 and state.ally_elixir >= cost + 0.15:

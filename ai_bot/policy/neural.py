@@ -30,6 +30,7 @@ class NeuralPolicy(Policy):
         tile_temperature: float | None = 0.30,
         tank_guard_elixir: float = 0.0,
         wait_bias: float = 0.0,
+        pure_neural: bool = False,
     ) -> None:
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self.deterministic = deterministic
@@ -39,6 +40,7 @@ class NeuralPolicy(Policy):
         self.tile_temperature = tile_temperature
         self.tank_guard_elixir = tank_guard_elixir  # 0 = выкл.; иначе не ставить «голый» Giant ниже этого эликсира
         self.wait_bias = float(wait_bias)  # калибровка логита WAIT для низкой температуры (>0 терпеливее, <0 активнее)
+        self.pure_neural = bool(pure_neural)  # True = ноль внешних override/костылей (только маска легальности)
 
         ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
         self.arch = str(ckpt.get("arch", "v1"))
@@ -422,18 +424,18 @@ class NeuralPolicy(Policy):
 
     @torch.inference_mode()
     def _select_action_v2(self, state: CanonicalState) -> Action:
-        # Для v7+ (use_history=True, 91%+ holdout) не вмешиваемся старыми костылями v3.1 —
-        # оставляем только гарантированное добивание башни и плюсовой Fireball/Poison.
-        if getattr(self.model, "use_history", False):
-            override = self._v7_lethal_spell_override(state)
-        else:
-            override = self._v2_tactical_override(state)
-        if override is not None:
-            self.last_value = 0.85
-            self.last_confidence = 1.0
-            self.last_raw_action = override
-            self.last_sanitized_changed = False
-            return override
+        # В режиме pure_neural (v8) отключаем все внешние override — 100% решений принимает сама нейросеть.
+        if not self.pure_neural:
+            if getattr(self.model, "use_history", False):
+                override = self._v7_lethal_spell_override(state)
+            else:
+                override = self._v2_tactical_override(state)
+            if override is not None:
+                self.last_value = 0.85
+                self.last_confidence = 1.0
+                self.last_raw_action = override
+                self.last_sanitized_changed = False
+                return override
 
         obs_np = encode_state_v2(state)
         if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():

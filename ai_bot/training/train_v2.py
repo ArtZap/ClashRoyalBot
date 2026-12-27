@@ -1113,12 +1113,13 @@ def run_ppo(
                     played_mask = (c_b >= 1) & (c_b <= 4)
                     approx_kl_play = akl_vec[played_mask].mean() if played_mask.any() else approx_kl
 
+                    clip_hi = max(args.clip_eps, args.clip_eps_high) if args.clip_eps_high > 0.0 else args.clip_eps
                     surr1 = ratio * adv_b.float()
-                    surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_b.float()
+                    surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + clip_hi) * adv_b.float()
                     policy_loss = -torch.min(surr1, surr2).mean()
                     if upgo_coef > 1e-6:
                         upgo_b = torch.from_numpy(upgo_adv[idx]).to(device, non_blocking=True)
-                        upgo_loss = -(torch.clamp(ratio, max=1.0 + args.clip_eps) * upgo_b.float()).mean()
+                        upgo_loss = -(torch.clamp(ratio, max=1.0 + clip_hi) * upgo_b.float()).mean()
                         policy_loss = (1.0 - upgo_coef) * policy_loss + upgo_coef * upgo_loss
                     value_loss = F.smooth_l1_loss(val, ret_b.float())
 
@@ -1133,7 +1134,11 @@ def run_ppo(
                     else:
                         kl = kl_c = kl_p = torch.zeros((), device=device, dtype=torch.float32)
 
-                    loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean()
+                    card_ent_bonus = torch.zeros((), device=device, dtype=torch.float32)
+                    if args.card_ent_coef > 1e-6:
+                        card_ent_bonus = args.card_ent_coef * torch.distributions.Categorical(logits=c_logits.float()).entropy().mean()
+
+                    loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean() - card_ent_bonus
 
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
@@ -1269,7 +1274,9 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=0.999)
     ap.add_argument("--gae-lambda", type=float, default=0.97)
     ap.add_argument("--clip-eps", type=float, default=0.12)
+    ap.add_argument("--clip-eps-high", type=float, default=0.0, help="Асимметричный верхний PPO-Clip (DAPO Clip-Higher, напр. 0.28; 0 = симметричный)")
     ap.add_argument("--ent-coef", type=float, default=0.005)
+    ap.add_argument("--card-ent-coef", type=float, default=0.0, help="Отдельный бонус энтропии головы выбора карты (чтобы не вымирали спеллы/танки)")
     ap.add_argument("--pos-ent-weight", type=float, default=0.05, help="Вес энтропии позиции относительно энтропии карты")
     ap.add_argument("--pos-temp", type=float, default=0.6, help="On-policy температура для pos_head при сборе и обновлении PPO (меньше промахов на 576 тайлах)")
     ap.add_argument("--target-kl", type=float, default=0.015, help="Early stopping по approx_kl внутри ppo_epochs (0 = выкл)")
@@ -1292,7 +1299,7 @@ def main() -> None:
     ap.add_argument("--twink-prob", type=float, default=0.05)
     ap.add_argument("--enable-forms", action="store_true", help="Включить Evo (45), Heroes (18) и 3 кнопки способностей (ability_buttons)")
     ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
-    ap.add_argument("--reward-mode", choices=["balanced", "win"], default="balanced", help="balanced (0.25 shaping + 1.5 win) или win (0.05 shaping + 1.0 win)")
+    ap.add_argument("--reward-mode", choices=["balanced", "win", "potential"], default="balanced", help="balanced, win или potential (Potential-Based Reward Shaping из RoyaleLearn)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
     ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
     ap.add_argument("--league-seed-checkpoint", type=str, default=None, help="Один или несколько чекпоинтов через запятую (ckpt1.pt,ckpt2.pt), добавляемых в PFSP-лигу со старта")

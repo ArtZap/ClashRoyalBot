@@ -637,6 +637,7 @@ def main() -> None:
     ap.add_argument("--use-history", action="store_true", help="Включить v7 токены истории последних 8 ходов (recent_plays)")
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--wait-keep", type=float, default=0.22)
+    ap.add_argument("--calibrate-wait", action="store_true", help="Откалибровать WAIT bias после BC (+0.5*(-ln(wait_keep)))")
     ap.add_argument("--min-match-rate", type=float, default=0.55)
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch-size", type=int, default=512)
@@ -703,6 +704,17 @@ def main() -> None:
         use_amp=args.amp,
         seed=args.seed,
     )
+    # Калибровка априора WAIT после субсэмплинга (--wait-keep < 1.0), чтобы нейросеть сама копила эликсир
+    if args.calibrate_wait and 0.0 < args.wait_keep < 1.0:
+        import math
+        delta = 0.5 * (-math.log(args.wait_keep))
+        out_pt = args.out_dir / "policy_v2_human_bc.pt"
+        ck = torch.load(str(out_pt), map_location=device, weights_only=False)
+        model.load_state_dict(ck["model_state_dict"])
+        model.calibrate_wait_bias(delta)
+        ck["model_state_dict"] = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        torch.save(ck, str(out_pt))
+        print(f"[HUMAN BC] Откалиброван WAIT bias (+{delta:.3f} для wait_keep={args.wait_keep}) -> {out_pt}")
 
 
 if __name__ == "__main__":

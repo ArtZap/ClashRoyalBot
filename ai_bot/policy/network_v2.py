@@ -493,6 +493,11 @@ class UniversalClashNet(nn.Module):
         with torch.no_grad():
             self.ability_head[-1].bias.fill_(float(bias))
 
+    def calibrate_wait_bias(self, delta: float) -> None:
+        """Компенсирует сдвиг априора WAIT после Human BC с субсэмплингом wait_keep < 1.0."""
+        with torch.no_grad():
+            self.wait_head[-1].bias.add_(float(delta))
+
     def load_state_dict(self, state_dict, strict: bool = True, **kwargs):
         """Бесшовный апгрейд весов v2/v3 -> v3.1 (Evo/Heroes/Abilities/Levels + OppDeckMemory)."""
         sd = dict(state_dict)
