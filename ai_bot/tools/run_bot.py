@@ -173,15 +173,10 @@ def main() -> None:
     if args.weights:
         weight_paths = args.weights
     else:
-        fast_det = ROOT / "ai_bot" / "models" / "detector_v8s_896.pt"
-        if fast_det.exists():
-            weight_paths = [str(fast_det)]
-            print(f"[VISION] Автовыбор быстрого единого детектора: {fast_det.name}")
-        else:
-            weight_paths = [
-                str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
-                str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
-            ]
+        weight_paths = [
+            str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
+            str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
+        ]
     detector = ArenaDetector(weight_paths, conf=args.conf, imgsz=args.imgsz)
     fast_cv = len(detector.models) == 1
     def _slug(name: str) -> str:
