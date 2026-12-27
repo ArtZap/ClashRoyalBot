@@ -32,10 +32,14 @@ def digit_masks(frame: np.ndarray) -> list[np.ndarray]:
     crop = cv2.resize(_crop(frame, dbox), (168, 66), interpolation=cv2.INTER_CUBIC).astype(np.int16)
     b, g, r = crop[..., 0], crop[..., 1], crop[..., 2]
     white = (b > 190) & (g > 190) & (r > 190)
-    red = (r > 190) & (g < 80) & (b < 80)       # последние секунды
+    red = (r > 185) & (g < 110) & (b < 110)       # последние секунды (включая оранжево-красную пульсацию)
     for mask in (white, red):
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
-        found = [i for i in range(1, n) if 32 <= stats[i, 3] <= 50 and 8 <= stats[i, 2] <= 44]
+        found = [i for i in range(1, n) if 28 <= stats[i, 3] <= 56 and 8 <= stats[i, 2] <= 44]
+        if len(found) > 3:
+            # Отбрасываем лишний шум (двоеточие/блики), оставляя 3 компоненты, ближайшие к медианной высоте
+            med_h = float(np.median([stats[i, 3] for i in found]))
+            found = sorted(found, key=lambda i: abs(stats[i, 3] - med_h))[:3]
         if len(found) == 3:
             out = []
             for i in sorted(found, key=lambda i: stats[i, 0]):
@@ -70,7 +74,7 @@ def read_timer(frame: np.ndarray, templates: dict[int, np.ndarray]) -> tuple[int
     bbox = BACK_BOX_PHONE if _is_tall(frame) else BACK_BOX
     back = _crop(frame, bbox).astype(np.int16)
     overtime = float(((back[..., 2] - back[..., 1] > 60) & (back[..., 2] > 150)).mean()) > 0.5
-    return (left, overtime) if left <= (120 if overtime else 180) else None
+    return (left, overtime) if left <= 180 else None
 
 
 def elixir_rate_for(elapsed: float) -> int:

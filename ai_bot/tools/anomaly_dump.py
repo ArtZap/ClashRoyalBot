@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -44,7 +46,26 @@ class AnomalyDumper:
         self._prev_elixir: tuple[float, float] | None = None
         self._prev_towers: dict[str, float] | None = None
         self.dumps = 0
+        self._async_io = writer is None
         self._writer = writer or self._default_writer
+        self._io_q: queue.Queue | None = None
+        if self._async_io:
+            self._io_q = queue.Queue(maxsize=4)
+            threading.Thread(target=self._io_worker, daemon=True).start()
+
+    def _io_worker(self) -> None:
+        assert self._io_q is not None
+        while True:
+            folder, frames, meta = self._io_q.get()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                for n, (_, fr) in enumerate(frames):
+                    self._writer(folder / f"f{n}.png", fr)
+                (folder / "meta.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8"
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     @staticmethod
     def _default_writer(path: Path, frame: np.ndarray) -> None:
@@ -123,10 +144,17 @@ class AnomalyDumper:
             return False
         self._last_dump[kind] = ts
         folder = self.out_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{int(ts * 1000) % 100000:05d}_{reason}"
-        folder.mkdir(parents=True, exist_ok=True)
-        for n, (fts, fr) in enumerate(self._buf):
-            self._writer(folder / f"f{n}.png", fr)
-        meta = {"reason": reason, "ts": ts, "frames": [round(t, 3) for t, _ in self._buf], **(extra or {})}
-        (folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        snapshot = list(self._buf)
+        meta = {"reason": reason, "ts": ts, "frames": [round(t, 3) for t, _ in snapshot], **(extra or {})}
+        if self._io_q is not None:
+            try:
+                self._io_q.put_nowait((folder, snapshot, meta))
+            except queue.Full:
+                return False
+        else:
+            folder.mkdir(parents=True, exist_ok=True)
+            for n, (_, fr) in enumerate(snapshot):
+                self._writer(folder / f"f{n}.png", fr)
+            (folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         self.dumps += 1
         return True

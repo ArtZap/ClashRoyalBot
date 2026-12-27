@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ai_bot.state.card_db import canon
+from ai_bot.state.card_db import canon, is_arena_tower
 from ai_bot.state.schema import UnitEntity
 
 
@@ -60,16 +60,27 @@ class UnitVelocityTracker:
             dt = timestamp - self._prev_ts
             used: set[int] = set()
             unmatched: list[int] = []
+            # Индекс прошлых юнитов по track_id ByteTrack (0 ID-switch в плотной толпе)
+            prev_by_tid: dict[int, int] = {}
+            for i, pu in enumerate(self._prev_units):
+                if pu.track_id is not None and not pu.is_ghost:
+                    prev_by_tid[pu.track_id] = i
+
             for idx_u, u in enumerate(units):
                 best_i = -1
-                best_d = self.max_match_dist
-                for i, pu in enumerate(self._prev_units):
-                    if i in used or pu.team != u.team or canon(pu.name) != canon(u.name):
-                        continue
-                    d = ((u.x - pu.x) ** 2 + (u.y - pu.y) ** 2) ** 0.5
-                    if d < best_d:
-                        best_d = d
-                        best_i = i
+                if u.track_id is not None and u.track_id in prev_by_tid:
+                    cand_i = prev_by_tid[u.track_id]
+                    if cand_i not in used and self._prev_units[cand_i].team == u.team:
+                        best_i = cand_i
+                if best_i < 0:
+                    best_d = self.max_match_dist
+                    for i, pu in enumerate(self._prev_units):
+                        if i in used or pu.team != u.team or canon(pu.name) != canon(u.name):
+                            continue
+                        d = ((u.x - pu.x) ** 2 + (u.y - pu.y) ** 2) ** 0.5
+                        if d < best_d:
+                            best_d = d
+                            best_i = i
                 if best_i >= 0:
                     used.add(best_i)
                     pu = self._prev_units[best_i]
@@ -84,7 +95,7 @@ class UnitVelocityTracker:
             # Защита от 1-кадрового моргания команды в YOLO: если рядом (<= 1.2) был стабильный юнит (>= 4 кадров)
             for idx_u in unmatched:
                 u = units[idx_u]
-                if "tower" in u.name.lower():
+                if is_arena_tower(u.name):
                     continue
                 best_i = -1
                 best_d = 1.2
@@ -105,9 +116,10 @@ class UnitVelocityTracker:
                     u.vx = round(self.alpha * raw_vx + (1.0 - self.alpha) * pu.vx, 2)
                     u.vy = round(self.alpha * raw_vy + (1.0 - self.alpha) * pu.vy, 2)
 
+            eff_ttl = max(self.hold_ttl_sec, min(1.1, 1.5 * dt))
             for i, pu in enumerate(self._prev_units):
-                if i not in used and not pu.is_ghost and self._prev_streaks[i] >= 2 and "tower" not in pu.name.lower():
-                    self._held.append((timestamp + self.hold_ttl_sec, pu, self._prev_streaks[i]))
+                if i not in used and not pu.is_ghost and self._prev_streaks[i] >= 2 and not is_arena_tower(pu.name):
+                    self._held.append((timestamp + eff_ttl, pu, self._prev_streaks[i]))
 
         self._prev_ts = timestamp
         self._prev_units = list(units)

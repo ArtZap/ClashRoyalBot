@@ -50,6 +50,15 @@ NON_UNIT_CLASSES: set[str] = {
     "emote",
     "text",
     "padding_belong",
+    "dirt",
+    "axe",
+    "bomb",
+    "goblin-ball",
+    "evolution-symbol",
+    "ice-spirit-evolution-symbol",
+    "skeleton-king-skill",
+    "skeleton-king-bar",
+    "tesla-evolution-shock",
 }
 
 
@@ -178,7 +187,11 @@ def sanitize_action(action: Action, state: CanonicalState) -> Action:
                 or (tx >= 9.0 and state.towers.enemy_right <= 0.0)
             )
             min_y = 11.5 if pocket_open else 17.5
-            ty = max(min_y, min(29.5, ty))
+            ty = max(min_y, min(31.5, ty))
+            # Не загоняем тап в запрещённый хитбокс собственной Башни Короля (x=7..11, y=27.5..30.5):
+            # клетка (9.5, 31.5) за Королём легальна, а центр башни (9.5, 29.5) ломает спавн
+            if 7.0 <= tx <= 11.0 and 27.5 <= ty <= 30.5:
+                ty = 31.2 if ty >= 29.0 else 27.0
             is_wincon = info.has("win_con")
             is_ranged_squishy = info.has("ranged") and info.hp_unit < 450
 

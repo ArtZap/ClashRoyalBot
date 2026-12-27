@@ -12,7 +12,7 @@ import torch
 import torchvision
 
 from ai_bot.bridge.calibration import TabletCalibration
-from ai_bot.state.card_db import canon
+from ai_bot.state.card_db import canon, is_arena_tower
 from ai_bot.state.schema import UnitEntity
 
 KATACR_ROOT = Path(__file__).resolve().parents[2] / "external" / "KataCR"
@@ -42,8 +42,23 @@ _UI_DROP_BEFORE_NMS: set[str] = {
     "padding_0",
     "padding_1",
     "padding_2",
+    # Снаряды, следы и эффекты: энкодер принимал их за наземных юнитов за 4 эликсира
+    "dirt",
+    "axe",
+    "bomb",
+    "goblin-ball",
+    "evolution-symbol",
+    "ice-spirit-evolution-symbol",
+    "skeleton-king-skill",
+    "skeleton-king-bar",
+    "tesla-evolution-shock",
 }
+DROP_NON_COMBAT_CLASSES |= _UI_DROP_BEFORE_NMS
 _BAR_CLASSES: set[str] = {"bar", "bar-level", "tower-bar", "king-tower-bar", "dagger-duchess-tower-bar"}
+# Сколько секунд после тапа ищем рождение своего юнита и в каком радиусе (тайлы) от точки постановки
+ALLY_SPAWN_WINDOW_SEC = (0.2, 1.8)
+ALLY_SPAWN_RADIUS = 2.6
+ALLY_LOCK_VOTE = 6
 
 
 def _ensure_katacr_on_path() -> None:
@@ -96,15 +111,17 @@ def _verify_team_by_hp_badge(
     - для юнитов по строгому малиново-красному / ярко-синему бейджу HP (не путается с песком Арены 2).
     """
     lname = name.lower()
-    if "tower" in lname:
+    if is_arena_tower(lname):
         return "enemy" if ty < 16.0 else "ally"
 
     h, w = frame.shape[:2]
-    rx1 = max(0, x1 - 4)
-    rx2 = min(w, x2 + 4)
+    # Отступы подобраны под кадр высотой 1000 px — масштабируем под фактический размер стрима
+    k = h / 1000.0
+    rx1 = max(0, x1 - int(round(4 * k)))
+    rx2 = min(w, x2 + int(round(4 * k)))
     # Смотрим строго НАД телом юнита (область полоски HP), не залезая в красную/синюю броню или волосы самого юнита
-    ry1 = max(0, y1 - 22)
-    ry2 = min(h, y1 + 3)
+    ry1 = max(0, y1 - int(round(22 * k)))
+    ry2 = min(h, y1 + int(round(3 * k)))
     roi = frame[ry1:ry2, rx1:rx2]
     if roi.size == 0:
         return model_team
@@ -122,9 +139,10 @@ def _verify_team_by_hp_badge(
     evo_px = int((valid & (h_ch >= 132) & (h_ch <= 155)).sum())
     red_px = max(0, red_px - evo_px // 2)
 
-    if red_px >= 10 and red_px > blue_px * 1.8:
+    min_px = max(4, int(round(10 * k * k)))
+    if red_px >= min_px and red_px > blue_px * 1.8:
         return "enemy"
-    if blue_px >= 10 and blue_px > red_px * 1.8:
+    if blue_px >= min_px and blue_px > red_px * 1.8:
         return "ally"
     return model_team
 
@@ -203,6 +221,7 @@ class ArenaDetector:
         half: bool = False,
         use_bytetrack: bool = True,
         low_conf: float = 0.12,
+        alternate: bool = False,
     ) -> None:
         _ensure_katacr_on_path()
         from katacr.constants.label_list import idx2unit, unit2idx
@@ -220,6 +239,18 @@ class ArenaDetector:
         self.use_bytetrack = bool(use_bytetrack)
         self._tracker = None
         self._track_team_votes: dict[int, int] = {}  # track_id -> баланс голосов (>0 enemy, <0 ally)
+        self._track_class_votes: dict[int, dict[str, float]] = {}  # track_id -> {canon_name: score}
+        self._ally_locked: set[int] = set()  # треки, рождённые в точке нашего розыгрыша
+        self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
+        # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
+        self.alternate = bool(alternate)
+        self._turn = 0
+        self._cached_preds: dict[int, tuple[torch.Tensor, tuple]] = {}
+        from ai_bot.state.card_db import load_db
+
+        self._flying_names: frozenset[str] = frozenset(
+            slug for slug, info in load_db().items() if info.flying
+        )
         if self.use_bytetrack:
             self.reset_tracker()
 
@@ -232,6 +263,8 @@ class ArenaDetector:
             ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
             model = (ckpt.get("ema") or ckpt["model"]).float().eval()
             model.fuse(verbose=False)
+            if hasattr(model, "model") and len(model.model) > 0 and hasattr(model.model[-1], "export"):
+                model.model[-1].export = True
             names = dict(model.names)
             # Неизвестные/padding классы помечаем -1 (выбрасываются ДО NMS, не превращаясь в battle-healer/furnace/zappy)
             mapped_ids = []
@@ -251,14 +284,41 @@ class ArenaDetector:
                 model.half()
             self.models.append((model, class_ids))
 
+        # Глобальные id классов каждой модели: при чередовании свежие классы текущей модели
+        # вытесняют одноимённые из кэша соседней, а эксклюзивные классы соседней берутся из её прошлого кадра
+        self._model_ids_t = [
+            torch.unique(ids[ids >= 0]).long() for _, ids in self.models
+        ]
+        if len(self.models) < 2:
+            self.alternate = False
+
         self._bar_global_ids = {
             cid for cid, nm in self.idx2unit.items() if str(nm).lower() in _BAR_CLASSES
         }
         self._bar_ids_t = torch.tensor(sorted(self._bar_global_ids), dtype=torch.long, device=self.device)
 
+    def register_ally_spawn(
+        self,
+        tile_x: float,
+        tile_y: float,
+        now: float,
+        deploy_sec: float = 1.4,
+    ) -> None:
+        """Запоминает точку и временное окно нашего розыгрыша, чтобы закрепить рождённый там трек как ally."""
+        t_from = now + ALLY_SPAWN_WINDOW_SEC[0]
+        t_until = now + max(ALLY_SPAWN_WINDOW_SEC[1], float(deploy_sec) + 0.9)
+        self._ally_spawns.append((float(tile_x), float(tile_y), t_from, t_until))
+        if len(self._ally_spawns) > 16:
+            self._ally_spawns = self._ally_spawns[-16:]
+
     def reset_tracker(self) -> None:
         """Сбрасывает ByteTrack между боями (и при старте)."""
         self._track_team_votes.clear()
+        self._track_class_votes.clear()
+        self._ally_locked.clear()
+        self._ally_spawns.clear()
+        self._cached_preds.clear()
+        self._turn = 0
         if not self.use_bytetrack:
             self._tracker = None
             return
@@ -269,7 +329,7 @@ class ArenaDetector:
                 track_high_thresh=max(0.35, min(0.50, float(self.conf))),
                 track_low_thresh=float(self.low_conf),
                 new_track_thresh=max(0.42, min(0.55, float(self.conf) + 0.05)),
-                track_buffer=4,
+                track_buffer=8 if self.alternate else 6,
                 match_thresh=0.82,
                 fuse_score=True,
             )
@@ -283,6 +343,7 @@ class ArenaDetector:
         frame: np.ndarray,
         cal: TabletCalibration,
         return_raw_boxes: bool = False,
+        now: float | None = None,
     ) -> tuple[list[UnitEntity], list[tuple[int, int, int, int, str, str, float]]]:
         """Прогоняет область арены через детекторы и переводит боксы в сетку 18x32."""
         h, w = frame.shape[:2]
@@ -301,9 +362,18 @@ class ArenaDetector:
         tensor = tensor.half() if self.half else tensor.float()
         tensor /= 255.0
 
+        geom_key = (lb_img.shape[0], lb_img.shape[1], cx1, cy1, cx2, cy2)
         all_preds: list[torch.Tensor] = []
         raw_conf_thr = self.low_conf if (self.use_bytetrack and self._tracker is not None) else self.conf
-        for model, class_ids in self.models:
+
+        if self.alternate and len(self.models) >= 2:
+            run_indices = [self._turn % len(self.models)]
+            self._turn += 1
+        else:
+            run_indices = list(range(len(self.models)))
+
+        for m_idx in run_indices:
+            model, class_ids = self.models[m_idx]
             out = model(tensor)
             pred = out[0] if isinstance(out, (tuple, list)) else out
             # pred: (1, 4 + nc, N) -> (N, 4 + nc), где последний канал = belong (enemy > 0.5)
@@ -313,6 +383,8 @@ class ArenaDetector:
             confs, cls_ids = cls_scores.max(dim=1, keepdim=True)
             selected = (confs.squeeze(1) > raw_conf_thr).nonzero(as_tuple=True)[0]
             if selected.numel() == 0:
+                if self.alternate:
+                    self._cached_preds[m_idx] = (torch.empty((0, 7), device=self.device), geom_key)
                 continue
 
             boxes_xyxy = _xywh2xyxy(boxes_xywh[selected])
@@ -322,8 +394,24 @@ class ArenaDetector:
 
             # Маппим локальный индекс класса модели в глобальный unit2idx
             global_ids = class_ids[cls_ids]
+            det_t = torch.cat((boxes_xyxy, confs, global_ids, bels), dim=1)
+            if self.alternate:
+                self._cached_preds[m_idx] = (det_t, geom_key)
+            all_preds.append(det_t)
 
-            all_preds.append(torch.cat((boxes_xyxy, confs, global_ids, bels), dim=1))
+        if self.alternate and len(self.models) >= 2:
+            cur_idx = run_indices[0]
+            cur_ids = self._model_ids_t[cur_idx]
+            for other_idx in range(len(self.models)):
+                if other_idx == cur_idx or other_idx not in self._cached_preds:
+                    continue
+                cached_t, cached_geom = self._cached_preds[other_idx]
+                if cached_geom != geom_key or cached_t.numel() == 0:
+                    continue
+                # Берём из кэша только классы, которых нет в текущей модели (башни и полоски всегда свежие)
+                excl_mask = ~torch.isin(cached_t[:, 5].long(), cur_ids)
+                if excl_mask.any():
+                    all_preds.append(cached_t[excl_mask])
 
         if not all_preds:
             return [], []
@@ -334,12 +422,17 @@ class ArenaDetector:
         if not valid_mask.any():
             return [], []
         merged = merged[valid_mask]
-        # Раздельный NMS: полоски HP (группа 1) не могут подавлять тела юнитов и башен (группа 0)
+        # Двухэтапный NMS: строгий внутри одного класса (0.45) + мягкий между разными боевыми классами (0.72),
+        # чтобы плотные юниты (валькирия в толпе гоблинов) не подавляли друг друга
+        keep_cls = torchvision.ops.batched_nms(merged[:, :4], merged[:, 4], merged[:, 5].long(), iou_threshold=0.45)
+        merged = merged[keep_cls]
         if self._bar_ids_t.numel() > 0:
             nms_groups = torch.isin(merged[:, 5].long(), self._bar_ids_t).long()
         else:
             nms_groups = torch.zeros(merged.shape[0], dtype=torch.long, device=merged.device)
-        keep = torchvision.ops.batched_nms(merged[:, :4], merged[:, 4], nms_groups, iou_threshold=self.iou_threshold)
+        keep = torchvision.ops.batched_nms(
+            merged[:, :4], merged[:, 4], nms_groups, iou_threshold=max(0.70, self.iou_threshold)
+        )
         dets = merged[keep].cpu().numpy()
 
         units: list[UnitEntity] = []
@@ -363,7 +456,7 @@ class ArenaDetector:
             name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
             lname = name.lower()
             is_bar = lname in _BAR_CLASSES
-            is_tower = "tower" in lname
+            is_tower = is_arena_tower(lname)
             y_min, y_max = (-4.5, 34.5) if is_bar else (-0.5, 32.5)
             if not (-0.1 <= tx <= 18.1 and y_min <= ty <= y_max):
                 continue
@@ -424,28 +517,68 @@ class ArenaDetector:
                 if conf >= self.conf:
                     tracked_combat.append((int(round(fx1)), int(round(fy1)), int(round(fx2)), int(round(fy2)), conf, cls_id, bel, None))
 
+        if now is not None and self._ally_spawns:
+            self._ally_spawns = [sp for sp in self._ally_spawns if sp[3] >= now]
+
         for fx1, fy1, fx2, fy2, conf, cls_id, bel, tid in tracked_combat:
+            raw_name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
+            lname = raw_name.lower()
+            is_evolved = lname.endswith("-evolution")
+            name = canon(lname[: -len("-evolution")] if is_evolved else raw_name)
+
+            # Голосование за класс по track_id (убирает мерцание mega-minion <-> minions)
+            if tid is not None:
+                cvotes = self._track_class_votes.get(tid)
+                if cvotes is None:
+                    cvotes = {name: float(conf)}
+                    self._track_class_votes[tid] = cvotes
+                else:
+                    for k_c in list(cvotes.keys()):
+                        cvotes[k_c] *= 0.85
+                    cvotes[name] = cvotes.get(name, 0.0) + float(conf)
+                    name = max(cvotes.items(), key=lambda kv: kv[1])[0]
+                if len(self._track_class_votes) > 256:
+                    for old_k in list(self._track_class_votes.keys())[:128]:
+                        self._track_class_votes.pop(old_k, None)
+
             foot_x = 0.5 * (fx1 + fx2)
-            foot_y = fy1 + 0.78 * (fy2 - fy1)
+            # Коррекция параллакса летающих юнитов: их тень/хитбокс на земле ниже спрайта в воздухе
+            if name in self._flying_names:
+                foot_y = fy2 + 0.25 * (fy2 - fy1)
+            else:
+                foot_y = fy1 + 0.78 * (fy2 - fy1)
             tx, ty = cal.pixels_to_tile(foot_x, foot_y, w, h)
             if not (-0.1 <= tx <= 18.1 and -0.5 <= ty <= 32.5):
                 continue
-            name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
-            lname = name.lower()
-            if lname.endswith("-evolution"):
-                name = lname[: -len("-evolution")]
-            name = canon(name)
+
             model_team = "enemy" if int(round(bel)) == 1 else "ally"
             team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
             if tid is not None:
-                prev_v = self._track_team_votes.get(tid, 0)
-                vote = prev_v + (1 if team == "enemy" else -1)
-                vote = max(-6, min(6, vote))
-                self._track_team_votes[tid] = vote
-                team = "enemy" if vote > 0 else ("ally" if vote < 0 else team)
+                is_new_track = tid not in self._track_team_votes
+                if is_new_track and now is not None and self._ally_spawns:
+                    for sx, sy, t_from, t_until in self._ally_spawns:
+                        if t_from <= now <= t_until:
+                            if ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5 <= ALLY_SPAWN_RADIUS:
+                                self._ally_locked.add(tid)
+                                self._track_team_votes[tid] = -ALLY_LOCK_VOTE
+                                break
+
+                if tid in self._ally_locked:
+                    team = "ally"
+                else:
+                    if is_new_track and ty < 14.5:
+                        prev_v = 2
+                    else:
+                        prev_v = self._track_team_votes.get(tid, 0)
+                    vote = prev_v + (1 if team == "enemy" else -1)
+                    vote = max(-6, min(6, vote))
+                    self._track_team_votes[tid] = vote
+                    team = "enemy" if vote > 0 else ("ally" if vote < 0 else team)
+
                 if len(self._track_team_votes) > 256:
                     for old_k in list(self._track_team_votes.keys())[:128]:
                         self._track_team_votes.pop(old_k, None)
+                        self._ally_locked.discard(old_k)
 
             units.append(
                 UnitEntity(
@@ -455,6 +588,8 @@ class ArenaDetector:
                     x=round(float(tx), 2),
                     y=round(float(ty), 2),
                     confidence=round(float(conf), 3),
+                    is_evolved=is_evolved,
+                    track_id=tid,
                 )
             )
             unit_boxes.append((fx1, fy1, fx2, fy2))
@@ -470,7 +605,7 @@ class ArenaDetector:
                 best_i = -1
                 best_dist = 1e9
                 for idx_u, (u, (ux1, uy1, ux2, uy2)) in enumerate(zip(units, unit_boxes)):
-                    if idx_u in used_units or u.team != b_team or "tower" in u.name.lower():
+                    if idx_u in used_units or u.team != b_team or is_arena_tower(u.name):
                         continue
                     ucx = 0.5 * (ux1 + ux2)
                     uw = max(24.0, float(ux2 - ux1))

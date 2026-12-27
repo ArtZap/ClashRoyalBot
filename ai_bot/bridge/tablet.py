@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import socket
 import struct
 import threading
@@ -53,11 +54,16 @@ class TabletBridge:
         )
 
         self._lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._lock)
         self._control_lock = threading.Lock()
+        self._last_av_frame = None
         self._last_frame: np.ndarray | None = None
+        self._last_frame_converted_ts: float = -1.0
         self._last_frame_ts: float = 0.0
         self._frame_times: deque[float] = deque(maxlen=60)
         self._frame_event = threading.Event()
+        self._action_queue: queue.Queue = queue.Queue(maxsize=4)
+        self._action_thread: threading.Thread | None = None
 
         self._resolution: tuple[int, int] = (0, 0)
         self._device_name: str = ""
@@ -182,6 +188,10 @@ class TabletBridge:
 
     def _stream_loop(self) -> None:
         codec = CodecContext.create("h264", "r")
+        try:
+            codec.options = {"flags": "low_delay"}
+        except Exception:
+            pass
         while self._alive and self._video_socket is not None:
             try:
                 raw_h264 = self._video_socket.recv(0x10000)
@@ -193,13 +203,14 @@ class TabletBridge:
                     except InvalidDataError:
                         continue
                     for frame in frames:
-                        bgr = frame.to_ndarray(format="bgr24")
                         now = time.perf_counter()
-                        with self._lock:
-                            self._last_frame = bgr
+                        with self._frame_cond:
+                            # Ленивая конвертация: bgr24 считается только когда потребитель реально забирает кадр
+                            self._last_av_frame = frame
                             self._last_frame_ts = now
-                            self._resolution = (bgr.shape[1], bgr.shape[0])
+                            self._resolution = (int(frame.width), int(frame.height))
                             self._frame_times.append(now)
+                            self._frame_cond.notify_all()
                         self._frame_event.set()
             except socket.timeout:
                 continue
@@ -208,6 +219,18 @@ class TabletBridge:
                     raise
                 break
 
+    def _action_loop(self) -> None:
+        """Отправляет тапы/свайпы в фоне, чтобы 170 мс sleep не блокировали боевой цикл ai_worker."""
+        while self._alive:
+            try:
+                fn, args, kwargs = self._action_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                fn(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[BRIDGE] Ошибка фонового касания: {exc}")
+
     def start(self, wait_first_frame_sec: float = 10.0) -> None:
         if self._alive:
             return
@@ -215,6 +238,8 @@ class TabletBridge:
         self._alive = True
         self._thread = threading.Thread(target=self._stream_loop, daemon=True)
         self._thread.start()
+        self._action_thread = threading.Thread(target=self._action_loop, daemon=True)
+        self._action_thread.start()
         if not self._frame_event.wait(timeout=wait_first_frame_sec):
             self.stop()
             raise TimeoutError(
@@ -223,6 +248,8 @@ class TabletBridge:
 
     def stop(self) -> None:
         self._alive = False
+        with self._frame_cond:
+            self._frame_cond.notify_all()
         for sock in (self._control_socket, self._video_socket):
             if sock is not None:
                 try:
@@ -240,6 +267,9 @@ class TabletBridge:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        if self._action_thread is not None:
+            self._action_thread.join(timeout=1.0)
+            self._action_thread = None
 
     def __enter__(self) -> TabletBridge:
         self.start()
@@ -262,14 +292,34 @@ class TabletBridge:
             dt = self._frame_times[-1] - self._frame_times[0]
             return (len(self._frame_times) - 1) / dt if dt > 0 else 0.0
 
+    def _materialize_frame_locked(self) -> tuple[np.ndarray, float]:
+        if self._last_av_frame is None and self._last_frame is None:
+            raise RuntimeError("Кадры ещё не получены.")
+        ts = self._last_frame_ts
+        if self._last_frame_converted_ts != ts and self._last_av_frame is not None:
+            av_fr = self._last_av_frame
+            # Конвертируем вне блокировки невозможно без копии ссылки; для одного кадра ~0.8 мс
+            self._last_frame = av_fr.to_ndarray(format="bgr24")
+            self._last_frame_converted_ts = ts
+        return self._last_frame, ts  # type: ignore[return-value]
+
     def get_frame(self, copy: bool = True) -> tuple[np.ndarray, float]:
         """Возвращает последний кадр (BGR uint8) и timestamp perf_counter."""
         with self._lock:
-            if self._last_frame is None:
-                raise RuntimeError("Кадры ещё не получены.")
-            frame = self._last_frame.copy() if copy else self._last_frame
-            ts = self._last_frame_ts
-        return frame, ts
+            frame, ts = self._materialize_frame_locked()
+            out = frame.copy() if copy else frame
+        return out, ts
+
+    def wait_frame(self, last_ts: float, timeout: float = 0.2, copy: bool = False) -> tuple[np.ndarray, float] | None:
+        """Ждёт прихода нового кадра (ts > last_ts) и сразу возвращает его, убирая задержку протухшего буфера."""
+        with self._frame_cond:
+            if self._last_frame_ts <= last_ts:
+                self._frame_cond.wait(timeout=timeout)
+            if self._last_frame_ts <= last_ts or (self._last_av_frame is None and self._last_frame is None):
+                return None
+            frame, ts = self._materialize_frame_locked()
+            out = frame.copy() if copy else frame
+        return out, ts
 
     def _send_touch(self, x: int, y: int, action: int, touch_id: int = -2) -> None:
         if self._control_socket is None:
@@ -366,3 +416,23 @@ class TabletBridge:
         idx = max(0, min(len(centers) - 1, int(ability_slot)))
         nx, ny = centers[idx]
         self.tap_pixel(int(round(nx * width)), int(round(ny * height)), hold_sec=0.04)
+
+    def play_card_async(
+        self,
+        slot: int,
+        tile_x: float,
+        tile_y: float,
+        mode: str = "tap",
+    ) -> None:
+        """Неблокирующая постановка карты в фоновом потоке (убирает 170 мс фриз в ai_worker)."""
+        try:
+            self._action_queue.put_nowait((self.play_card, (slot, tile_x, tile_y), {"mode": mode}))
+        except queue.Full:
+            self.play_card(slot, tile_x, tile_y, mode=mode)
+
+    def activate_ability_async(self, ability_slot: int = 0) -> None:
+        """Неблокирующее нажатие кнопки способности."""
+        try:
+            self._action_queue.put_nowait((self.activate_ability, (ability_slot,), {}))
+        except queue.Full:
+            self.activate_ability(ability_slot)

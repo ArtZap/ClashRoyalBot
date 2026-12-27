@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import glob
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -60,21 +61,35 @@ EXTRA_SLEEP = {"ok": 0.0, "warm": 0.08, "hot": 0.28, "critical": 0.90}
 
 
 class ThermalGuard:
-    """Опрашивает датчики не чаще, чем раз в `poll_sec`, чтобы сам опрос не грел и не тормозил цикл."""
+    """Опрашивает датчики в фоновом потоке (без блокирующих subprocess nvidia-smi в боевом цикле)."""
 
     def __init__(self, poll_sec: float = 5.0, reader=None) -> None:
         self.poll_sec = poll_sec
+        self._custom_reader = reader is not None
         self._reader = reader or (lambda: Temps(read_gpu_temp(), read_cpu_temp()))
         self._last_ts = -1e9
+        self._polling = False
         self.temps = Temps(None, None)
         self.zone = "ok"
+
+    def _poll_bg(self) -> None:
+        try:
+            temps = self._reader()
+            self.temps = temps
+            self.zone = zone(temps)
+        finally:
+            self._polling = False
 
     def extra_sleep(self, now: float | None = None) -> float:
         now = time.monotonic() if now is None else now
         if now - self._last_ts >= self.poll_sec:
             self._last_ts = now
-            self.temps = self._reader()
-            self.zone = zone(self.temps)
+            if self._custom_reader:
+                self.temps = self._reader()
+                self.zone = zone(self.temps)
+            elif not self._polling:
+                self._polling = True
+                threading.Thread(target=self._poll_bg, daemon=True).start()
         return EXTRA_SLEEP[self.zone]
 
     @property

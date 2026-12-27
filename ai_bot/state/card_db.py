@@ -79,6 +79,17 @@ ALIASES: dict[str, str] = {
 # Не-юниты из детектора (башни, полоски, UI)
 NON_UNIT_TOKENS = ("tower", "bar", "bar-level", "clock", "emote", "text", "elixir", "selected", "dirt", "symbol", "skill", "shock", "axe", "bomb", "goblin-ball")
 
+# Башни арены и их полоски HP. Строгое множество: bomb-tower / inferno-tower — обычные боевые здания карт.
+ARENA_TOWER_NAMES: frozenset[str] = frozenset({
+    "king-tower", "queen-tower", "cannoneer-tower", "dagger-duchess-tower", "royal-chef-tower",
+    "tower-bar", "king-tower-bar", "dagger-duchess-tower-bar",
+})
+
+
+def is_arena_tower(name: str) -> bool:
+    """True только для башен арены и их полосок HP (не для bomb-tower / inferno-tower)."""
+    return name.lower() in ARENA_TOWER_NAMES
+
 # Карты, которые ставятся на половину соперника (не через мост)
 REMOTE_DEPLOY: set[str] = {"miner", "goblin-barrel", "graveyard", "goblin-drill"}
 # Заклинания, которые можно ставить только на своей половине арены

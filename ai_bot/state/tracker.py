@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from ai_bot.state import card_db
+from ai_bot.state.card_db import is_arena_tower
 from ai_bot.state.schema import OpponentEstimate, UnitEntity
 
 # Базовая стоимость карт в эликсире (будем расширять по мере нужды)
@@ -194,8 +195,8 @@ class OpponentTracker:
         self,
         initial_elixir: float = 5.0,
         respawn_gap_sec: float = 2.5,
-        min_conf: float = 0.65,
-        confirm_frames: int = 4,
+        min_conf: float = 0.50,
+        confirm_frames: int = 2,
         count_copies: bool = False,
     ) -> None:
         self._count_copies = count_copies
@@ -322,12 +323,14 @@ class OpponentTracker:
             self.elixir = min(10.0, self.elixir + dt * BASE_ELIXIR_PER_SEC * elixir_rate)
         self._last_ts = timestamp
 
-        # Оцениваем скорости (vx, vy) всех юнитов по ближайшему совпадению с прошлым кадром (1 в 1 с SimVelocityTracker)
+        # Оцениваем скорости только если UnitVelocityTracker ещё не заполнил (vx, vy)
         if 0.05 <= frame_dt <= 2.5 and self._prev_unit_pos:
             max_d2 = (min(4.5, 1.5 + 3.0 * frame_dt)) ** 2
             used = [False] * len(self._prev_unit_pos)
             for u in units:
-                if "tower" in u.name.lower() or getattr(u, "is_ghost", False):
+                if is_arena_tower(u.name) or getattr(u, "is_ghost", False):
+                    continue
+                if u.vx != 0.0 or u.vy != 0.0:
                     continue
                 best_j = -1
                 best_d2 = max_d2
@@ -346,7 +349,7 @@ class OpponentTracker:
         self._prev_unit_pos = [
             (u.team, u.name, u.x, u.y)
             for u in units
-            if "tower" not in u.name.lower() and not getattr(u, "is_ghost", False)
+            if not is_arena_tower(u.name) and not getattr(u, "is_ghost", False)
         ]
 
         # Определяем, какие спавнеры врага сейчас активны (или были на поле последние 10 сек)
@@ -354,6 +357,15 @@ class OpponentTracker:
         for spawner, tokens in SPAWNER_TOKENS.items():
             if timestamp - self._last_alive_ts.get(spawner, -1e9) <= 10.0:
                 suppressed_tokens |= tokens
+
+        # Координаты активных вражеских спавнеров на кадре (чтобы отсекать их бесплатных токенов даже если карта-токен уже известна)
+        spawner_pos: dict[str, list[tuple[float, float]]] = {}
+        for u in units:
+            if u.team == "enemy" and not u.is_ghost:
+                cn = self._normalize_card(u.name)
+                if cn in SPAWNER_TOKENS:
+                    for tok in SPAWNER_TOKENS[cn]:
+                        spawner_pos.setdefault(tok, []).append((u.x, u.y))
 
         # Запоминаем координаты наших юнитов (чтобы не засчитывать своего юнита за врага при 1-кадровой путанице team)
         ally_pos: dict[str, list[tuple[float, float]]] = {}
@@ -384,13 +396,19 @@ class OpponentTracker:
 
             if name not in CARD_ELIXIR_COST:
                 continue
-            # Игнорируем бесплатных юнитов, порождённых активным спавнером (Надгробие/Ведьма/Таран/Клетка/Хижины)
+            # Игнорируем бесплатных юнитов, порождённых активным спавнером (в радиусе 3.5 тайла — даже если карта уже в _seen_order)
+            if name in spawner_pos and any(
+                ((u.x - sx) ** 2 + (u.y - sy) ** 2) ** 0.5 <= 3.5 for sx, sy in spawner_pos[name]
+            ):
+                continue
             if name in suppressed_tokens and name not in self._seen_order:
                 continue
-            # Обычные вражеские юниты не могут впервые появиться глубоко на нашей половине поля (y > 18.5) —
-            # это почти всегда путаница со своим юнитом
+            # Если юнит впервые замечен глубоко на нашей половине (y > 18.5):
+            # пропускаем только сомнительные детекции (conf < 0.72 или идущие вверх как наш юнит),
+            # чтобы прорвавшийся к башне быстрый враг не игнорировался навсегда!
             if name not in self._seen_order and name not in ANYWHERE_CARDS and u.y > 18.5:
-                continue
+                if u.confidence < 0.72 or u.vy < -0.5:
+                    continue
             # Если точно такой же наш юнит стоит прямо в этой же точке (< 2.5 тайла), не открываем новую карту врага
             if name not in self._seen_order and name in ally_pos:
                 if any(((u.x - ax) ** 2 + (u.y - ay) ** 2) ** 0.5 < 2.5 for ax, ay in ally_pos[name]):

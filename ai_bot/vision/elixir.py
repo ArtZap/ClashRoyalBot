@@ -37,9 +37,26 @@ def read_ally_elixir(frame: np.ndarray, cal: TabletCalibration) -> float:
     if not np.any(filled):
         return 0.0
 
-    # Находим крайний правый устойчиво заполненный столбец
-    filled_idx = np.where(filled)[0]
-    rightmost = int(filled_idx[-1]) + 1
-    frac = rightmost / max(1, bar.shape[1])
+    # Непрерывный скан слева направо: пропускаем узкие разделители сегментов (~3.5% ширины),
+    # но игнорируем изолированные блики справа (x2/x3 вспышки, конфетти), дававшие ложные 10.0
+    width = bar.shape[1]
+    max_gap = max(2, int(round(width * 0.035)))
+    # Ищем старт заполнения в первых 12% полоски (если начало пустое — справа только блик)
+    first_idx = int(np.where(filled)[0][0])
+    if first_idx > max(3, int(round(width * 0.12))):
+        return 0.0
+
+    rightmost = first_idx + 1
+    gap = 0
+    for i in range(first_idx, width):
+        if filled[i]:
+            rightmost = i + 1
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap:
+                break
+
+    frac = rightmost / max(1, width)
     elixir = round(float(np.clip(frac * 10.0, 0.0, 10.0)), 2)
     return elixir

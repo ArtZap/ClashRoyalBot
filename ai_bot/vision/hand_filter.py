@@ -27,10 +27,20 @@ class HandStabilizer:
     def reset(self) -> None:
         self._hist: list[deque[str]] = [deque(maxlen=self.window) for _ in range(self.slots)]
         self._stable: list[str] = [UNKNOWN] * self.slots
+        self._stable_evo: list[bool] = [False] * self.slots
+        self._stable_hero: list[bool] = [False] * self.slots
         self._last_confirm_ts: list[float] = [-1e9] * self.slots
         self._blocked: list[str | None] = [None] * self.slots
         self._blocked_ts: list[float] = [0.0] * self.slots
         self._last_ts: float | None = None
+
+    @property
+    def last_evo_ready(self) -> list[bool]:
+        return list(self._stable_evo)
+
+    @property
+    def last_is_hero(self) -> list[bool]:
+        return list(self._stable_hero)
 
     def notify_played(self, slot: int, ts: float) -> None:
         """Слот только что сыграли: сбрасываем его и игнорируем старую карту, пока не придёт новая."""
@@ -40,6 +50,8 @@ class HandStabilizer:
         self._blocked[slot] = old if old != UNKNOWN else self._blocked[slot]
         self._blocked_ts[slot] = ts
         self._stable[slot] = UNKNOWN
+        self._stable_evo[slot] = False
+        self._stable_hero[slot] = False
         self._hist[slot].clear()
         self._last_confirm_ts[slot] = -1e9
 
@@ -48,7 +60,13 @@ class HandStabilizer:
         if 0 <= slot < self.slots:
             self._blocked[slot] = None
 
-    def update(self, raw: list[str], ts: float) -> list[str]:
+    def update(
+        self,
+        raw: list[str],
+        ts: float,
+        raw_evo: list[bool] | None = None,
+        raw_hero: list[bool] | None = None,
+    ) -> list[str]:
         frame_dt = (ts - self._last_ts) if (self._last_ts is not None and ts > self._last_ts) else 0.0
         self._last_ts = ts
         # При медленном цикле (ThermalGuard / ECO, dt >= 0.7с) анимация прилёта карты давно закончилась —
@@ -72,10 +90,37 @@ class HandStabilizer:
                     if cand != self._stable[i]:
                         self._stable[i] = cand
                     self._last_confirm_ts[i] = ts
+                    if raw_evo is not None and i < len(raw_evo) and val == cand:
+                        self._stable_evo[i] = bool(raw_evo[i])
+                    if raw_hero is not None and i < len(raw_hero) and val == cand:
+                        self._stable_hero[i] = bool(raw_hero[i])
                     if blocked is not None and cand != blocked:
                         self._blocked[i] = None
                     continue
             # нет подтверждённого значения: держим прежнее ограниченное время
             if self._stable[i] != UNKNOWN and ts - self._last_confirm_ts[i] > eff_hold_sec:
                 self._stable[i] = UNKNOWN
+                self._stable_evo[i] = False
+                self._stable_hero[i] = False
+
+        # Дедупликация: в руке не может быть двух одинаковых карт одновременно.
+        # Оставляем более свежеподтверждённый слот, старый дубликат сбрасываем в UNKNOWN.
+        seen_slot: dict[str, int] = {}
+        for i in range(self.slots):
+            card = self._stable[i]
+            if card == UNKNOWN:
+                continue
+            prev_i = seen_slot.get(card)
+            if prev_i is None:
+                seen_slot[card] = i
+            elif self._last_confirm_ts[i] >= self._last_confirm_ts[prev_i]:
+                self._stable[prev_i] = UNKNOWN
+                self._stable_evo[prev_i] = False
+                self._stable_hero[prev_i] = False
+                seen_slot[card] = i
+            else:
+                self._stable[i] = UNKNOWN
+                self._stable_evo[i] = False
+                self._stable_hero[i] = False
+
         return list(self._stable)

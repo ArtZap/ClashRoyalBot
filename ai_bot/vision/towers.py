@@ -8,10 +8,40 @@ import numpy as np
 
 from ai_bot.state.schema import TowerState, UnitEntity
 
-PRINCESS_TOWERS = {"queen-tower", "cannoneer-tower", "dagger-duchess-tower"}
+PRINCESS_TOWERS = {"queen-tower", "cannoneer-tower", "dagger-duchess-tower", "royal-chef-tower"}
 
 
-def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: str) -> float | None:
+def _contiguous_rightmost(col_filled: np.ndarray, col_white: np.ndarray) -> int:
+    """Правая граница непрерывной заливки слева (разрешает белые цифры HP, отсекает блики справа)."""
+    n = len(col_filled)
+    if n == 0 or not np.any(col_filled):
+        return 0
+    first_idx = int(np.where(col_filled)[0][0])
+    if first_idx > max(3, int(round(n * 0.22))):
+        return 0
+    max_gap = max(3, int(round(n * 0.12)))
+    rightmost = first_idx + 1
+    gap = 0
+    for i in range(first_idx, n):
+        if col_filled[i]:
+            rightmost = i + 1
+            gap = 0
+        elif col_white[i]:
+            # Белые цифры HP поверх залитой полоски не разрывают непрерывность
+            gap = min(gap + 1, max_gap)
+        else:
+            gap += 1
+            if gap > max_gap:
+                break
+    return rightmost
+
+
+def _measure_bar_fill(
+    frame: np.ndarray,
+    box: tuple[int, int, int, int],
+    team: str,
+    is_duchess: bool = False,
+) -> float | None:
     """Измеряет заполнение полоски HP (0.0..1.0) внутри бокса tower-bar."""
     x1, y1, x2, y2 = box
     h, w = frame.shape[:2]
@@ -21,9 +51,11 @@ def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: s
     if crop.size == 0 or crop.shape[1] < 12 or crop.shape[0] < 4:
         return None
 
-    # Внутренняя часть полоски (отрезаем иконку короны слева ~26% и рамки сверху/снизу)
+    # Внутренняя часть полоски (отрезаем иконку короны слева ~26% и рамки сверху/снизу).
+    # У Dagger Duchess снизу идёт шкала заряда кинжалов — берём только верхнюю половину.
     ch, cw = crop.shape[:2]
-    strip = crop[int(ch * 0.25) : int(ch * 0.78), int(cw * 0.26) : int(cw * 0.96)]
+    y_lo, y_hi = (0.14, 0.52) if is_duchess else (0.25, 0.78)
+    strip = crop[int(ch * y_lo) : max(int(ch * y_lo) + 1, int(ch * y_hi)), int(cw * 0.26) : int(cw * 0.96)]
     if strip.size == 0 or strip.shape[1] < 6:
         return None
 
@@ -51,7 +83,9 @@ def _measure_bar_fill(frame: np.ndarray, box: tuple[int, int, int, int], team: s
 
     if int(col_filled.sum()) < 2:
         return None
-    rightmost = int(np.where(col_filled)[0][-1]) + 1
+    rightmost = _contiguous_rightmost(col_filled, col_white)
+    if rightmost < 2:
+        return None
     return float(np.clip(rightmost / max(1, strip.shape[1]), 0.04, 1.0))
 
 
@@ -81,7 +115,9 @@ def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
         return None
     if int(red_col.sum()) < 2:
         return None
-    rightmost = int(np.where(red_col)[0][-1]) + 1
+    rightmost = _contiguous_rightmost(red_col, white_col)
+    if rightmost < 2:
+        return None
     return float(np.clip(rightmost / max(1, strip.shape[1]), 0.04, 1.0))
 
 
@@ -179,7 +215,7 @@ class TowerEstimator:
                 self._missing[key] = 0
                 if key == "enemy_king":
                     seen_enemy_king_bar = True
-                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team))
+                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team, is_duchess=(name == "dagger-duchess-tower-bar")))
             elif name == "king-tower-bar":
                 key = f"{u.team}_king"
                 seen_tower_body.add(key)
@@ -187,7 +223,7 @@ class TowerEstimator:
                 self._missing[key] = 0
                 if u.team == "enemy":
                     seen_enemy_king_bar = True
-                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team))
+                self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team, is_duchess=(name == "dagger-duchess-tower-bar")))
 
         # Башню принцессы считаем разрушенной, если на поле видны другие башни (>= 2),
         # а этой принцессы нет >= 16 кадров (~3.2 сек) — работает даже если бот перезапустился посреди боя!

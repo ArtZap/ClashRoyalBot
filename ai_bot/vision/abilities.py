@@ -95,6 +95,7 @@ def detect_abilities(
     units: list[UnitEntity],
     ally_elixir: float,
     hand_is_hero: list[bool] | None = None,
+    hero_cards: set[str] | None = None,
 ) -> list[tuple[bool, int, float, str]]:
     """
     Возвращает список до 3 способностей в формате CanonicalState.abilities:
@@ -103,26 +104,37 @@ def detect_abilities(
     fh, fw = frame.shape[:2]
     centers = get_ability_centers(fw, fh)
 
-    active_entries: list[tuple[str, int, bool]] = []  # (slug, cost, is_hero_only)
+    # Обычные карты из HERO_ABILITY_COST проверяем только если известно, что они в геройской форме
+    # (либо hero_cards не передан и hand_is_hero содержит хотя бы один True для обратной совместимости)
+    allow_heroes = hero_cards is not None or (hand_is_hero is None) or any(hand_is_hero)
+
+    active_entries: list[tuple[int, str, int, bool]] = []  # (sort_key, slug, cost, is_hero_only)
     seen: set[str] = set()
-    for u in units:
+    for idx_u, u in enumerate(units):
         if u.team != "ally" or getattr(u, "is_ghost", False):
             continue
         slug = canon(u.name)
         if slug in seen:
             continue
+        tid = getattr(u, "track_id", None)
+        sort_key = tid if tid is not None else (100000 + idx_u)
         if slug in ABILITY_COST:
             seen.add(slug)
-            active_entries.append((slug, ABILITY_COST[slug], False))
-        elif slug in HERO_ABILITY_COST:
+            active_entries.append((sort_key, slug, ABILITY_COST[slug], False))
+        elif allow_heroes and slug in HERO_ABILITY_COST:
+            if hero_cards is not None and slug not in hero_cards:
+                continue
             seen.add(slug)
-            active_entries.append((slug, HERO_ABILITY_COST[slug], True))
+            active_entries.append((sort_key, slug, HERO_ABILITY_COST[slug], True))
 
     if not active_entries:
         return []
 
+    # Детерминированный порядок кнопок (по порядку появления трека, а не хаотичному NMS)
+    active_entries.sort(key=lambda item: item[0])
+
     out: list[tuple[bool, int, float, str]] = []
-    for idx, (slug, cost, is_hero_only) in enumerate(active_entries[: len(centers)]):
+    for idx, (_, slug, cost, is_hero_only) in enumerate(active_entries[: len(centers)]):
         cx, cy = centers[idx]
         non_green, purple = _button_color_stats(frame, cx, cy)
         if is_hero_only:

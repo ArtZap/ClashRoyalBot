@@ -30,6 +30,7 @@ class UnitEntity:
     is_hero: bool = False  # True = геройская форма (Hero)
     is_ability_active: bool = False  # True = активна способность чемпиона/героя
     level: int = 11  # уровень юнита (11 = турнирный стандарт)
+    track_id: int | None = None  # id трека ByteTrack (None для башен, призраков и виртуальных юнитов)
 
 
 @dataclass(slots=True)

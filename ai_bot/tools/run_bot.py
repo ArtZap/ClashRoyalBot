@@ -39,7 +39,7 @@ from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
 from ai_bot.vision.hand import HandRecognizer  # noqa: E402
 from ai_bot.vision.hand_filter import HandStabilizer  # noqa: E402
-from ai_bot.policy.base import get_card_cost  # noqa: E402
+from ai_bot.policy.base import SPELL_CARDS, get_card_cost  # noqa: E402
 from ai_bot.state.card_db import canon  # noqa: E402
 from ai_bot.state.deck_sync import LiveDeckDetector, load_collection, read_deck_from_frame, sync_collection_on_startup  # noqa: E402
 from ai_bot.state.own_cycle import OwnCycleTracker  # noqa: E402
@@ -130,7 +130,12 @@ def main() -> None:
         "--weights",
         nargs="+",
         default=None,
-        help="Пути к весам YOLO (по умолчанию: автовыбор detector_v8s_896.pt если есть, иначе 2x YOLOv8l)",
+        help="Пути к весам YOLO (по умолчанию: пара 2x YOLOv8l KataCR v0.7.13)",
+    )
+    parser.add_argument(
+        "--no-alternate",
+        action="store_true",
+        help="Отключить чередование 2x YOLOv8l через кадр (запускать обе модели на каждом кадре)",
     )
     parser.add_argument("--deck-prior", choices=["on", "off"], default="on",
                         help="Сузить распознавание руки до 8 карт current_deck из configs/collection.json (при смене колоды — авто-откат)")
@@ -177,8 +182,13 @@ def main() -> None:
             str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
             str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
         ]
-    detector = ArenaDetector(weight_paths, conf=args.conf, imgsz=args.imgsz)
-    fast_cv = len(detector.models) == 1
+    detector = ArenaDetector(
+        weight_paths,
+        conf=args.conf,
+        imgsz=args.imgsz,
+        alternate=not args.no_alternate,
+    )
+    fast_cv = (len(detector.models) == 1) or detector.alternate
     def _slug(name: str) -> str:
         return canon(name) or name.lower()
 
@@ -346,6 +356,7 @@ def main() -> None:
                     deck, unlocked = sync_collection_on_startup(collection_path, default_tag=sync_tag, timeout_sec=8.0)
                     if len(deck) == 8:
                         live_deck.set_deck(deck, unlocked)
+                        own_cycle.set_deck(deck)
                         hand_stab.reset()
                         note = f"DECK API OK: {', '.join(deck[:3])}..."
                         print(f"[DECK UI] Обновлено по API ({sync_tag}): {', '.join(deck)}")
@@ -357,6 +368,7 @@ def main() -> None:
                     deck, msg = read_deck_from_frame(snap_frame, tdir, collection_path)
                     if len(deck) == 8:
                         live_deck.set_deck(deck)
+                        own_cycle.set_deck(deck)
                         hand_stab.reset()
                         note = f"DECK SCREEN OK: {', '.join(deck[:3])}..."
                         print(f"[DECK UI] Считано с экрана: {', '.join(deck)} ({msg})")
@@ -414,6 +426,7 @@ def main() -> None:
         last_seen_battle_ts = 0.0
         end_confirm_streak = 0
         pending_plays: list[tuple[float, UnitEntity]] = []  # (expires_at, virtual_unit)
+        known_hero_cards: set[str] = set()
         while not stop_event.is_set():
             with shared_lock:
                 is_paused_now = shared["paused"]
@@ -423,12 +436,11 @@ def main() -> None:
                 time.sleep(0.35)
                 continue
 
-            # Декодер публикует новый массив на каждый кадр. Потребители здесь только читают его.
-            frame, ts = bridge.get_frame(copy=False)
-            if ts <= last_frame_ts:
-                # После остановки видеопотока старый кадр не должен обновлять трекеры или давать ходы.
-                stop_event.wait(0.05)
+            # Ждём свежий кадр по Condition (без +33..100 мс задержки протухшего буфера)
+            got = bridge.wait_frame(last_frame_ts, timeout=0.15, copy=False)
+            if got is None:
                 continue
+            frame, ts = got
             last_frame_ts = ts
 
             # Читаем эликсир и руку ДО проверки post_battle/lobby (<1 мс на CPU):
@@ -458,18 +470,9 @@ def main() -> None:
                 units, raw_boxes = [], []
                 infer_ms = 0.0
             else:
-                # Охлаждение без «слепых» пауз в бою:
-                # для быстрого единого детектора (YOLOv8s ~31мс) держим полное 896 всегда (снижаем только при critical);
-                # для тяжёлого 2xYOLOv8l (266мс) при нагреве снижаем до 640.
-                base_sz = int(args.imgsz)
-                if fast_cv:
-                    detector.imgsz = min(base_sz, 736) if thermal.zone == "critical" else base_sz
-                elif thermal.zone in ("warm", "hot", "critical"):
-                    detector.imgsz = min(base_sz, 640)
-                else:
-                    detector.imgsz = base_sz
+                # Держим фиксированный imgsz: переключения 896<->640 посреди боя вызывают фризы cuDNN benchmark до 500 мс
                 t0 = time.perf_counter()
-                units, raw_boxes = detector.detect(frame, cal, return_raw_boxes=True)
+                units, raw_boxes = detector.detect(frame, cal, return_raw_boxes=True, now=ts)
                 infer_ms = (time.perf_counter() - t0) * 1000.0
 
             if is_end_or_lobby:
@@ -493,6 +496,7 @@ def main() -> None:
                 move_eval.reset_battle()
                 online_learner.reset_battle()
                 pending_plays.clear()
+                known_hero_cards.clear()
                 hand_stab.reset()
                 own_cycle.reset()
                 live_deck.reset_battle()
@@ -505,8 +509,13 @@ def main() -> None:
                     battle_clock.reset()
                 print("[STATE] Обнаружен активный бой — трекеры сброшены.")
             was_in_battle = in_battle
-            # В бою политика видит стабилизированную руку (голосование 2 из 3 + удержание), вне боя — сырую
-            hand = hand_stab.update(raw_hand, ts) if in_battle else raw_hand
+            # В бою политика видит стабилизированную руку (голосование 2 из 3 + удержание + дедупликация), вне боя — сырую
+            if in_battle:
+                hand = hand_stab.update(
+                    raw_hand, ts, raw_evo=hand_rec.last_evo_ready, raw_hero=hand_rec.last_is_hero
+                )
+            else:
+                hand = raw_hand
             if in_battle:
                 was_mismatch = live_deck._mismatch_detected
                 updated_deck = live_deck.observe(hand)
@@ -553,17 +562,26 @@ def main() -> None:
             # elixir остаётся сырым (верификатор, аномалии), политика видит state_elixir
             state_elixir = elixir
             if elixir_filter is not None and in_battle:
-                state_elixir = round(elixir_filter.update(elixir, time.perf_counter(), elixir_rate), 2)
+                state_elixir = round(elixir_filter.update(elixir, ts, elixir_rate), 2)
 
             king_active = bool(in_battle and (towers.ally_king < 0.999 or towers.ally_left <= 0.0 or towers.ally_right <= 0.0))
 
-            hand_evo = list(hand_rec.last_evo_ready)
+            hand_evo = hand_stab.last_evo_ready if in_battle else list(hand_rec.last_evo_ready)
+            stab_hero = hand_stab.last_is_hero if in_battle else list(hand_rec.last_is_hero)
             hand_hero = [
-                bool(hand_rec.last_is_hero[i] if i < len(hand_rec.last_is_hero) else False)
+                bool(stab_hero[i] if i < len(stab_hero) else False)
                 or (canon(hand[i]) in ABILITY_COST if i < len(hand) else False)
                 for i in range(4)
             ]
-            abilities = detect_abilities(frame, all_units, state_elixir, hand_is_hero=hand_hero) if in_battle else []
+            if in_battle:
+                for i in range(min(4, len(hand))):
+                    if hand_hero[i] and hand[i] != "unknown":
+                        known_hero_cards.add(canon(hand[i]))
+            abilities = (
+                detect_abilities(frame, all_units, state_elixir, hand_is_hero=hand_hero, hero_cards=known_hero_cards)
+                if in_battle
+                else []
+            )
 
             state = CanonicalState(
                 timestamp=ts,
@@ -600,7 +618,7 @@ def main() -> None:
                     state_elixir = state.ally_elixir = round(elixir_filter.value, 2)
                 if verdict == "retry" and not is_dry:
                     print(f"[VERIFY] {pend.card}: эликсир не упал и карта в слоте -> повторяю тап один раз")
-                    bridge.play_card(slot=pend.slot, tile_x=pend.x, tile_y=pend.y, mode=args.play_mode)
+                    bridge.play_card_async(slot=pend.slot, tile_x=pend.x, tile_y=pend.y, mode=args.play_mode)
                     hand_stab.notify_played(pend.slot, time.perf_counter())
                     last_action_ts = time.perf_counter()
                     if elixir_filter is not None:
@@ -650,7 +668,7 @@ def main() -> None:
                     entry = f"[{mm:02d}:{ss:02d}] ABILITY[{ab_idx}] ({ab_card})"
                     print(f"[{tag}] {entry} | elx={elixir:.1f} | opp~={opp.elixir:.1f}")
                     if not is_dry:
-                        bridge.activate_ability(ab_idx)
+                        bridge.activate_ability_async(ab_idx)
                     last_action_ts = time.perf_counter()
                     with shared_lock:
                         shared["history"].append(entry)
@@ -665,7 +683,7 @@ def main() -> None:
                     entry = f"[{mm:02d}:{ss:02d}] {card_name} -> ({action.tile_x:.1f}, {action.tile_y:.1f})"
                     print(f"[{tag}] {entry} | elx={elixir:.1f} | opp~={opp.elixir:.1f}")
                     if not is_dry:
-                        bridge.play_card(
+                        bridge.play_card_async(
                             slot=action.slot,
                             tile_x=action.tile_x,
                             tile_y=action.tile_y,
@@ -689,19 +707,23 @@ def main() -> None:
                         if elixir_filter is not None:
                             elixir_filter.expect_play(float(get_card_cost(card_name)), tap_ts)
                         deploy_sec = CARD_DEPLOY_SEC.get(card_name.lower(), DEFAULT_DEPLOY_SEC)
-                        pending_plays.append(
-                            (
-                                time.perf_counter() + deploy_sec,
-                                UnitEntity(
-                                    class_id=-1,
-                                    name=card_name,
-                                    team="ally",
-                                    x=action.tile_x,
-                                    y=action.tile_y,
-                                    hp_ratio=1.0,
-                                ),
+                        card_slug = canon(card_name)
+                        if card_slug not in SPELL_CARDS:
+                            # Закрепляем рождённый в этой точке трек как ally (защита от самострела)
+                            detector.register_ally_spawn(action.tile_x, action.tile_y, ts, deploy_sec=deploy_sec)
+                            pending_plays.append(
+                                (
+                                    time.perf_counter() + deploy_sec,
+                                    UnitEntity(
+                                        class_id=-1,
+                                        name=card_name,
+                                        team="ally",
+                                        x=action.tile_x,
+                                        y=action.tile_y,
+                                        hp_ratio=1.0,
+                                    ),
+                                )
                             )
-                        )
                     last_action_ts = time.perf_counter()
                     with shared_lock:
                         shared["history"].append(entry)
@@ -784,8 +806,12 @@ def main() -> None:
                 )
             time.sleep(base_sleep + (0.0 if in_battle else extra))
 
+    # На вытянутых телефонах 9:20 (POCO 1080x2400) max_size=1000 режет ширину арены до 421 px;
+    # 1440 даёт 648x1440 (ширина арены ~606 px) — чёткая картинка без апскейла мыла при ленивой BGR-конвертации
+    is_tall_device = (cal.physical_height / max(1, cal.physical_width)) > 1.85
+    stream_max_size = 1440 if is_tall_device else 1000
     try:
-        with TabletBridge(max_size=1000, max_fps=max(1, args.stream_fps), calibration_path=args.calibration) as bridge:
+        with TabletBridge(max_size=stream_max_size, max_fps=max(1, args.stream_fps), calibration_path=args.calibration) as bridge:
             print(f"Бот подключён к {bridge.device.serial} | policy={args.policy} | режим={'DRY-RUN' if args.dry_run else 'LIVE'}")
             print("Горячие клавиши в окне: [P] пауза, [D] dry/live, [E] eco-нагрузка, [M] auto-menu, [G] сетка 18x32, [R] рестарт, [Q] выход.")
 
@@ -860,9 +886,9 @@ def main() -> None:
                     )
                     cv2.imshow(win_name, dash)
                     now_ui = time.perf_counter()
-                    # Сохраняем актуальный снимок дашборда (в ECO реже — меньше нагрузка на CPU/диск)
+                    # Сохраняем актуальный снимок дашборда (на паузе не пишем на диск; в ECO реже)
                     snap_period = 4.0 if is_eco else 1.5
-                    if now_ui - last_snap_ts >= snap_period:
+                    if (not is_paused) and (now_ui - last_snap_ts >= snap_period):
                         cv2.imwrite(str(live_snap_tmp), dash, [cv2.IMWRITE_JPEG_QUALITY, 82])
                         live_snap_tmp.replace(live_snap_path)
                         last_snap_ts = now_ui
@@ -878,7 +904,7 @@ def main() -> None:
                             except OSError:
                                 ext_cmd = None
 
-                    eff_ui_fps = min(args.ui_fps, 10) if is_eco else args.ui_fps
+                    eff_ui_fps = 2 if is_paused else (min(args.ui_fps, 10) if is_eco else args.ui_fps)
                     key = cv2.waitKey(max(1, 1000 // max(1, eff_ui_fps))) & 0xFF
                     click_act = ui_click["action"]
                     ui_click["action"] = None

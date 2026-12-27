@@ -116,13 +116,18 @@ class MenuAutomator:
 
     def _winner_cyan_ratio(self, frame: np.ndarray) -> float:
         """Доля ярко-голубых пикселей надписи 'Победитель!' в центральной зоне экрана окончания боя."""
-        mid_winner = _crop_norm(frame, 0.20, 0.35, 0.80, 0.46)
+        fh, fw = frame.shape[:2]
+        if (fh / max(1, fw)) > 1.85:
+            # На вытянутых телефонах 9:20 (POCO) баннер «Победитель!» чуть ниже и шире
+            mid_winner = _crop_norm(frame, 0.15, 0.34, 0.85, 0.50)
+        else:
+            mid_winner = _crop_norm(frame, 0.20, 0.35, 0.80, 0.46)
         if mid_winner.size == 0:
             return 0.0
         b = mid_winner[:, :, 0].astype(np.int16)
         g = mid_winner[:, :, 1].astype(np.int16)
         r = mid_winner[:, :, 2].astype(np.int16)
-        return float(((b > 180) & (g > 165) & (r < 145)).mean())
+        return float(((b > 175) & (g > 160) & (r < 145)).mean())
 
     def _count_crowns_in_band(self, frame: np.ndarray, y1: float, y2: float) -> int:
         """Считает количество горящих золотых корон (0..3) в 3 слотах пьедестала."""
@@ -488,9 +493,12 @@ class MenuAutomator:
             if self._pending_battle_result and ok_pt[1] < 0.94:
                 self._pending_battle_result = False
                 self.battles_finished += 1
-                # Ждём появления корон на пьедестале (до 0.9с) и берём максимум по слотам
+                # Ждём стабилизации корон на пьедестале (до 1.5с, минимум 2 подряд одинаковых чтения),
+                # чтобы не обрывать на первой долетевшей короне при поражении 1:2!
                 ally_c, enemy_c, best_cyan = self._detect_battle_result(frame)
-                for _ in range(3):
+                stable_reads = 0
+                prev_pair = (ally_c, enemy_c)
+                for _ in range(5):
                     time.sleep(0.3)
                     fresh_frame, _ = bridge.get_frame(copy=True)
                     if fresh_frame is not None:
@@ -498,8 +506,14 @@ class MenuAutomator:
                         ally_c = max(ally_c, ac)
                         enemy_c = max(enemy_c, ec)
                         best_cyan = max(best_cyan, cy)
-                    if ally_c > 0 or enemy_c > 0:
-                        break
+                    cur_pair = (ally_c, enemy_c)
+                    if (ally_c > 0 or enemy_c > 0) and cur_pair == prev_pair:
+                        stable_reads += 1
+                        if stable_reads >= 2:
+                            break
+                    else:
+                        stable_reads = 0
+                    prev_pair = cur_pair
                 screen_ally, screen_enemy = ally_c, enemy_c
                 if ally_c == enemy_c and self._last_towers is not None:
                     t = self._last_towers
@@ -579,10 +593,10 @@ class MenuAutomator:
             # На 1-м цикле (~1.5с) просто ждём (часто это загрузка арены перед боем)
             self.status_message = "Жду загрузки экрана..."
             return "wait_load"
-        if self._unknown_streak <= 4:
-            self.status_message = f"Не вижу лобби/OK ({self._unknown_streak}/4) -> тап по центру"
+        if self._unknown_streak <= 7:
+            self.status_message = f"Не вижу лобби/OK ({self._unknown_streak}/7) -> тап по центру"
             print(f"[MENU] {self.status_message}")
-            self._safe_tap(bridge, 0.50, 0.32, delay=0.8)
+            self._safe_tap(bridge, 0.50, 0.32, delay=1.0)
             return "tap_dialog"
 
         # Watchdog: застряли > 4 циклов — жмём вкладку Бой (скриншот уже сохранён на 4-м цикле выше)
