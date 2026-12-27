@@ -129,10 +129,8 @@ def main() -> None:
     parser.add_argument(
         "--weights",
         nargs="+",
-        default=[
-            str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
-            str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
-        ],
+        default=None,
+        help="Пути к весам YOLO (по умолчанию: автовыбор detector_v8s_896.pt если есть, иначе 2x YOLOv8l)",
     )
     parser.add_argument("--deck-prior", choices=["on", "off"], default="on",
                         help="Сузить распознавание руки до 8 карт current_deck из configs/collection.json (при смене колоды — авто-откат)")
@@ -172,7 +170,20 @@ def main() -> None:
     battle_clock = BattleClock() if args.read_timer == "on" else None
 
     cal = TabletCalibration.load(args.calibration)
-    detector = ArenaDetector(args.weights, conf=args.conf, imgsz=args.imgsz)
+    if args.weights:
+        weight_paths = args.weights
+    else:
+        fast_det = ROOT / "ai_bot" / "models" / "detector_v8s_896.pt"
+        if fast_det.exists():
+            weight_paths = [str(fast_det)]
+            print(f"[VISION] Автовыбор быстрого единого детектора: {fast_det.name}")
+        else:
+            weight_paths = [
+                str(ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt"),
+                str(ROOT / "ai_bot" / "models" / "detector2_v0.7.13.pt"),
+            ]
+    detector = ArenaDetector(weight_paths, conf=args.conf, imgsz=args.imgsz)
+    fast_cv = len(detector.models) == 1
     def _slug(name: str) -> str:
         return canon(name) or name.lower()
 
@@ -452,10 +463,13 @@ def main() -> None:
                 units, raw_boxes = [], []
                 infer_ms = 0.0
             else:
-                # Охлаждение без «слепых» пауз в бою: при нагреве снижаем imgsz до 640 (но не ниже —
-                # ниже 640 KataCR YOLO начинает терять башни и мелких юнитов!).
+                # Охлаждение без «слепых» пауз в бою:
+                # для быстрого единого детектора (YOLOv8s ~31мс) держим полное 896 всегда (снижаем только при critical);
+                # для тяжёлого 2xYOLOv8l (266мс) при нагреве снижаем до 640.
                 base_sz = int(args.imgsz)
-                if thermal.zone in ("warm", "hot", "critical"):
+                if fast_cv:
+                    detector.imgsz = min(base_sz, 736) if thermal.zone == "critical" else base_sz
+                elif thermal.zone in ("warm", "hot", "critical"):
                     detector.imgsz = min(base_sz, 640)
                 else:
                     detector.imgsz = base_sz
@@ -760,8 +774,12 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # В бою без тепловых пауз (чтобы не пропускать пуш); в ECO 0.24с (~2.5 FPS на 640) держит MX450 заметно холоднее.
-            base_sleep = (0.24 if in_battle else 0.90) if is_eco_now else (0.14 if in_battle else 0.50)
+            # В бою без тепловых пауз: на быстром YOLOv8s (~31мс) идём на ~8-10 FPS (0.08с в ECO / 0.05с в обычном),
+            # на тяжёлом 2xYOLOv8l — 0.24с в ECO / 0.14с в обычном.
+            if fast_cv:
+                base_sleep = (0.08 if in_battle else 0.70) if is_eco_now else (0.05 if in_battle else 0.40)
+            else:
+                base_sleep = (0.24 if in_battle else 0.90) if is_eco_now else (0.14 if in_battle else 0.50)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone

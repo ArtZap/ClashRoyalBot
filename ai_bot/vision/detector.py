@@ -214,6 +214,8 @@ class ArenaDetector:
         self.iou_threshold = iou_threshold
         self.imgsz = imgsz
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
         self.half = half and (self.device.type == "cuda")
         self.use_bytetrack = bool(use_bytetrack)
         self._tracker = None
