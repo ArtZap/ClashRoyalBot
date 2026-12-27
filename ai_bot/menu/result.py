@@ -20,7 +20,9 @@ def doubts(ally_c: int, enemy_c: int, cyan: float, towers=None) -> list[str]:
     sign = (ally_c > enemy_c) - (ally_c < enemy_c)
     if sign < 0 and cyan >= CYAN_WIN:
         reasons.append("надпись победителя наша, а по коронам поражение")
-    if sign > 0 and cyan < CYAN_NONE:
+    # При победе на 3 короны анимация 3-й короны часто перекрывает баннер «Победитель!» (cyan ~ 0.0014..0.004)
+    cyan_thr = 0.001 if (ally_c == 3 and enemy_c < 3) else CYAN_NONE
+    if sign > 0 and cyan < cyan_thr:
         reasons.append("по коронам победа, а нашей надписи победителя нет")
     if towers is not None:
         # конфликт только при противоположном победителе: последний удар бот может не увидеть

@@ -191,6 +191,32 @@ def _measure_unit_hp_bar(
     return float(np.clip(ratio, 0.05, 1.0))
 
 
+class _TRTRunner:
+    """Лёгкая обёртка TensorRT .engine для фиксированной формы входа (авто-фолбэк на PyTorch при другой форме)."""
+
+    def __init__(self, engine_path: Path, fallback_model: torch.nn.Module) -> None:
+        import tensorrt as trt  # type: ignore[import-not-found]
+
+        self._fallback = fallback_model
+        runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+        self._engine = runtime.deserialize_cuda_engine(engine_path.read_bytes())
+        self._ctx = self._engine.create_execution_context()
+        self._inp_name = self._engine.get_tensor_name(0)
+        self._out_name = self._engine.get_tensor_name(1)
+        self.expected_shape = tuple(self._ctx.get_tensor_shape(self._inp_name))
+        out_shape = tuple(self._ctx.get_tensor_shape(self._out_name))
+        self._out_buf = torch.empty(out_shape, device="cuda", dtype=torch.float32)
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if tuple(tensor.shape) != self.expected_shape or tensor.device.type != "cuda":
+            return self._fallback(tensor)
+        x = tensor.contiguous().float()
+        self._ctx.set_tensor_address(self._inp_name, int(x.data_ptr()))
+        self._ctx.set_tensor_address(self._out_name, int(self._out_buf.data_ptr()))
+        self._ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        return self._out_buf
+
+
 class _ByteTrackDetStub:
     """Минимальная обёртка детекций для ultralytics BYTETracker.update()."""
 
@@ -282,7 +308,16 @@ class ArenaDetector:
             model.to(self.device)
             if self.half:
                 model.half()
-            self.models.append((model, class_ids))
+            runner: object = model
+            if self.device.type == "cuda":
+                eng_cands = sorted(path.parent.glob(f"{path.stem}_{self.imgsz}x*.engine"))
+                if eng_cands:
+                    try:
+                        runner = _TRTRunner(eng_cands[0], model)
+                        print(f"[TRT] Подключён TensorRT engine: {eng_cands[0].name}")
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[TRT] Не удалось загрузить {eng_cands[0].name}, работаю на PyTorch: {exc}")
+            self.models.append((runner, class_ids))
 
         # Глобальные id классов каждой модели: при чередовании свежие классы текущей модели
         # вытесняют одноимённые из кэша соседней, а эксклюзивные классы соседней берутся из её прошлого кадра

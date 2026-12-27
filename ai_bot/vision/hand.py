@@ -153,7 +153,22 @@ class HandRecognizer:
     ) -> str:
         # Выбранная карта приподнимается. Повторный поиск нужен только для слабого обычного совпадения.
         crop = self._slot_crop(frame, cal, slot, y_offset=-0.018)
-        scores = self._prep_vec(crop) @ self._matrix.T
+        gray_std = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std())
+        if gray_std < 22.0:
+            return "unknown"
+        sat = float(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+        g_scores = self._prep_vec(crop) @ self._matrix.T
+        if sat >= 42.0 and self._color_matrix is not None:
+            scores = 0.55 * (self._prep_color_vec(crop) @ self._color_matrix.T) + 0.45 * g_scores
+        else:
+            scores = g_scores
+        if allowed is not None and int(allowed.sum()) <= 10:
+            pool = np.where(allowed, scores, -1.0)
+            idx = int(pool.argmax())
+            second = float(np.partition(pool, -2)[-2]) if pool.size >= 2 else -1.0
+            if float(pool[idx]) >= 0.36 and float(pool[idx]) - second >= 0.08:
+                return self._names[idx]
+            return "unknown"
         idx = int(scores.argmax())
         second = np.partition(scores, -2)[-2] if scores.size >= 2 else -1.0
         margin = self.OUTSIDE_DECK_MARGIN if allowed is not None and not allowed[idx] else 0.12

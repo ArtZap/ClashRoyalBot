@@ -86,7 +86,10 @@ class HandStabilizer:
             votes = Counter(v for v in self._hist[i] if v != UNKNOWN)
             if votes:
                 cand, n = votes.most_common(1)[0]
-                if n >= eff_min_votes:
+                # После розыгрыша карты новая (отличная от сыгранной) карта в слоте принимается сразу с 1 кадра,
+                # чтобы не держать слот слепым лишние 0.3-0.5 сек
+                slot_need = 1 if (blocked is not None and cand != blocked) else eff_min_votes
+                if n >= slot_need:
                     if cand != self._stable[i]:
                         self._stable[i] = cand
                     self._last_confirm_ts[i] = ts
