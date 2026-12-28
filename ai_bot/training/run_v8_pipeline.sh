@@ -18,7 +18,7 @@ echo "=== [PHASE A] Re-driven Human BC v8 (shards 0-3, wincon_weight=1.5, WAIT c
   --use-history \
   --d-model 192 --n-heads 6 --n-layers 5 --spatial-channels 128 \
   --wait-keep 0.22 --calibrate-wait \
-  --wincon-weight 1.5 \
+  --wincon-weight 1.3 \
   --epochs 16 --batch-size 512 --lr 3e-4 \
   --out-dir "$OUT_BC" \
   --amp
@@ -26,7 +26,7 @@ echo "=== [PHASE A] Re-driven Human BC v8 (shards 0-3, wincon_weight=1.5, WAIT c
 echo "=== [PHASE B] League PPO v8 (Potential + DAPO + card_ent + Sim-to-Real DR) ==="
 "$PY" "$ROOT/ai_bot/training/train_v2.py" \
   --init-checkpoint "$OUT_BC/policy_v2_human_bc.pt" \
-  --save-dir "$OUT_PPO" \
+  --out-dir "$OUT_PPO" \
   --use-history \
   --total-steps 1800000 \
   --num-envs 16 --rollout-steps 256 --batch-size 512 --ppo-epochs 4 \

@@ -268,6 +268,7 @@ class ArenaDetector:
         self._track_class_votes: dict[int, dict[str, float]] = {}  # track_id -> {canon_name: score}
         self._ally_locked: set[int] = set()  # треки, рождённые в точке нашего розыгрыша
         self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
+        self._prev_ally_pos: list[tuple[str, float, float]] = []  # (name, x, y) для наследования ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
         self.alternate = bool(alternate)
         self._turn = 0
@@ -359,6 +360,7 @@ class ArenaDetector:
         self._track_class_votes.clear()
         self._ally_locked.clear()
         self._ally_spawns.clear()
+        self._prev_ally_pos.clear()
         self._cached_preds.clear()
         self._turn = 0
         if not self.use_bytetrack:
@@ -604,11 +606,18 @@ class ArenaDetector:
                                 self._ally_locked.add(tid)
                                 self._track_team_votes[tid] = -ALLY_LOCK_VOTE
                                 break
+                # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни) — наследуем ally
+                if is_new_track and tid not in self._ally_locked and self._prev_ally_pos:
+                    for p_nm, px, py in self._prev_ally_pos:
+                        if p_nm == name and ((tx - px) ** 2 + (ty - py) ** 2) ** 0.5 <= 3.0:
+                            self._ally_locked.add(tid)
+                            self._track_team_votes[tid] = -ALLY_LOCK_VOTE
+                            break
 
                 if tid in self._ally_locked:
                     team = "ally"
                 else:
-                    if is_new_track and ty < 14.5:
+                    if is_new_track and ty < 9.5:
                         prev_v = 2
                     else:
                         prev_v = self._track_team_votes.get(tid, 0)
@@ -663,4 +672,7 @@ class ArenaDetector:
                     units[best_i].hp_ratio = round(hp_r, 3)
                     used_units.add(best_i)
 
+        self._prev_ally_pos = [
+            (u.name, u.x, u.y) for u in units if u.team == "ally" and not is_arena_tower(u.name)
+        ]
         return units, raw_boxes
