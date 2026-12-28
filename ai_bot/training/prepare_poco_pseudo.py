@@ -75,7 +75,9 @@ def crop_arena_like_detector(frame: np.ndarray, cal: TabletCalibration) -> tuple
     return frame[cy1:cy2, cx1:cx2], cx1, cy1
 
 
-def build_pseudo_dataset(src_dir: Path, out_dir: Path, cal_path: Path, max_frames: int, conf: float) -> None:
+def build_pseudo_dataset(
+    src_dir: Path, out_dir: Path, cal_path: Path, max_frames: int, conf: float, min_height: int = 0
+) -> None:
     cal = TabletCalibration.load(cal_path)
     weights = [
         ROOT / "ai_bot" / "models" / "detector1_v0.7.13.pt",
@@ -94,7 +96,7 @@ def build_pseudo_dataset(src_dir: Path, out_dir: Path, cal_path: Path, max_frame
     total_boxes = 0
     for idx, p in enumerate(frames):
         im = cv2.imread(str(p))
-        if im is None:
+        if im is None or (min_height > 0 and im.shape[0] < min_height):
             continue
         crop, cx1, cy1 = crop_arena_like_detector(im, cal)
         ch, cw = crop.shape[:2]
@@ -210,12 +212,13 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.42)
     parser.add_argument("--eval-candidate", type=Path, default=None)
     parser.add_argument("--imgsz", type=int, default=896)
+    parser.add_argument("--min-height", type=int, default=0, help="Брать только кадры с высотой >= N (напр. 1200 для чётких POCO 648x1440)")
     args = parser.parse_args()
 
     if args.eval_candidate is not None:
         eval_candidate_gate(args.eval_candidate, args.src, args.calibration, args.max_frames, args.imgsz)
     else:
-        build_pseudo_dataset(args.src, args.out, args.calibration, args.max_frames, args.conf)
+        build_pseudo_dataset(args.src, args.out, args.calibration, args.max_frames, args.conf, min_height=args.min_height)
 
 
 if __name__ == "__main__":

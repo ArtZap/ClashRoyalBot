@@ -305,6 +305,7 @@ class ArenaDetector:
                 dtype=torch.float32,
                 device=self.device,
             )
+            runner: object = model
             if self.device.type == "cuda":
                 eng_cands = sorted(path.parent.glob(f"{path.stem}_{self.imgsz}x*.engine"))
                 if eng_cands:
