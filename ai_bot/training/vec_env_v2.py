@@ -547,6 +547,19 @@ def _worker_loop(
         can.opponent.seen_cards = seen_c
         vel_trackers[team].apply(st, can, team)
         can.recent_plays = hist_trackers[team].snapshot(float(getattr(st, "tick", 0)) / 20.0)
+        # Sim-to-Real CV Domain Randomization (только на входе в энкодер, не искажая расчёт наград)
+        if dr and team == 0:
+            hp_drop_p = 0.45 if dr_strong else 0.25
+            for u in can.units:
+                if float(rng.random()) < hp_drop_p:
+                    u.hp_ratio = 1.0
+            if masked_blue_slot >= 0 and masked_blue_slot < len(can.hand):
+                can.hand[masked_blue_slot] = "unknown"
+            elx_sigma = 1.2 if dr_strong else 0.65
+            can.opponent.elixir = float(np.clip(can.opponent.elixir + float(rng.normal(0.0, elx_sigma)), 0.0, 10.0))
+            if dr_strong and len(can.opponent.seen_cards) >= 3 and float(rng.random()) < 0.25:
+                drop_i = int(rng.integers(0, len(can.opponent.seen_cards)))
+                can.opponent.seen_cards = can.opponent.seen_cards[:drop_i] + can.opponent.seen_cards[drop_i + 1 :]
         obs = encode_state_v2(
             can,
             rng=rng if dr else None,
@@ -563,9 +576,10 @@ def _worker_loop(
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
-        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, delayed_blue_sim
+        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, delayed_blue_sim, masked_blue_slot
         cur_opp_kind = _pick_opponent()
         delayed_blue_sim = 0
+        masked_blue_slot = -1
         opp_trackers[0].reset()
         opp_trackers[1].reset()
         vel_trackers[0].reset()
@@ -608,6 +622,7 @@ def _worker_loop(
         return int(cur_basic_opp.act(red_raw, red_mask, rng))
 
     delayed_blue_sim = 0
+    masked_blue_slot = -1
     try:
         while True:
             cmd, payload = conn.recv()
@@ -638,8 +653,14 @@ def _worker_loop(
                     red_sim = _compute_non_selfplay_red()
 
                 def _step_once(b_act: int, r_act: int) -> tuple[Any, Any, float, bool, dict[str, Any]]:
-                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi
+                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, masked_blue_slot
                     record_sim_step_history(eng.state(), b_act, r_act, id_to_name, hist_trackers)
+                    # Имитируем анимацию пустого слота (unknown) на 1 шаг после своего розыгрыша
+                    if domain_randomization and 1 <= b_act <= 2304:
+                        mask_p = 0.70 if dr_strong else 0.40
+                        masked_blue_slot = ((b_act - 1) // 576) if float(rng.random()) < mask_p else -1
+                    else:
+                        masked_blue_slot = -1
                     last_raw_obs, _, terms, truncs, infos = par.step({"blue": b_act, "red": r_act})
                     done_f = bool(terms["blue"] or truncs["blue"])
                     ob, cb = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)

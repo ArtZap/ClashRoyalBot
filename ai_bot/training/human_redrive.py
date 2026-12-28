@@ -485,6 +485,21 @@ def collect_redriven_dataset(
     return ds
 
 
+def _build_wincon_weight_table(wincon_weight: float, device: torch.device) -> torch.Tensor:
+    """Таблица весов по card_vocab_id: повышенный вес для винконов и тяжёлых спеллов (>=4 эл.)."""
+    from ai_bot.policy.encoder_v2 import CARD_VOCAB_SIZE, card_vocab_id
+    from ai_bot.state.card_db import load_db
+
+    tbl = torch.ones(CARD_VOCAB_SIZE, dtype=torch.float32)
+    if wincon_weight > 1.0:
+        for slug, info in load_db().items():
+            if info.has("win_con") or info.buildings_only or (info.kind == "spell" and info.cost >= 4):
+                cid = card_vocab_id(slug)
+                if 0 <= cid < CARD_VOCAB_SIZE:
+                    tbl[cid] = float(wincon_weight)
+    return tbl.to(device)
+
+
 def train_human_bc(
     model: UniversalClashNet,
     dataset: dict[str, np.ndarray],
@@ -494,6 +509,7 @@ def train_human_bc(
     batch_size: int = 512,
     lr: float = 3e-4,
     kl_coef: float = 0.0,
+    wincon_weight: float = 1.5,
     use_amp: bool = True,
     seed: int = 42,
 ) -> UniversalClashNet:
@@ -515,6 +531,7 @@ def train_human_bc(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     obs_keys = [k for k in dataset.keys() if k not in ("card_act", "pos_act")]
+    wincon_tbl = _build_wincon_weight_table(wincon_weight, device)
 
     def _batch(idxs: np.ndarray):
         ob = {k: torch.from_numpy(dataset[k][idxs]).to(device, non_blocking=True) for k in obs_keys}
@@ -537,8 +554,16 @@ def train_human_bc(
                 c_logits, p_logits, _ = model.forward_dict(ob)
             c_logits = c_logits.float()
             p_logits = p_logits.float()
-            c_loss = F.cross_entropy(c_logits, ca)
             played = (ca >= 1) & (ca <= 4)
+            if wincon_weight > 1.0 and "hand_card_ids" in ob:
+                sample_w = torch.ones_like(ca, dtype=torch.float32)
+                if played.any():
+                    p_slots = (ca[played] - 1).clamp(0, 3)
+                    p_cids = ob["hand_card_ids"][played].gather(1, p_slots.unsqueeze(1)).squeeze(1).long()
+                    sample_w[played] = wincon_tbl[p_cids.clamp(0, len(wincon_tbl) - 1)]
+                c_loss = (F.cross_entropy(c_logits, ca, reduction="none") * sample_w).mean()
+            else:
+                c_loss = F.cross_entropy(c_logits, ca)
             if played.any():
                 slots = (ca[played] - 1).clamp(0, 3)
                 sel_p = p_logits[played][torch.arange(int(played.sum()), device=device), slots]
@@ -643,6 +668,7 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--kl-coef", type=float, default=0.0, help="KL-якорь к --init-checkpoint при мягком Human Fine-Tune (например 0.15)")
+    ap.add_argument("--wincon-weight", type=float, default=1.5, help="Вес лосса для винконов и тяжёлых спеллов (>=4 эл.), чтобы сеть не залипала на 1-3 эл. цикле")
     ap.add_argument("--no-forms", action="store_true")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
@@ -701,6 +727,7 @@ def main() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         kl_coef=args.kl_coef,
+        wincon_weight=args.wincon_weight,
         use_amp=args.amp,
         seed=args.seed,
     )
