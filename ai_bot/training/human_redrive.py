@@ -23,10 +23,15 @@ import copy
 import json
 import multiprocessing as mp
 import re
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 import numpy as np
 import pyarrow.parquet as pq
