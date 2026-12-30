@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -55,6 +56,7 @@ DEFAULTS: dict = {
     "player_tag": "#22YPUC800V",
     "calibration": str(_DEFAULT_CALIB),
     "usb_vpn": True,
+    "laptop_cool": False,
     "policy": "neural",
     "checkpoint": str(MODELS_DIR / "policy_v7_2_best.pt") if (MODELS_DIR / "policy_v7_2_best.pt").exists() else str(_DEFAULT_CKPT),
     "temperature": 0.55,
@@ -218,6 +220,7 @@ class BotLauncherWindow(Gtk.Window):
 
         self.launch_cmd: list[str] | None = None
         self.launch_usb_vpn: bool = False
+        self.launch_laptop_cool: bool = False
         self.cfg = _load_preset()
         self._widgets: dict[str, Gtk.Widget] = {}
         self._syncing_account = False
@@ -277,6 +280,7 @@ class BotLauncherWindow(Gtk.Window):
         self._place_row(grid0, 1, "Устройство / калибровка:", calib_combo)
 
         self._add_switch(grid0, 2, "Запустить USB-VPN (gnirehtet)", "usb_vpn")
+        self._add_switch(grid0, 3, "Охлаждение ноутбука (no_turbo + GPU 1245 МГц)", "laptop_cool")
 
         # Отображение текущей колоды + 2 кнопки ручного обновления (по API или со вкладки Колода)
         deck_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -304,7 +308,7 @@ class BotLauncherWindow(Gtk.Window):
         deck_vbox.pack_start(self._deck_label, False, False, 0)
         deck_vbox.pack_start(deck_btns, False, False, 0)
         deck_vbox.pack_start(self._deck_status, False, False, 0)
-        self._place_row(grid0, 3, "Колода (8 карт):", deck_vbox)
+        self._place_row(grid0, 4, "Колода (8 карт):", deck_vbox)
 
         # 1. Секция «Модель и политика»
         sec1, grid1 = self._make_section("Модель и политика")
@@ -603,7 +607,39 @@ class BotLauncherWindow(Gtk.Window):
         _save_preset(cfg)
         self.launch_cmd = build_command(cfg)
         self.launch_usb_vpn = bool(cfg.get("usb_vpn", False))
+        self.launch_laptop_cool = bool(cfg.get("laptop_cool", False))
         self.destroy()
+
+
+def _set_laptop_cooling(enable: bool) -> bool:
+    """Включает/отключает охлаждение IdeaPad 5 Pro (intel_pstate no_turbo + nvidia-smi -lgc 1050,1245)."""
+    if enable:
+        script = (
+            "[ -w /sys/devices/system/cpu/intel_pstate/no_turbo ] "
+            "&& echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo || true; "
+            "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -lgc 1050,1245 >/dev/null || true"
+        )
+    else:
+        script = (
+            "[ -w /sys/devices/system/cpu/intel_pstate/no_turbo ] "
+            "&& echo 0 > /sys/devices/system/cpu/intel_pstate/no_turbo || true; "
+            "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -rgc >/dev/null || true"
+        )
+    # В терминале используем sudo (сначала без пароля, если кэш жив), в GUI-запуске — pkexec
+    if not enable:
+        res = subprocess.run(["sudo", "-n", "sh", "-c", script], check=False)
+        if res.returncode == 0:
+            return True
+    if sys.stdin.isatty() and shutil.which("sudo"):
+        res = subprocess.run(["sudo", "sh", "-c", script], check=False)
+        return res.returncode == 0
+    if shutil.which("pkexec"):
+        res = subprocess.run(["pkexec", "sh", "-c", script], check=False)
+        return res.returncode == 0
+    if shutil.which("sudo"):
+        res = subprocess.run(["sudo", "sh", "-c", script], check=False)
+        return res.returncode == 0
+    return False
 
 
 def main() -> None:
@@ -614,8 +650,25 @@ def main() -> None:
         if win.launch_usb_vpn and USB_VPN_SH.exists():
             print("[LAUNCHER] Поднимаю USB-VPN (gnirehtet)...")
             subprocess.run(["bash", str(USB_VPN_SH)], check=False)
+        cooling_applied = False
+        if win.launch_laptop_cool:
+            print("[LAUNCHER] Включаю охлаждение ноутбука (CPU no_turbo=1, GPU 1050..1245 МГц)...")
+            cooling_applied = _set_laptop_cooling(True)
+            if cooling_applied:
+                print("[LAUNCHER] Охлаждение ноутбука активировано (при выходе частоты вернутся в сток).")
+            else:
+                print("[LAUNCHER] WARN: не удалось применить охлаждение (отмена пароля или нет прав), продолжаю в обычном режиме.")
         print("[LAUNCHER] Запуск:", " ".join(shlex.quote(x) for x in win.launch_cmd))
-        os.execv(win.launch_cmd[0], win.launch_cmd)
+        if cooling_applied:
+            try:
+                subprocess.run(win.launch_cmd, check=False)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                print("[LAUNCHER] Возвращаю стоковые частоты CPU/GPU (no_turbo=0, nvidia-smi -rgc)...")
+                _set_laptop_cooling(False)
+        else:
+            os.execv(win.launch_cmd[0], win.launch_cmd)
 
 
 if __name__ == "__main__":
