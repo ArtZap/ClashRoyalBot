@@ -109,8 +109,8 @@ def _wbf_merge_same_class(boxes: list[tuple[np.ndarray, float, int]], iou_thr: f
 
 
 def cmd_record(args: argparse.Namespace) -> None:
+    from ai_bot.bridge.calibration import TabletCalibration
     from ai_bot.bridge.tablet import TabletBridge
-    from ai_bot.vision.calibration import TabletCalibration
 
     cal = TabletCalibration.load(args.calibration)
     session_dir = Path(args.raw_dir) / time.strftime("rec_%Y%m%d_%H%M%S")
@@ -233,7 +233,8 @@ def cmd_label(args: argparse.Namespace) -> None:
     n_val_sess = max(1, int(round(len(sessions) * args.val_ratio))) if len(sessions) > 1 else 0
     val_sessions = set(sessions[-n_val_sess:]) if n_val_sess > 0 else set()
 
-    stats = {"train": 0, "val": 0, "boxes": 0, "small_kept_temporal": 0, "small_dropped_noise": 0}
+    stats = {"train": 0, "val": 0, "boxes": 0, "dropped_no_tower": 0, "small_kept_temporal": 0, "small_dropped_noise": 0}
+    _ARENA_TOWERS = {"king-tower", "queen-tower", "cannoneer-tower", "dagger-duchess-tower"}
     for sess in sessions:
         imgs = sorted(list(sess.glob("*.jpg")) + list(sess.glob("*.png")))
         if not imgs:
@@ -242,7 +243,7 @@ def cmd_label(args: argparse.Namespace) -> None:
         # Проход 1: инференс учителя по всей сессии для темпоральной связности t±1
         sess_dets = []
         sess_hw = []
-        for p in imgs:
+        for idx_im, p in enumerate(imgs):
             bgr = cv2.imread(str(p))
             if bgr is None:
                 sess_dets.append([])
@@ -251,16 +252,21 @@ def cmd_label(args: argparse.Namespace) -> None:
             fused, hw = _infer_teacher_raw(models_info, bgr, args.teacher_imgsz, device, name2id)
             sess_dets.append(fused)
             sess_hw.append(hw)
+            if (idx_im + 1) % 500 == 0:
+                print(f"[LABEL] {sess.name}: {idx_im + 1}/{len(imgs)} frames inferred...", flush=True)
 
         # Проход 2: дифференцированный conf + темпоральная проверка 0.22..0.35 для мелких юнитов
         for i, p in enumerate(imgs):
             h, w = sess_hw[i]
             kept = []
+            has_tower = False
             for box, cf, cid in sess_dets[i]:
                 cname = id2name[cid]
                 thr = _conf_threshold_for(cname)
                 if cf < thr:
                     continue
+                if cname in _ARENA_TOWERS:
+                    has_tower = True
                 if cname in SMALL_UNIT_CLASSES and cf < 0.35:
                     # Проверяем t-1 или t+1 в радиусе 25 px
                     cx, cy = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
@@ -280,6 +286,10 @@ def cmd_label(args: argparse.Namespace) -> None:
                         continue
                     stats["small_kept_temporal"] += 1
                 kept.append((box, cf, cid))
+
+            if not has_tower:
+                stats["dropped_no_tower"] += 1
+                continue
 
             # Если нет подпапок-сессий, делаем блочный val-split (последние 15% кадров)
             eff_split = split
