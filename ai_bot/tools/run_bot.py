@@ -565,6 +565,8 @@ def main() -> None:
             if in_battle and elapsed_battle > 10.0 and menu_auto is not None:
                 menu_auto.mark_battle_active(towers)
             opp = tracker.update(ts, units, elixir_rate=elixir_rate) if in_battle else OpponentEstimate()
+            if in_battle:
+                detector.set_opponent_known_cards(opp.seen_cards)
             if in_battle and tracker.last_new_plays:
                 for p_card, p_x, p_y in tracker.last_new_plays:
                     recent_tracker.record(p_card, False, p_x, p_y, ts)

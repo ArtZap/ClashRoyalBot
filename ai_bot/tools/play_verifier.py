@@ -99,11 +99,13 @@ class PlayVerifier:
             return self._finish(p, "failed" if same_card else "unknown")
         if dropped >= need:
             return self._finish(p, "ok")
-        if same_card and not p.retried:
+        if same_card and not p.retried and p.cost > 1.0:
             p.retried = True
             p.ts = now  # следующая проверка — после повтора
             p.elixir_before = elixir_now
             return "retry"
+        if same_card and p.cost <= 1.0:
+            return self._finish(p, "unknown")
         if now - p.ts >= self.give_up_sec or p.retried and same_card:
             return self._finish(p, "failed")
         # эликсир не упал, но карта в слоте сменилась — вероятнее ошибка чтения эликсира, не повторяем

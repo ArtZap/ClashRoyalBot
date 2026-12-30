@@ -312,6 +312,7 @@ class ArenaDetector:
         self._ally_locked: set[int] = set()  # треки, рождённые в точке нашего розыгрыша
         self._enemy_locked: set[int] = set()  # треки, уверенно подтверждённые как enemy (не перекрасятся в ally)
         self._own_deck_units: set[str] | None = None  # разрешённые имена союзных юнитов по нашей колоде
+        self._opp_allowed_units: set[str] | None = None  # Dynamic 8-Card Opponent Lock (против галлюцинаций)
         self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
         self._prev_ally_pos: list[tuple[str, float, float]] = []  # (name, x, y) для наследования ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
@@ -410,6 +411,24 @@ class ArenaDetector:
                 allowed.add(c[:-1])
         self._own_deck_units = allowed
 
+    def set_opponent_known_cards(self, cards: list[str] | set[str] | tuple[str, ...] | None) -> None:
+        """Dynamic 8-Card Opponent Lock: когда известны все 8 карт врага, режем галлюцинации остальных ~130 классов."""
+        if not cards:
+            self._opp_allowed_units = None
+            return
+        cleaned = {canon(str(c)) for c in cards if c and str(c).lower() not in ("unknown", "?")}
+        if len(cleaned) < 8 or "mirror" in cleaned or "clone" in cleaned:
+            self._opp_allowed_units = None
+            return
+        allowed: set[str] = set()
+        for c in cleaned:
+            allowed.add(c)
+            if c in _CARD_SPAWN_UNITS:
+                allowed.update(_CARD_SPAWN_UNITS[c])
+            elif c.endswith("s") and len(c) > 3:
+                allowed.add(c[:-1])
+        self._opp_allowed_units = allowed
+
     def register_ally_spawn(
         self,
         tile_x: float,
@@ -430,6 +449,7 @@ class ArenaDetector:
         self._track_class_votes.clear()
         self._ally_locked.clear()
         self._enemy_locked.clear()
+        self._opp_allowed_units = None
         self._ally_spawns.clear()
         self._prev_ally_pos.clear()
         self._cached_preds.clear()
@@ -721,6 +741,17 @@ class ArenaDetector:
                             self._track_team_votes.pop(old_k, None)
                             self._ally_locked.discard(old_k)
                             self._enemy_locked.discard(old_k)
+
+            # Dynamic 8-Card Opponent Lock: если все 8 карт врага уже подтверждены, глушим галлюцинации остальных классов
+            if (
+                team == "enemy"
+                and self._opp_allowed_units is not None
+                and not is_arena_tower(name)
+                and name not in self._opp_allowed_units
+            ):
+                conf *= 0.15
+                if conf < self.conf:
+                    continue
 
             units.append(
                 UnitEntity(
