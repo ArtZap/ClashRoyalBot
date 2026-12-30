@@ -456,8 +456,8 @@ class NeuralPolicy(Policy):
         raw_action = decode_action_v2(c_id, p_id)
         final_action = sanitize_action(raw_action, state)
 
-        # Защита от слива атакующего заклинания в пустоту / уже разрушенную башню (без единой цели рядом)
-        if final_action.slot is not None and 0 <= final_action.slot < len(state.hand):
+        # Защита от слива атакующего заклинания в пустоту / уже разрушенную башню (отключена в pure_neural и при elx>=9.2)
+        if not self.pure_neural and state.ally_elixir < 9.2 and final_action.slot is not None and 0 <= final_action.slot < len(state.hand):
             chosen_sp = canon(state.hand[final_action.slot])
             dmg_spells = {"fireball", "arrows", "rocket", "lightning", "poison", "zap", "giant-snowball", "earthquake"}
             if chosen_sp in dmg_spells:

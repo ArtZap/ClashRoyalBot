@@ -820,9 +820,9 @@ def main() -> None:
                 )
                 is_active = has_enemy_combat or state_elixir >= 8.5
                 if fast_cv:
-                    target_period = (0.14 if is_eco_now else 0.11) if is_active else (0.26 if is_eco_now else 0.20)
+                    target_period = (0.18 if is_eco_now else 0.12) if is_active else (0.32 if is_eco_now else 0.22)
                 else:
-                    target_period = (0.22 if is_eco_now else 0.16) if is_active else (0.34 if is_eco_now else 0.26)
+                    target_period = (0.25 if is_eco_now else 0.18) if is_active else (0.38 if is_eco_now else 0.28)
                 battle_thermal_add = (0.06 if thermal.zone == "critical" else (0.03 if thermal.zone == "hot" else 0.0)) if is_eco_now else 0.0
                 spent_sec = (infer_ms + (decision_ms or 0.0)) / 1000.0
                 sleep_sec = max(0.015, target_period - spent_sec) + battle_thermal_add

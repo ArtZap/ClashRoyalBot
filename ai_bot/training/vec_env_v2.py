@@ -510,6 +510,13 @@ def _worker_loop(
     prev_ally_c = 0
     prev_enemy_c = 0
     prev_phi = 0.0
+    prev_cb = None
+    _WINCON_SLUGS = frozenset({
+        "hog-rider", "giant", "royal-giant", "golem", "lava-hound", "goblin-giant",
+        "electro-giant", "balloon", "ram-rider", "battle-ram", "royal-hogs",
+        "x-bow", "mortar", "goblin-barrel", "goblin-drill", "graveyard",
+        "elixir-golem", "wall-breakers", "skeleton-barrel", "miner", "pekka", "mega-knight",
+    })
     opp_trackers = (SimOpponentDeckTracker(), SimOpponentDeckTracker())
     vel_trackers = (SimVelocityTracker(), SimVelocityTracker())
     hist_trackers = (RecentPlayTracker(), RecentPlayTracker())
@@ -576,7 +583,7 @@ def _worker_loop(
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
-        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, delayed_blue_sim, masked_blue_slot
+        nonlocal cur_opp_kind, last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, prev_cb, delayed_blue_sim, masked_blue_slot
         cur_opp_kind = _pick_opponent()
         delayed_blue_sim = 0
         masked_blue_slot = -1
@@ -594,9 +601,12 @@ def _worker_loop(
                 continue
         obs_blue, can_blue = _encode_team(0, last_raw_obs["blue"].get("action_mask"), domain_randomization)
         prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c = _tower_hp_sum(can_blue.towers)
-        prev_phi = 0.20 * (prev_ally_c - prev_enemy_c) + 0.15 * (prev_ally_hp - prev_enemy_hp) + 0.015 * (
-            can_blue.ally_elixir - can_blue.opponent.elixir
+        prev_phi = (
+            0.22 * prev_ally_c - 0.20 * prev_enemy_c
+            + 0.15 * prev_ally_hp - 0.18 * prev_enemy_hp
+            + 0.015 * (can_blue.ally_elixir - can_blue.opponent.elixir)
         )
+        prev_cb = can_blue
         obs_red = None
         if cur_opp_kind == "selfplay":
             obs_red, _ = _encode_team(1, last_raw_obs["red"].get("action_mask"), False)
@@ -653,7 +663,7 @@ def _worker_loop(
                     red_sim = _compute_non_selfplay_red()
 
                 def _step_once(b_act: int, r_act: int) -> tuple[Any, Any, float, bool, dict[str, Any]]:
-                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, masked_blue_slot
+                    nonlocal last_raw_obs, prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, prev_cb, masked_blue_slot
                     record_sim_step_history(eng.state(), b_act, r_act, id_to_name, hist_trackers)
                     # Имитируем анимацию пустого слота (unknown) на 1 шаг после своего розыгрыша
                     if domain_randomization and 1 <= b_act <= 2304:
@@ -669,23 +679,36 @@ def _worker_loop(
                     dmg_taken = max(0.0, prev_ally_hp - ally_hp)
                     dc_ally = max(0, ally_c - prev_ally_c)
                     dc_enemy = max(0, enemy_c - prev_enemy_c)
-                    cur_phi = 0.20 * (ally_c - enemy_c) + 0.15 * (ally_hp - enemy_hp) + 0.015 * (
-                        cb.ally_elixir - cb.opponent.elixir
+                    cur_phi = (
+                        0.22 * ally_c - 0.20 * enemy_c
+                        + 0.15 * ally_hp - 0.18 * enemy_hp
+                        + 0.015 * (cb.ally_elixir - cb.opponent.elixir)
                     )
                     if reward_mode == "potential":
-                        # Potential-Based Reward Shaping (RoyaleLearn): gamma * Phi(s') - Phi(s) не искажает оптимум
-                        rew_f = (0.0 if done_f else 0.995 * cur_phi) - prev_phi
-                        win_bonus, leak_pen = 1.5, 0.001
+                        # Potential-Based Reward Shaping (RoyaleLearn): gamma * Phi(s') - Phi(s)
+                        rew_f = (0.0 if done_f else 0.997 * cur_phi) - prev_phi
+                        win_bonus, leak_pen = 1.5, 0.006
+                        # Универсальный налог на пустой лоу-эликсир спам (лечит цикловую ловушку на ЛЮБОЙ колоде)
+                        if 1 <= b_act <= 2304 and prev_cb is not None and prev_cb.ally_elixir < 4.5:
+                            p_slot = (b_act - 1) // 576
+                            p_card = prev_cb.hand[p_slot] if p_slot < len(prev_cb.hand) else ""
+                            if p_card not in _WINCON_SLUGS:
+                                has_threat = any(
+                                    u.team == "enemy" and u.y >= 15.5
+                                    for u in prev_cb.units
+                                )
+                                if not has_threat:
+                                    rew_f -= 0.015 * (4.5 - float(prev_cb.ally_elixir))
                     elif reward_mode == "win":
                         rew_f = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                         win_bonus, leak_pen = 1.0, 0.001
                     else:
                         rew_f = 0.25 * (dmg_dealt - dmg_taken) + 0.25 * (dc_ally - dc_enemy)
                         win_bonus, leak_pen = 1.5, 0.002
-                    if cb.ally_elixir >= 9.95:
+                    if cb.ally_elixir >= 9.75:
                         rew_f -= leak_pen
-                    prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi = (
-                        ally_hp, enemy_hp, ally_c, enemy_c, cur_phi,
+                    prev_ally_hp, prev_enemy_hp, prev_ally_c, prev_enemy_c, prev_phi, prev_cb = (
+                        ally_hp, enemy_hp, ally_c, enemy_c, cur_phi, cb,
                     )
                     e_info: dict[str, Any] = {}
                     if done_f:

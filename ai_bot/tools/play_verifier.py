@@ -79,15 +79,17 @@ class PlayVerifier:
 
     def expected_drop(self, p: PendingPlay, now: float, elixir_now: float) -> float:
         regen = (now - p.ts) * BASE_ELIXIR_PER_SEC * max(1, p.rate)
-        return (p.elixir_before + regen) - elixir_now
+        # Эликсир в игре не растёт выше 10.0 (иначе на 9.5+ эликсира expected_drop завышался)
+        return min(10.0, p.elixir_before + regen) - elixir_now
 
     def check(self, now: float, elixir_now: float, hand_slot_card: str | None) -> str | None:
         """None — ещё рано/нет pending; 'ok' | 'retry' | 'failed' | 'unknown'."""
         p = self.pending
-        if p is None or now - p.ts < self.check_after_sec:
+        min_wait = max(self.check_after_sec, 1.1) if p is not None and p.cost <= 1.0 else self.check_after_sec
+        if p is None or now - p.ts < min_wait:
             return None
         dropped = self.expected_drop(p, now, elixir_now)
-        need = max(0.5, p.cost - self.tolerance)
+        need = 0.35 if p.cost <= 1.0 else max(0.5, p.cost - self.tolerance)
         same_card = hand_slot_card is not None and hand_slot_card == p.card
         if len(self._queue) > 1:
             # Падение эликсира могло прийти от соседнего розыгрыша: нужен и уход карты из слота.
