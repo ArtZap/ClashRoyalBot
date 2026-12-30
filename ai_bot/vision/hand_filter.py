@@ -32,6 +32,7 @@ class HandStabilizer:
         self._last_confirm_ts: list[float] = [-1e9] * self.slots
         self._blocked: list[str | None] = [None] * self.slots
         self._blocked_ts: list[float] = [0.0] * self.slots
+        self._pending_next: list[str | None] = [None] * self.slots
         self._last_ts: float | None = None
 
     @property
@@ -42,23 +43,39 @@ class HandStabilizer:
     def last_is_hero(self) -> list[bool]:
         return list(self._stable_hero)
 
-    def notify_played(self, slot: int, ts: float) -> None:
+    def notify_played(self, slot: int, ts: float, next_card: str | None = None) -> None:
         """Слот только что сыграли: сбрасываем его и игнорируем старую карту, пока не придёт новая."""
         if not (0 <= slot < self.slots):
             return
         old = self._stable[slot]
         self._blocked[slot] = old if old != UNKNOWN else self._blocked[slot]
         self._blocked_ts[slot] = ts
+        self._pending_next[slot] = (
+            next_card if (next_card and next_card != UNKNOWN and next_card != old) else None
+        )
         self._stable[slot] = UNKNOWN
         self._stable_evo[slot] = False
         self._stable_hero[slot] = False
         self._hist[slot].clear()
         self._last_confirm_ts[slot] = -1e9
 
+    def confirm_played(self, slot: int, ts: float) -> None:
+        """Розыгрыш подтверждён списанием эликсира: можно безопасно подставить next_card вместо unknown."""
+        if not (0 <= slot < self.slots):
+            return
+        nxt = self._pending_next[slot]
+        self._pending_next[slot] = None
+        if not nxt or nxt == UNKNOWN:
+            return
+        if self._stable[slot] == UNKNOWN and nxt not in self._stable:
+            self._stable[slot] = nxt
+            self._last_confirm_ts[slot] = ts
+
     def unblock(self, slot: int) -> None:
         """Розыгрыш не прошёл (карта осталась в слоте) — снова принимаем её."""
         if 0 <= slot < self.slots:
             self._blocked[slot] = None
+            self._pending_next[slot] = None
 
     def update(
         self,

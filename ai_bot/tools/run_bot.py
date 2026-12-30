@@ -212,6 +212,7 @@ def main() -> None:
         print(f"[DECK PRIOR] колода из collection.json: {', '.join(deck_allowed)}")
     hand_stab = HandStabilizer()
     own_cycle = OwnCycleTracker(deck=deck_allowed, normalize=_slug)
+    detector.set_own_deck(deck_allowed)
     anomaly = AnomalyDumper(ROOT / "ai_bot" / "logs" / "anomalies") if args.dump_anomalies == "on" else None
     tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
     recent_tracker = RecentPlayTracker()
@@ -357,6 +358,7 @@ def main() -> None:
                     if len(deck) == 8:
                         live_deck.set_deck(deck, unlocked)
                         own_cycle.set_deck(deck)
+                        detector.set_own_deck(deck)
                         hand_stab.reset()
                         note = f"DECK API OK: {', '.join(deck[:3])}..."
                         print(f"[DECK UI] Обновлено по API ({sync_tag}): {', '.join(deck)}")
@@ -369,6 +371,7 @@ def main() -> None:
                     if len(deck) == 8:
                         live_deck.set_deck(deck)
                         own_cycle.set_deck(deck)
+                        detector.set_own_deck(deck)
                         hand_stab.reset()
                         note = f"DECK SCREEN OK: {', '.join(deck[:3])}..."
                         print(f"[DECK UI] Считано с экрана: {', '.join(deck)} ({msg})")
@@ -521,8 +524,10 @@ def main() -> None:
                 updated_deck = live_deck.observe(hand)
                 if live_deck._mismatch_detected and not was_mismatch:
                     own_cycle.set_deck(None)
+                    detector.set_own_deck(None)
                 elif updated_deck is not None:
                     own_cycle.set_deck(updated_deck)
+                    detector.set_own_deck(updated_deck)
             if in_battle:
                 deduced_next = own_cycle.update(hand)
                 vis_next = hand_rec.recognize_next_card(frame, cal, allowed=cur_allowed, exclude=hand)
@@ -618,13 +623,15 @@ def main() -> None:
                 verdict = verifier.check(time.perf_counter(), elixir, raw_slot_card)
                 if verdict is not None:
                     frame_verdict = {"card": pend.card, "verdict": verdict}
-                if verdict == "ok" and elixir_filter is not None:
-                    elixir_filter.on_play(pend.cost, pend.ts)
-                    state_elixir = state.ally_elixir = round(elixir_filter.value, 2)
+                if verdict == "ok":
+                    hand_stab.confirm_played(pend.slot, time.perf_counter())
+                    if elixir_filter is not None:
+                        elixir_filter.on_play(pend.cost, pend.ts)
+                        state_elixir = state.ally_elixir = round(elixir_filter.value, 2)
                 if verdict == "retry" and not is_dry:
                     print(f"[VERIFY] {pend.card}: эликсир не упал и карта в слоте -> повторяю тап один раз")
                     bridge.play_card_async(slot=pend.slot, tile_x=pend.x, tile_y=pend.y, mode=args.play_mode)
-                    hand_stab.notify_played(pend.slot, time.perf_counter())
+                    hand_stab.notify_played(pend.slot, time.perf_counter(), next_card=next_card)
                     last_action_ts = time.perf_counter()
                     if elixir_filter is not None:
                         elixir_filter.expect_play(pend.cost, pend.ts)
@@ -694,7 +701,7 @@ def main() -> None:
                             tile_y=action.tile_y,
                             mode=args.play_mode,
                         )
-                        hand_stab.notify_played(action.slot, time.perf_counter())
+                        hand_stab.notify_played(action.slot, time.perf_counter(), next_card=next_card)
                         tap_ts = time.perf_counter()
                         if verifier is not None:
                             verifier.register(
@@ -796,21 +803,33 @@ def main() -> None:
                 shared["value_est"] = val_est
                 shared["action_conf"] = act_conf
 
-            # В бою без длинных тепловых пауз: при чередовании 2xYOLOv8l (~75-80мс) держим ~3.8-4.2 FPS в ECO
-            # с мягкой добавкой при hot/critical, чтобы MX450 не сидела постоянно на 90C
-            if fast_cv:
-                base_sleep = (0.15 if in_battle else 0.70) if is_eco_now else (0.06 if in_battle else 0.40)
-            else:
-                base_sleep = (0.24 if in_battle else 0.90) if is_eco_now else (0.14 if in_battle else 0.50)
+            # Адаптивный пейсинг инференса (снижает нагрев MX450 с 90C до ~75-80C без потери реакции):
+            # - спокойное поле (нет вражеских боевых юнитов и elx < 8.5) -> ~4 Гц (период 0.25с)
+            # - активный бой (враг на поле или elx >= 8.5) -> ~7-8 Гц (период 0.135с в ECO / 0.11с без ECO)
             extra = thermal.extra_sleep()
             if thermal.zone != last_thermal_zone[0]:
                 last_thermal_zone[0] = thermal.zone
                 print(
                     f"[THERMAL] zone={thermal.zone} gpu={thermal.temps.gpu} cpu={thermal.temps.cpu} "
-                    f"(imgsz={detector.imgsz}, мягкое охлаждение в бою)"
+                    f"(imgsz={detector.imgsz}, адаптивный пейсинг)"
                 )
-            battle_thermal_add = (0.08 if thermal.zone == "critical" else (0.04 if thermal.zone == "hot" else 0.0)) if is_eco_now else 0.0
-            time.sleep(base_sleep + (battle_thermal_add if in_battle else extra))
+            if in_battle:
+                _bar_or_tower = {"queen-tower", "king-tower", "tower-bar", "king-tower-bar", "dagger-duchess-tower-bar", "cannoneer-tower", "dagger-duchess-tower"}
+                has_enemy_combat = any(
+                    u.team == "enemy" and u.name.lower() not in _bar_or_tower for u in units
+                )
+                is_active = has_enemy_combat or state_elixir >= 8.5
+                if fast_cv:
+                    target_period = (0.14 if is_eco_now else 0.11) if is_active else (0.26 if is_eco_now else 0.20)
+                else:
+                    target_period = (0.22 if is_eco_now else 0.16) if is_active else (0.34 if is_eco_now else 0.26)
+                battle_thermal_add = (0.06 if thermal.zone == "critical" else (0.03 if thermal.zone == "hot" else 0.0)) if is_eco_now else 0.0
+                spent_sec = (infer_ms + (decision_ms or 0.0)) / 1000.0
+                sleep_sec = max(0.015, target_period - spent_sec) + battle_thermal_add
+                time.sleep(sleep_sec)
+            else:
+                idle_base = (0.70 if fast_cv else 0.90) if is_eco_now else (0.40 if fast_cv else 0.50)
+                time.sleep(idle_base + extra)
 
     # На вытянутых телефонах 9:20 (POCO 1080x2400) max_size=1000 режет ширину арены до 421 px;
     # 1440 даёт 648x1440 (ширина арены ~606 px) — чёткая картинка без апскейла мыла при ленивой BGR-конвертации

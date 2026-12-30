@@ -55,6 +55,49 @@ _UI_DROP_BEFORE_NMS: set[str] = {
 }
 DROP_NON_COMBAT_CLASSES |= _UI_DROP_BEFORE_NMS
 _BAR_CLASSES: set[str] = {"bar", "bar-level", "tower-bar", "king-tower-bar", "dagger-duchess-tower-bar"}
+
+# Карта дополнительных юнитов, которые может порождать карта из нашей колоды (для deck-whitelist)
+_CARD_SPAWN_UNITS: dict[str, tuple[str, ...]] = {
+    "skeletons": ("skeleton", "skeletons"),
+    "skeleton-army": ("skeleton", "skeletons"),
+    "archers": ("archer", "archers"),
+    "goblins": ("goblin", "goblins"),
+    "spear-goblins": ("spear-goblin", "spear-goblins"),
+    "goblin-gang": ("goblin", "goblins", "spear-goblin", "spear-goblins"),
+    "goblin-barrel": ("goblin", "goblins"),
+    "goblin-drill": ("goblin", "goblins", "goblin-drill"),
+    "goblin-giant": ("goblin-giant", "spear-goblin", "spear-goblins"),
+    "goblin-hut": ("goblin-hut", "spear-goblin", "spear-goblins"),
+    "barbarians": ("barbarian", "barbarians"),
+    "elite-barbarians": ("elite-barbarian", "elite-barbarians"),
+    "barbarian-barrel": ("barbarian", "barbarians"),
+    "barbarian-hut": ("barbarian-hut", "barbarian", "barbarians"),
+    "battle-ram": ("battle-ram", "barbarian", "barbarians"),
+    "minions": ("minion", "minions"),
+    "minion-horde": ("minion", "minions"),
+    "bats": ("bat", "bats"),
+    "witch": ("witch", "skeleton", "skeletons"),
+    "night-witch": ("night-witch", "bat", "bats"),
+    "mother-witch": ("mother-witch", "cursed-hog", "royal-hog", "royal-hogs"),
+    "tombstone": ("tombstone", "skeleton", "skeletons"),
+    "graveyard": ("graveyard", "skeleton", "skeletons"),
+    "skeleton-barrel": ("skeleton-barrel", "skeleton", "skeletons"),
+    "skeleton-king": ("skeleton-king", "skeleton", "skeletons"),
+    "golem": ("golem", "golemite"),
+    "elixir-golem": ("elixir-golem", "elixir-golemite", "elixir-blob"),
+    "lava-hound": ("lava-hound", "lava-pup", "lava-pups"),
+    "furnace": ("furnace", "fire-spirit"),
+    "rascals": ("rascals", "rascal-boy", "rascal-girl"),
+    "phoenix": ("phoenix", "phoenix-egg"),
+    "little-prince": ("little-prince", "guardian"),
+    "three-musketeers": ("musketeer", "three-musketeers"),
+    "royal-recruits": ("royal-recruit", "royal-recruits"),
+    "royal-hogs": ("royal-hog", "royal-hogs"),
+    "wall-breakers": ("wall-breaker", "wall-breakers"),
+    "skeleton-dragons": ("skeleton-dragon", "skeleton-dragons"),
+    "zappies": ("zappy", "zappies"),
+    "guards": ("guard", "guards"),
+}
 # Сколько секунд после тапа ищем рождение своего юнита и в каком радиусе (тайлы) от точки постановки
 ALLY_SPAWN_WINDOW_SEC = (0.2, 1.8)
 ALLY_SPAWN_RADIUS = 2.6
@@ -267,6 +310,8 @@ class ArenaDetector:
         self._track_team_votes: dict[int, int] = {}  # track_id -> баланс голосов (>0 enemy, <0 ally)
         self._track_class_votes: dict[int, dict[str, float]] = {}  # track_id -> {canon_name: score}
         self._ally_locked: set[int] = set()  # треки, рождённые в точке нашего розыгрыша
+        self._enemy_locked: set[int] = set()  # треки, уверенно подтверждённые как enemy (не перекрасятся в ally)
+        self._own_deck_units: set[str] | None = None  # разрешённые имена союзных юнитов по нашей колоде
         self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
         self._prev_ally_pos: list[tuple[str, float, float]] = []  # (name, x, y) для наследования ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
@@ -339,6 +384,31 @@ class ArenaDetector:
             cid for cid, nm in self.idx2unit.items() if str(nm).lower() in _BAR_CLASSES
         }
         self._bar_ids_t = torch.tensor(sorted(self._bar_global_ids), dtype=torch.long, device=self.device)
+        tower_bar_ids = {
+            cid
+            for cid, nm in self.idx2unit.items()
+            if str(nm).lower() in _BAR_CLASSES or is_arena_tower(str(nm))
+        }
+        self._tower_and_bar_ids_t = torch.tensor(sorted(tower_bar_ids), dtype=torch.long, device=self.device)
+
+    def set_own_deck(self, cards: list[str] | set[str] | tuple[str, ...] | None) -> None:
+        """Задаёт нашу текущую колоду для жёсткой фильтрации ложных ally (чужой Giant/Witch/Valk никогда не ally)."""
+        if not cards:
+            self._own_deck_units = None
+            return
+        cleaned = {canon(str(c)) for c in cards if c and str(c).lower() != "unknown"}
+        if len(cleaned) < 4 or "mirror" in cleaned or "clone" in cleaned:
+            # Слишком мало известных карт или есть Mirror/Clone — не ограничиваем жёстко
+            self._own_deck_units = None
+            return
+        allowed: set[str] = set()
+        for c in cleaned:
+            allowed.add(c)
+            if c in _CARD_SPAWN_UNITS:
+                allowed.update(_CARD_SPAWN_UNITS[c])
+            elif c.endswith("s") and len(c) > 3:
+                allowed.add(c[:-1])
+        self._own_deck_units = allowed
 
     def register_ally_spawn(
         self,
@@ -359,6 +429,7 @@ class ArenaDetector:
         self._track_team_votes.clear()
         self._track_class_votes.clear()
         self._ally_locked.clear()
+        self._enemy_locked.clear()
         self._ally_spawns.clear()
         self._prev_ally_pos.clear()
         self._cached_preds.clear()
@@ -445,17 +516,17 @@ class ArenaDetector:
 
         if self.alternate and len(self.models) >= 2:
             cur_idx = run_indices[0]
-            cur_ids = self._model_ids_t[cur_idx]
             for other_idx in range(len(self.models)):
                 if other_idx == cur_idx or other_idx not in self._cached_preds:
                     continue
                 cached_t, cached_geom = self._cached_preds[other_idx]
                 if cached_geom != geom_key or cached_t.numel() == 0:
                     continue
-                # Берём из кэша только классы, которых нет в текущей модели (башни и полоски всегда свежие)
-                excl_mask = ~torch.isin(cached_t[:, 5].long(), cur_ids)
-                if excl_mask.any():
-                    all_preds.append(cached_t[excl_mask])
+                # Подмешиваем ВСЕ боевые юниты из прошлого прогона соседней модели (башни и бары всегда свежие).
+                # Двухэтапный NMS (0.45 intra-class) сам схлопнет дубликаты, а юниты больше не мигают через кадр!
+                combat_mask = ~torch.isin(cached_t[:, 5].long(), self._tower_and_bar_ids_t)
+                if combat_mask.any():
+                    all_preds.append(cached_t[combat_mask])
 
         if not all_preds:
             return [], []
@@ -596,40 +667,60 @@ class ArenaDetector:
                 continue
 
             model_team = "enemy" if int(round(bel)) == 1 else "ally"
-            team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
-            if tid is not None:
-                is_new_track = tid not in self._track_team_votes
-                if is_new_track and now is not None and self._ally_spawns:
-                    for sx, sy, t_from, t_until in self._ally_spawns:
-                        if t_from <= now <= t_until:
-                            if ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5 <= ALLY_SPAWN_RADIUS:
+            # Жёсткий deck-whitelist: если юнита нет в нашей колоде (и не башня) — он физически НЕ может быть ally
+            forced_enemy = (
+                self._own_deck_units is not None
+                and not is_arena_tower(name)
+                and name not in self._own_deck_units
+            )
+            if forced_enemy:
+                team = "enemy"
+                if tid is not None:
+                    self._ally_locked.discard(tid)
+                    self._enemy_locked.add(tid)
+                    self._track_team_votes[tid] = 6
+            else:
+                team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
+                if tid is not None:
+                    is_new_track = tid not in self._track_team_votes
+                    if is_new_track and now is not None and self._ally_spawns:
+                        for sx, sy, t_from, t_until in self._ally_spawns:
+                            if t_from <= now <= t_until:
+                                if ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5 <= ALLY_SPAWN_RADIUS:
+                                    self._ally_locked.add(tid)
+                                    self._enemy_locked.discard(tid)
+                                    self._track_team_votes[tid] = -ALLY_LOCK_VOTE
+                                    break
+                    # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни) — наследуем ally
+                    if is_new_track and tid not in self._ally_locked and self._prev_ally_pos:
+                        for p_nm, px, py in self._prev_ally_pos:
+                            if p_nm == name and ((tx - px) ** 2 + (ty - py) ** 2) ** 0.5 <= 3.0:
                                 self._ally_locked.add(tid)
                                 self._track_team_votes[tid] = -ALLY_LOCK_VOTE
                                 break
-                # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни) — наследуем ally
-                if is_new_track and tid not in self._ally_locked and self._prev_ally_pos:
-                    for p_nm, px, py in self._prev_ally_pos:
-                        if p_nm == name and ((tx - px) ** 2 + (ty - py) ** 2) ** 0.5 <= 3.0:
-                            self._ally_locked.add(tid)
-                            self._track_team_votes[tid] = -ALLY_LOCK_VOTE
-                            break
 
-                if tid in self._ally_locked:
-                    team = "ally"
-                else:
-                    if is_new_track and ty < 9.5:
-                        prev_v = 2
+                    if tid in self._ally_locked:
+                        team = "ally"
+                    elif tid in self._enemy_locked:
+                        team = "enemy"
                     else:
-                        prev_v = self._track_team_votes.get(tid, 0)
-                    vote = prev_v + (1 if team == "enemy" else -1)
-                    vote = max(-6, min(6, vote))
-                    self._track_team_votes[tid] = vote
-                    team = "enemy" if vote > 0 else ("ally" if vote < 0 else team)
+                        if is_new_track and ty < 9.5:
+                            prev_v = 2
+                        else:
+                            prev_v = self._track_team_votes.get(tid, 0)
+                        vote = prev_v + (1 if team == "enemy" else -1)
+                        vote = max(-6, min(6, vote))
+                        self._track_team_votes[tid] = vote
+                        # Замораживаем enemy при >=3 подтверждениях, чтобы вражеский юнит на нашей половине не стал ally
+                        if vote >= 3:
+                            self._enemy_locked.add(tid)
+                        team = "enemy" if vote > 0 else ("ally" if vote < 0 else team)
 
-                if len(self._track_team_votes) > 256:
-                    for old_k in list(self._track_team_votes.keys())[:128]:
-                        self._track_team_votes.pop(old_k, None)
-                        self._ally_locked.discard(old_k)
+                    if len(self._track_team_votes) > 256:
+                        for old_k in list(self._track_team_votes.keys())[:128]:
+                            self._track_team_votes.pop(old_k, None)
+                            self._ally_locked.discard(old_k)
+                            self._enemy_locked.discard(old_k)
 
             units.append(
                 UnitEntity(
