@@ -98,6 +98,19 @@ _CARD_SPAWN_UNITS: dict[str, tuple[str, ...]] = {
     "zappies": ("zappy", "zappies"),
     "guards": ("guard", "guards"),
 }
+# Карты высоких арен (легендарки/чемпионы), которые часто галлюцинируются на низких/средних аренах.
+# Используются для Soft Arena Mask: не обнуляем (в 5-15% боёв бывают акционные/перенесённые карты),
+# а требуем повышенную уверенность (conf >= 0.65).
+HIGH_ARENA_CARD_UNLOCK: dict[str, int] = {
+    "princess": 11, "the-log": 11, "miner": 11, "ram-rider": 10, "mega-knight": 11,
+    "inferno-dragon": 11, "electro-wizard": 11, "sparky": 11, "lava-hound": 10,
+    "ice-wizard": 12, "phoenix": 12, "graveyard": 12,
+    "bandit": 13, "royal-ghost": 12, "magic-archer": 13,
+    "night-witch": 14, "lumberjack": 14, "fisherman": 15, "mother-witch": 15,
+    "golden-knight": 16, "skeleton-king": 16, "mighty-miner": 17,
+    "archer-queen": 17, "monk": 18, "little-prince": 18, "goblinstein": 18,
+}
+
 # Сколько секунд после тапа ищем рождение своего юнита и в каком радиусе (тайлы) от точки постановки
 ALLY_SPAWN_WINDOW_SEC = (0.2, 1.8)
 ALLY_SPAWN_RADIUS = 2.6
@@ -392,6 +405,8 @@ class ArenaDetector:
         self._enemy_locked: set[int] = set()  # треки, уверенно подтверждённые как enemy (не перекрасятся в ally)
         self._own_deck_units: set[str] | None = None  # разрешённые имена союзных юнитов по нашей колоде
         self._opp_allowed_units: set[str] | None = None  # Dynamic 8-Card Opponent Lock (против галлюцинаций)
+        self._soft_arena_penalized: set[str] = set()  # Soft Arena Mask: карты выше arena+1 требуют повышенный conf
+        self._soft_arena_min_conf: float = 0.65
         self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
         self._prev_ally_pos: list[tuple[str, float, float]] = []  # (name, x, y) для наследования ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
@@ -531,6 +546,17 @@ class ArenaDetector:
             elif c.endswith("s") and len(c) > 3:
                 allowed.add(c[:-1])
         self._opp_allowed_units = allowed
+
+    def set_arena_cap(self, arena: int | None, min_conf: float = 0.65) -> None:
+        """Soft Arena Mask: для карт выше arena+1 не обнуляет скор, а требует conf >= min_conf."""
+        if arena is None:
+            self._soft_arena_penalized = set()
+            return
+        cap = int(arena) + 1
+        self._soft_arena_min_conf = float(min_conf)
+        self._soft_arena_penalized = {
+            canon(card) for card, unlock in HIGH_ARENA_CARD_UNLOCK.items() if unlock > cap
+        }
 
     def register_ally_spawn(
         self,
@@ -859,6 +885,16 @@ class ArenaDetector:
                             self._track_team_votes.pop(old_k, None)
                             self._ally_locked.discard(old_k)
                             self._enemy_locked.discard(old_k)
+
+            # Soft Arena Mask: карты выше arena+1 не обнуляем (акционные/перенесённые), но требуем conf >= 0.65
+            if (
+                team == "enemy"
+                and self._soft_arena_penalized
+                and name in self._soft_arena_penalized
+                and (self._opp_allowed_units is None or name not in self._opp_allowed_units)
+                and conf < self._soft_arena_min_conf
+            ):
+                continue
 
             # Dynamic 8-Card Opponent Lock: если все 8 карт врага уже подтверждены, глушим галлюцинации остальных классов
             if (

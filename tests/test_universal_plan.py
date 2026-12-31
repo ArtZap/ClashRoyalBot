@@ -7,18 +7,24 @@ import tempfile
 import pathlib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tests.test_patch_pack import _install_fake_db  # noqa: E402
-
-_install_fake_db()
+from tests.test_patch_pack import _make_fake_db  # noqa: E402
 
 from ai_bot.policy.roles import AIR, ANTI_TANK_THREAT, DEF_BUILDING, HEAVY, WINCON  # noqa: E402
 from ai_bot.state.card_db import CardInfo  # noqa: E402
 from ai_bot.state import card_db  # noqa: E402
 from ai_bot.state.schema import CanonicalState, OpponentEstimate  # noqa: E402
 from ai_bot.tools.thermal_guard import ThermalGuard, Temps, zone  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _patch_card_db(monkeypatch):
+    db = _make_fake_db()
+    monkeypatch.setattr(card_db, "load_db", lambda: db)
 
 
 def test_role_sets_canonicalise_names():
@@ -75,9 +81,11 @@ def test_naked_giant_not_played_against_known_counter(tmp_path):
 
 
 def test_thermal_zones_and_throttling():
-    assert zone(Temps(60, 60)) == "ok" and zone(Temps(73, 60)) == "warm"
-    assert zone(Temps(79, 60)) == "hot" and zone(Temps(60, 93)) == "critical" and zone(Temps(None, None)) == "ok"
-    seq = iter([Temps(60, 60), Temps(80, 70), Temps(86, 70)])
+    from ai_bot.tools.thermal_guard import CPU_CRIT, GPU_CRIT, GPU_HOT, GPU_WARM
+
+    assert zone(Temps(60, 60)) == "ok" and zone(Temps(GPU_WARM + 1, 60)) == "warm"
+    assert zone(Temps(GPU_HOT + 1, 60)) == "hot" and zone(Temps(60, CPU_CRIT + 1)) == "critical" and zone(Temps(None, None)) == "ok"
+    seq = iter([Temps(60, 60), Temps(GPU_HOT + 1, 70), Temps(GPU_CRIT + 1, 70)])
     g = ThermalGuard(poll_sec=5.0, reader=lambda: next(seq))
     assert g.extra_sleep(now=0.0) == 0.0
     assert g.extra_sleep(now=1.0) == 0.0            # не опрашиваем чаще poll_sec

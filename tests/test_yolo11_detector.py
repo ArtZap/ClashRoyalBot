@@ -56,3 +56,20 @@ def test_yolo11s_pt_and_onnx_detect_smoke() -> None:
     assert det_onnx.imgsz == (736, 480)
     units_onnx, _ = det_onnx.detect(frame, cal)
     assert isinstance(units_onnx, list)
+
+
+def test_soft_arena_mask_config() -> None:
+    det = ArenaDetector.__new__(ArenaDetector)
+    det._soft_arena_penalized = set()
+    det._soft_arena_min_conf = 0.65
+
+    det.set_arena_cap(8, min_conf=0.65)
+    assert "archer-queen" in det._soft_arena_penalized
+    assert "mega-knight" in det._soft_arena_penalized
+    assert "hog-rider" not in det._soft_arena_penalized
+
+    det.set_arena_cap(18)
+    assert len(det._soft_arena_penalized) == 0
+
+    det.set_arena_cap(None)
+    assert len(det._soft_arena_penalized) == 0

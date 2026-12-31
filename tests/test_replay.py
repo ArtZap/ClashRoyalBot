@@ -6,13 +6,19 @@ import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_bot.state import card_db  # noqa: E402
 from ai_bot.state.card_db import CardInfo  # noqa: E402
 
 _DB = {"giant": CardInfo(slug="giant", kind="troop", cost=5, roles=["win_con", "slow_win_con", "tank"])}
-card_db.load_db = lambda: _DB  # фейковая БД карт
+
+
+@pytest.fixture(autouse=True)
+def _patch_card_db(monkeypatch):
+    monkeypatch.setattr(card_db, "load_db", lambda: _DB)
 
 from ai_bot.policy.params import UniversalParams  # noqa: E402
 from ai_bot.policy.universal import UniversalPolicy  # noqa: E402

@@ -125,6 +125,7 @@ def main() -> None:
     parser.add_argument("--play-mode", choices=["tap", "drag"], default="tap")
     parser.add_argument("--imgsz", type=_parse_imgsz, default=640, help="Размер входа YOLO: число (640, 736) или HxW (736x480)")
     parser.add_argument("--conf", type=float, default=0.38)
+    parser.add_argument("--arena", type=int, default=None, help="Текущая арена аккаунта для Soft Arena Mask (карты выше arena+1 требуют conf>=0.65)")
     parser.add_argument("--auto-menu", action="store_true", help="Авто-ОК после боя, сбор наград, прокачка 8 карт колоды и старт нового боя")
     parser.add_argument("--record", action="store_true", help="Писать лог состояний и действий в JSONL")
     parser.add_argument(
@@ -222,6 +223,9 @@ def main() -> None:
     hand_stab = HandStabilizer()
     own_cycle = OwnCycleTracker(deck=deck_allowed, normalize=_slug)
     detector.set_own_deck(deck_allowed)
+    if args.arena is not None:
+        detector.set_arena_cap(args.arena)
+        print(f"[ARENA MASK] Soft Arena Mask: arena={args.arena} (карты > arena+1 требуют conf>=0.65)")
     anomaly = AnomalyDumper(ROOT / "ai_bot" / "logs" / "anomalies") if args.dump_anomalies == "on" else None
     tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
     recent_tracker = RecentPlayTracker()

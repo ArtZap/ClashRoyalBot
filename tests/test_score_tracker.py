@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_bot.state import card_db  # noqa: E402
@@ -13,7 +15,11 @@ _DB = {
     "musketeer": CardInfo(slug="musketeer", kind="troop", cost=4, count=1),
     "minions": CardInfo(slug="minions", kind="troop", cost=3, count=3),
 }
-card_db.load_db = lambda: _DB  # фейковая БД карт
+
+
+@pytest.fixture(autouse=True)
+def _patch_card_db(monkeypatch):
+    monkeypatch.setattr(card_db, "load_db", lambda: _DB)
 
 from ai_bot.policy.universal import UniversalPolicy, game_mode  # noqa: E402
 from ai_bot.state.schema import CanonicalState, TowerState, UnitEntity  # noqa: E402

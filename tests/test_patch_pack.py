@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -20,16 +22,26 @@ from ai_bot.state.card_db import CardInfo  # noqa: E402
 from ai_bot.state.tracker import CARD_ELIXIR_COST  # noqa: E402
 
 
-def _install_fake_db() -> None:
+def _make_fake_db() -> dict[str, CardInfo]:
     """Мини-БД карт из таблицы цен трекера (cards.json симулятора в тестах не нужен)."""
     db = {slug: CardInfo(slug=slug, kind="troop", cost=int(c)) for slug, c in CARD_ELIXIR_COST.items()}
     for sp in ("fireball", "arrows", "zap", "the-log", "giant-snowball", "poison", "rocket", "lightning"):
         if sp in db:
             db[sp] = CardInfo(slug=sp, kind="spell", cost=db[sp].cost)
+    return db
+
+
+def _install_fake_db() -> dict[str, CardInfo]:
+    """Мини-БД карт из таблицы цен трекера (cards.json симулятора в тестах не нужен)."""
+    db = _make_fake_db()
     card_db.load_db = lambda: db  # type: ignore[assignment]
+    return db
 
 
-_install_fake_db()
+@pytest.fixture(autouse=True)
+def _patch_card_db(monkeypatch):
+    db = _make_fake_db()
+    monkeypatch.setattr(card_db, "load_db", lambda: db)
 
 from ai_bot.policy import encoder  # noqa: E402
 from ai_bot.policy.sampling import PLANE, factored_pick  # noqa: E402

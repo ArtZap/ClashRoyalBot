@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,13 +23,16 @@ from ai_bot.state.card_db import CardInfo  # noqa: E402
 from ai_bot.state.tracker import CARD_ELIXIR_COST, OpponentTracker  # noqa: E402
 
 
-def _install_fake_db() -> None:
+def _make_fake_db() -> dict[str, CardInfo]:
     db = {slug: CardInfo(slug=slug, kind="troop", cost=int(c)) for slug, c in CARD_ELIXIR_COST.items()}
     db["fireball"] = CardInfo(slug="fireball", kind="spell", cost=4, roles=["spell_big"], spell_radius=2.5)
-    card_db.load_db = lambda: db  # type: ignore[assignment]
+    return db
 
 
-_install_fake_db()
+@pytest.fixture(autouse=True)
+def _patch_card_db(monkeypatch):
+    db = _make_fake_db()
+    monkeypatch.setattr(card_db, "load_db", lambda: db)
 
 from ai_bot.bridge.calibration import PointNorm, RectNorm, TabletCalibration  # noqa: E402
 from ai_bot.policy.base import sanitize_action  # noqa: E402
@@ -69,8 +73,10 @@ def test_stabilizer_holds_short_unknown_then_drops() -> None:
     assert st.update(raw, t)[1] == "valkyrie"  # провал анимации удержан
     t += 0.3
     assert st.update(raw, t)[1] == "valkyrie"
-    t += 1.5
-    assert st.update(raw, t)[1] == "unknown"  # долго нет карты — честно unknown
+    for _ in range(4):
+        t += 0.4
+        out = st.update(raw, t)
+    assert out[1] == "unknown"  # долго нет карты — честно unknown
 
 
 def test_stabilizer_blocks_played_card_until_new_arrives() -> None:
@@ -201,7 +207,7 @@ def test_verifier_no_blind_retry_when_slot_changed() -> None:
 def test_verifier_cheap_card_threshold() -> None:
     v = PlayVerifier()
     v.register(_pp(card="skeletons", cost=1.0, elixir_before=6.0))
-    assert v.check(100.9, 5.0, "unknown") == "ok"  # упало на 1 + реген
+    assert v.check(101.2, 5.0, "unknown") == "ok"  # упало на 1 + реген (для 1-elx min_wait=1.1с)
 
 
 # ------------------------------------------------------------- anomaly dumper
@@ -300,10 +306,10 @@ def _mk_cal() -> TabletCalibration:
 def _template(seed: int, noise: float = 0.0) -> np.ndarray:
     rng = np.random.default_rng(seed)
     img = np.zeros((54, 48, 3), np.uint8)
-    for _ in range(6):  # случайные цветные «пятна»: достаточный контраст и уникальный рисунок
-        x, y = rng.integers(0, 40), rng.integers(0, 46)
-        cv2.rectangle(img, (int(x), int(y)), (int(x) + int(rng.integers(6, 16)), int(y) + int(rng.integers(6, 16))),
-                      tuple(int(c) for c in rng.integers(40, 255, 3)), -1)
+    for _ in range(10):  # случайные цветные «пятна»: достаточный контраст (gray_std > 22) и уникальный рисунок
+        x, y = rng.integers(0, 36), rng.integers(0, 42)
+        cv2.rectangle(img, (int(x), int(y)), (int(x) + int(rng.integers(10, 20)), int(y) + int(rng.integers(10, 20))),
+                      tuple(int(c) for c in rng.integers(80, 255, 3)), -1)
     if noise:
         img = np.clip(img.astype(np.float32) + np.random.default_rng(seed + 99).normal(0, noise, img.shape), 0, 255).astype(np.uint8)
     return img
@@ -315,10 +321,15 @@ def test_hand_restricted_to_deck_fixes_confusable_neighbour() -> None:
         (root / "card_templates").mkdir()
         all_dir = root / "card_templates_all"
         all_dir.mkdir()
-        tmpl = {name: _template(i) for i, name in enumerate(DECK + ["knight", "archers", "minions", "bomber"])}
+        tmpl = {name: _template(i) for i, name in enumerate(DECK + ["knight", "archers", "minions"])}
+        # Уникальный контрастный узор из крупных блоков для bomber (устойчив к resize)
+        bomber = np.full((54, 48, 3), 240, np.uint8)
+        bomber[:27, :24] = (20, 20, 230)
+        bomber[27:, 24:] = (230, 20, 20)
+        tmpl["bomber"] = bomber
         # «knight» почти копия «giant» (имитация путаницы похожих карт), но чуть лучше совпадает с шумным кадром
         knight = tmpl["giant"].copy()
-        cv2.rectangle(knight, (30, 36), (40, 48), (200, 200, 60), -1)  # небольшое отличие от giant
+        cv2.rectangle(knight, (14, 18), (30, 34), (200, 200, 60), -1)  # заметное отличие от giant в центре кропа
         tmpl["knight"] = knight
         for n, im in tmpl.items():
             cv2.imwrite(str(all_dir / f"{n}.png"), im)
@@ -341,11 +352,12 @@ def test_hand_restricted_to_deck_fixes_confusable_neighbour() -> None:
         assert restricted == hand_true, restricted  # с колодой — верно
         assert restricted[1:] == unrestricted[1:]
 
-        # смена колоды: карта вне колоды, но уверенно распознана — ей доверяем
+        # строгий режим 8-карточной колоды (deck_prior): чужая карта не подставляется вместо слота колоды
         frame2 = frame.copy()
         cx, cy = cal.slot_to_pixels(3, w, h)
         frame2[cy - half_h: cy + half_h, cx - half_w: cx + half_w] = cv2.resize(tmpl["bomber"], (2 * half_w, 2 * half_h))
-        assert rec.recognize(frame2, cal, allowed=DECK)[3] == "bomber"
+        assert rec.recognize(frame2, cal, allowed=DECK)[3] != "bomber"
+        assert rec.recognize(frame2, cal)[3] == "bomber"
 
 
 def test_hand_recognizes_lifted_card_without_filling_empty_slot() -> None:
