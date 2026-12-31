@@ -1,10 +1,11 @@
-"""Сбор реальных кадров POCO, WBF-псевдоразметка учителем 2×YOLOv8l @ 896 и гейт валидации для YOLO11s @ 736×480.
+"""Сбор реальных кадров POCO, WBF-псевдоразметка учителем 2×YOLOv8l @ 896, генерация синтетики KataCR и гейт валидации для YOLO11s @ 736×480.
 
 Режимы:
-  1. --mode record : запись кропов арены с scrcpy (живые бои / TV Royale) на /mnt/addmem/cr_poco_raw/<session>/
+  1. --mode record : запись кропов арены с scrcpy (живые бои / TV Royale) на /mnt/addmem/cr_data/cr_poco_raw/<session>/
   2. --mode label  : оффлайн WBF-псевдоразметка учителем 2×YOLOv8l @ 896 с дифференцированными порогами conf
                      (0.55 башни / 0.35 средние / 0.22 мелкие + темпоральная связность t±1) в формат nc=155
-  3. --mode eval   : 4-пунктовый гейт валидации (Recall ядра >= 0.90, мелких >= 0.85 @ IoU 0.40, Precision >= 0.88)
+  3. --mode synth  : генерация сбалансированной синтетики KataCR (все 155 классов) + сборка dataset_stage1/stage2.yaml
+  4. --mode eval   : 4-пунктовый гейт валидации (Recall ядра >= 0.90, мелких >= 0.85 @ IoU 0.40, Precision >= 0.88)
 """
 
 from __future__ import annotations
@@ -403,32 +404,223 @@ def cmd_eval(args: argparse.Namespace) -> None:
     print(f"\nVERDICT: {verdict}")
 
 
+def _patch_katacr_constant(dataset_dir: Path) -> None:
+    """Подменяет path_dataset в external/KataCR/katacr/build_dataset/constant.py."""
+    const_path = ROOT / "external" / "KataCR" / "katacr" / "build_dataset" / "constant.py"
+    if not const_path.exists():
+        raise FileNotFoundError(f"Не найден KataCR constant.py: {const_path}")
+    ds_str = str(dataset_dir.resolve())
+    lines = []
+    for line in const_path.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("path_dataset = Path("):
+            lines.append(f'path_dataset = Path("{ds_str}")')
+        else:
+            lines.append(line)
+    const_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _synth_worker(task: tuple[int, int, int, str, str, str, int, int, int]) -> dict[str, int]:
+    """Воркер генерации батча синтетических кадров KataCR в формат nc=155."""
+    worker_id, start_idx, count, split, out_root_s, yaml_path_s, seed_base, umin, umax = task
+    import random
+    import types
+    from ai_bot.vision.detector import _ensure_katacr_on_path
+
+    _ensure_katacr_on_path()
+    # Избегаем импорта jax из katacr.utils.detection (при show_box=False эти функции не вызываются)
+    if "katacr.utils.detection" not in sys.modules:
+        stub = types.ModuleType("katacr.utils.detection")
+        stub.plot_cells_PIL = lambda *a, **kw: None
+        stub.plot_box_PIL = lambda *a, **kw: None
+        stub.build_label2colors = lambda *a, **kw: {}
+        sys.modules["katacr.utils.detection"] = stub
+
+    from katacr.build_dataset.generator import Generator
+    from katacr.constants.label_list import idx2unit
+
+    id2name, name2id = _load_clean_names(Path(yaml_path_s))
+    out_root = Path(out_root_s)
+    img_dir = out_root / "images" / split
+    lbl_dir = out_root / "labels" / split
+
+    seed = seed_base + worker_id * 100003
+    random.seed(seed)
+    np.random.seed(seed % (2**32 - 1))
+
+    gen = Generator(
+        seed=seed,
+        intersect_ratio_thre=0.5,
+        augment=True,
+        map_update={"mode": "dynamic", "size": 5},
+        noise_unit_ratio=0.0,
+        avail_names=None,
+    )
+
+    cls_counts: dict[str, int] = defaultdict(int)
+    saved = 0
+    for k in range(count):
+        idx = start_idx + k
+        gen.add_tower()
+        n_units = random.randint(umin, umax)
+        gen.add_unit(n=n_units)
+        rgb, boxes, _ = gen.build(verbose=False, show_box=False, box_format="cxcywh")
+        gen.reset()
+
+        lines = []
+        if boxes is not None and len(boxes) > 0:
+            for b in boxes:
+                kata_cid = int(round(float(b[-1])))
+                uname = str(idx2unit.get(kata_cid, "")).lower()
+                cid = name2id.get(uname, -1)
+                if cid < 0:
+                    continue
+                xc = float(np.clip(b[0], 0.0, 1.0))
+                yc = float(np.clip(b[1], 0.0, 1.0))
+                bw = float(np.clip(b[2], 0.0, 1.0))
+                bh = float(np.clip(b[3], 0.0, 1.0))
+                if bw <= 0.002 or bh <= 0.002:
+                    continue
+                lines.append(f"{cid} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
+                cls_counts[uname] += 1
+
+        if not lines:
+            continue
+        stem = f"synth_{split}_{idx:06d}"
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(str(img_dir / f"{stem}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        (lbl_dir / f"{stem}.txt").write_text("\n".join(lines), encoding="utf-8")
+        saved += 1
+
+    cls_counts["__saved__"] = saved
+    return dict(cls_counts)
+
+
+def cmd_synth(args: argparse.Namespace) -> None:
+    """Генерация сбалансированной синтетики KataCR (155 классов) + YAML для Stage 1/2."""
+    import multiprocessing as mp
+
+    kata_ds = Path(args.katacr_dataset).resolve()
+    if not (kata_ds / "images" / "segment").exists():
+        raise FileNotFoundError(f"Не найден KataCR Clash-Royale-Detection-Dataset (images/segment): {kata_ds}")
+    _patch_katacr_constant(kata_ds)
+
+    yaml_path = Path(args.clean_yaml).resolve()
+    out_root = Path(args.out_dir).resolve()
+    for sub in ("images/train", "images/val", "labels/train", "labels/val"):
+        (out_root / sub).mkdir(parents=True, exist_ok=True)
+
+    workers = max(1, int(args.synth_workers))
+    t0 = time.perf_counter()
+
+    def _run_split(split: str, total: int, seed_base: int) -> dict[str, int]:
+        if total <= 0:
+            return {}
+        per_w = total // workers
+        rem = total % workers
+        tasks = []
+        cursor = 0
+        for wi in range(workers):
+            cnt = per_w + (1 if wi < rem else 0)
+            if cnt > 0:
+                tasks.append((wi, cursor, cnt, split, str(out_root), str(yaml_path), seed_base, args.units_min, args.units_max))
+                cursor += cnt
+        agg: dict[str, int] = defaultdict(int)
+        if workers == 1:
+            for t in tasks:
+                res = _synth_worker(t)
+                for k, v in res.items():
+                    agg[k] += v
+        else:
+            ctx = mp.get_context("spawn")
+            with ctx.Pool(processes=len(tasks)) as pool:
+                for res in pool.imap_unordered(_synth_worker, tasks):
+                    for k, v in res.items():
+                        agg[k] += v
+        return dict(agg)
+
+    print(f"[SYNTH] Генерирую train={args.synth_train}, val={args.synth_val} (workers={workers}) -> {out_root}", flush=True)
+    tr_counts = _run_split("train", int(args.synth_train), seed_base=1000)
+    va_counts = _run_split("val", int(args.synth_val), seed_base=900000)
+    dt = time.perf_counter() - t0
+
+    print(f"[SYNTH] Готово за {dt:.1f}s: train={tr_counts.get('__saved__', 0)}, val={va_counts.get('__saved__', 0)}")
+    print("  Core 10 classes (train boxes): " + ", ".join(f"{c}={tr_counts.get(c, 0)}" for c in CORE_EVAL_CLASSES))
+    print("  Small 5 classes (train boxes): " + ", ".join(f"{c}={tr_counts.get(c, 0)}" for c in SMALL_EVAL_CLASSES))
+
+    base_yaml = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    synth_yaml = dict(base_yaml)
+    synth_yaml["path"] = str(out_root)
+    synth_yaml["train"] = "images/train"
+    synth_yaml["val"] = "images/val"
+    (out_root / "dataset.yaml").write_text(yaml.safe_dump(synth_yaml, sort_keys=False), encoding="utf-8")
+
+    if args.mix_real_dir:
+        real_root = Path(args.mix_real_dir).resolve()
+        if not (real_root / "images" / "train").exists():
+            raise FileNotFoundError(f"Не найдена папка реальных кадров для микса: {real_root / 'images' / 'train'}")
+        # Stage 1: 100% синтетики + 100% реальных POCO train; val = 100% реальные POCO
+        st1 = dict(base_yaml)
+        st1["path"] = "/"
+        st1["train"] = [str(out_root / "images" / "train"), str(real_root / "images" / "train")]
+        st1["val"] = str(real_root / "images" / "val")
+        (out_root / "dataset_stage1.yaml").write_text(yaml.safe_dump(st1, sort_keys=False), encoding="utf-8")
+
+        # Stage 2: 100% реальных POCO train + replay-подвыборка синтетики (чтобы не забыть редкие классы)
+        synth_imgs = sorted((out_root / "images" / "train").glob("*.jpg"))
+        n_replay = min(len(synth_imgs), max(0, int(args.stage2_synth_replay)))
+        replay_list = out_root / "stage2_synth_replay.txt"
+        if n_replay > 0:
+            step = max(1, len(synth_imgs) // n_replay)
+            selected = synth_imgs[::step][:n_replay]
+            replay_list.write_text("\n".join(str(p) for p in selected) + "\n", encoding="utf-8")
+            st2_train: list[str] | str = [str(real_root / "images" / "train"), str(replay_list)]
+        else:
+            st2_train = str(real_root / "images" / "train")
+
+        st2 = dict(base_yaml)
+        st2["path"] = "/"
+        st2["train"] = st2_train
+        st2["val"] = str(real_root / "images" / "val")
+        (out_root / "dataset_stage2.yaml").write_text(yaml.safe_dump(st2, sort_keys=False), encoding="utf-8")
+        print(f"[SYNTH] Созданы {out_root / 'dataset_stage1.yaml'} и {out_root / 'dataset_stage2.yaml'} (replay={n_replay})")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="YOLO11s @ 736x480 distillation pipeline (record / label / eval)")
-    ap.add_argument("--mode", choices=("record", "label", "eval"), required=True)
+    ap = argparse.ArgumentParser(description="YOLO11s @ 736x480 distillation pipeline (record / label / synth / eval)")
+    ap.add_argument("--mode", choices=("record", "label", "synth", "eval"), required=True)
     ap.add_argument("--calibration", default=str(ROOT / "ai_bot/configs/poco_calibration.json"))
-    ap.add_argument("--raw-dir", default="/mnt/addmem/cr_poco_raw")
-    ap.add_argument("--out-dir", default="/mnt/addmem/cr_yolo11_dataset")
-    ap.add_argument("--data-dir", default="/mnt/addmem/cr_yolo11_dataset")
+    ap.add_argument("--raw-dir", default="/mnt/addmem/cr_data/cr_poco_raw")
+    ap.add_argument("--out-dir", default="/mnt/addmem/cr_data/cr_yolo11_dataset")
+    ap.add_argument("--data-dir", default="/mnt/addmem/cr_data/cr_yolo11_dataset")
     ap.add_argument("--clean-yaml", default=str(ROOT / "ai_bot/configs/clash_clean.yaml"))
     ap.add_argument("--teacher-weights", nargs="+", default=[
         str(ROOT / "ai_bot/models/detector1_v0.7.13.pt"),
         str(ROOT / "ai_bot/models/detector2_v0.7.13.pt"),
     ])
     ap.add_argument("--teacher-imgsz", type=int, default=896)
-    ap.add_argument("--student-weights", default="/mnt/addmem/yolo11s_best.pt")
+    ap.add_argument("--student-weights", default="/mnt/addmem/cr_data/yolo11s_best.pt")
     ap.add_argument("--imgsz-h", type=int, default=736)
     ap.add_argument("--imgsz-w", type=int, default=480)
     ap.add_argument("--conf", type=float, default=0.22)
     ap.add_argument("--interval", type=float, default=0.35)
     ap.add_argument("--max-frames", type=int, default=3000)
     ap.add_argument("--val-ratio", type=float, default=0.15)
+    ap.add_argument("--katacr-dataset", default="/tmp/Clash-Royale-Detection-Dataset")
+    ap.add_argument("--synth-train", type=int, default=12000)
+    ap.add_argument("--synth-val", type=int, default=800)
+    ap.add_argument("--synth-workers", type=int, default=4)
+    ap.add_argument("--units-min", type=int, default=8)
+    ap.add_argument("--units-max", type=int, default=26)
+    ap.add_argument("--mix-real-dir", default="")
+    ap.add_argument("--stage2-synth-replay", type=int, default=2500)
     args = ap.parse_args()
 
     if args.mode == "record":
         cmd_record(args)
     elif args.mode == "label":
         cmd_label(args)
+    elif args.mode == "synth":
+        cmd_synth(args)
     else:
         cmd_eval(args)
 

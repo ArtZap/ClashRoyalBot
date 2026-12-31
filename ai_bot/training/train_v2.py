@@ -803,6 +803,8 @@ def run_ppo(
         "bots": args.opp_bots,
     }
     ghost_file_arg = getattr(args, "ghost_file", None)
+    if ghost_file_arg and not Path(ghost_file_arg).exists():
+        raise FileNotFoundError(f"--ghost-file не найден: {ghost_file_arg}")
     opp_ghost = float(getattr(args, "opp_ghost", 0.0))
     if ghost_file_arg and opp_ghost > 0.0:
         init_opp_probs["ghost"] = opp_ghost
@@ -828,7 +830,9 @@ def run_ppo(
     own_cfg = model.config_dict()
     league: deque[list] = deque(maxlen=24)
     exploiter_target = getattr(args, "exploiter_target", None)
-    if exploiter_target is not None and Path(exploiter_target).exists():
+    if exploiter_target is not None:
+        if not Path(exploiter_target).exists():
+            raise FileNotFoundError(f"--exploiter-target не найден: {exploiter_target}")
         # Режим AlphaStar Main Exploiter: фиксируем лигу только на целевом Main Agent
         t_ckpt = torch.load(str(exploiter_target), map_location="cpu", weights_only=False)
         t_cfg = t_ckpt.get("model_config") or own_cfg
@@ -841,16 +845,16 @@ def run_ppo(
         seed_opp_raw = getattr(args, "league_seed_checkpoint", None)
         if seed_opp_raw:
             for item in str(seed_opp_raw).split(","):
-                p_item = Path(item.strip())
-                if not p_item.exists():
+                item = item.strip()
+                if not item:
                     continue
-                try:
-                    s_ckpt = torch.load(str(p_item), map_location="cpu", weights_only=False)
-                    s_cfg = s_ckpt.get("model_config") or own_cfg
-                    league.append([s_ckpt["model_state_dict"], 0, 0, p_item.name, s_cfg])
-                    print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {p_item.name} (history={bool(s_cfg.get('use_history', False))}, L={s_cfg.get('n_layers', '?')})")
-                except Exception as exc:
-                    print(f"[LEAGUE] Не удалось загрузить league-seed-checkpoint {p_item}: {exc}")
+                p_item = Path(item)
+                if not p_item.exists():
+                    raise FileNotFoundError(f"--league-seed-checkpoint не найден: {p_item}")
+                s_ckpt = torch.load(str(p_item), map_location="cpu", weights_only=False)
+                s_cfg = s_ckpt.get("model_config") or own_cfg
+                league.append([s_ckpt["model_state_dict"], 0, 0, p_item.name, s_cfg])
+                print(f"[LEAGUE] Добавлен сильный спарринг-партнёр в PFSP-лигу: {p_item.name} (history={bool(s_cfg.get('use_history', False))}, L={s_cfg.get('n_layers', '?')})")
 
     opp_model_cache: dict[str, UniversalClashNet] = {}
 
@@ -1316,7 +1320,9 @@ def main() -> None:
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    if args.init_checkpoint is not None and args.init_checkpoint.exists():
+    if args.init_checkpoint is not None:
+        if not args.init_checkpoint.exists():
+            raise FileNotFoundError(f"--init-checkpoint не найден: {args.init_checkpoint}")
         ckpt = torch.load(str(args.init_checkpoint), map_location=device, weights_only=False)
         model = build_model_v2(ckpt.get("model_config") or ckpt).to(device)
         model.load_state_dict(ckpt["model_state_dict"])
@@ -1333,6 +1339,9 @@ def main() -> None:
             f"[INIT] Создана UniversalClashNet {'v7 (history)' if args.use_history else 'v2'} "
             f"({sum(p.numel() for p in model.parameters()):,} params)"
         )
+
+    if args.teacher_checkpoint is not None and not args.teacher_checkpoint.exists():
+        raise FileNotFoundError(f"--teacher-checkpoint не найден: {args.teacher_checkpoint}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bc_path = args.out_dir / "policy_v2_bc.pt"
