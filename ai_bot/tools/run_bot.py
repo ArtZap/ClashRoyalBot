@@ -100,6 +100,63 @@ def _parse_imgsz(raw: str) -> int | tuple[int, int]:
     return int(s)
 
 
+class _ArenaFrameRecorder:
+    """Неблокирующая фоновая запись чистых кропов арены во время реальных боёв (для датасета YOLO)."""
+
+    def __init__(self, out_root: str | Path, interval: float = 0.35, min_free_gb: float = 5.0) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.out_root = Path(out_root)
+        self.interval = max(0.1, float(interval))
+        self.min_free_bytes = int(min_free_gb * (1024**3))
+        self.session_dir: Path | None = None
+        self.saved = 0
+        self._last_ts = -1e9
+        self._disabled = False
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rec_frame")
+        self._pending = None
+
+    def maybe_save(self, frame: np.ndarray, cal: TabletCalibration, ts: float) -> None:
+        if self._disabled or (ts - self._last_ts) < self.interval:
+            return
+        if self._pending is not None and not self._pending.done():
+            return  # не копим очередь, чтобы не тормозить бой
+        if self.session_dir is None:
+            self.session_dir = self.out_root / time.strftime("rec_live_%Y%m%d_%H%M%S")
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[REC-FRAMES] Параллельная запись кадров арены -> {self.session_dir} (interval={self.interval:.2f}s)")
+        if self.saved % 100 == 0:
+            import shutil
+
+            try:
+                if shutil.disk_usage(self.session_dir).free < self.min_free_bytes:
+                    self._disabled = True
+                    print("[REC-FRAMES] Мало места на диске (<5 ГБ) — запись кадров остановлена.")
+                    return
+            except OSError:
+                pass
+
+        h, w = frame.shape[:2]
+        ax1, ay1, ax2, ay2 = cal.arena.to_pixels(w, h)
+        pad_x = int(round(w * 0.04))
+        pad_top = int(round(h * (0.095 if (h / max(1, w)) > 1.85 else 0.06)))
+        pad_bot = int(round(h * 0.03))
+        cx1, cy1 = max(0, ax1 - pad_x), max(0, ay1 - pad_top)
+        cx2, cy2 = min(w, ax2 + pad_x), min(h, ay2 + pad_bot)
+        crop = frame[cy1:cy2, cx1:cx2].copy()
+        out_p = self.session_dir / f"f_{self.saved:06d}.jpg"
+        self.saved += 1
+        self._last_ts = ts
+        self._pending = self._pool.submit(cv2.imwrite, str(out_p), crop, [cv2.IMWRITE_JPEG_QUALITY, 94])
+        if self.saved % 250 == 0:
+            print(f"[REC-FRAMES] Записано {self.saved} боевых кадров в {self.session_dir.name}")
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+        if self.saved > 0 and self.session_dir is not None:
+            print(f"[REC-FRAMES] Итого сохранено {self.saved} боевых кадров в {self.session_dir}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Запуск ИИ-бота Clash Royale на планшете.")
     parser.add_argument("--dry-run", action="store_true", help="Только показывать решения, не кликать по планшету")
@@ -128,6 +185,9 @@ def main() -> None:
     parser.add_argument("--arena", type=int, default=None, help="Текущая арена аккаунта для Soft Arena Mask (карты выше arena+1 требуют conf>=0.65)")
     parser.add_argument("--auto-menu", action="store_true", help="Авто-ОК после боя, сбор наград, прокачка 8 карт колоды и старт нового боя")
     parser.add_argument("--record", action="store_true", help="Писать лог состояний и действий в JSONL")
+    parser.add_argument("--record-frames", action="store_true", help="Параллельно сохранять чистые кропы арены во время боёв для датасета YOLO")
+    parser.add_argument("--record-frames-dir", default="/mnt/addmem/cr_data/cr_poco_raw", help="Папка сохранения боевых кропов арены")
+    parser.add_argument("--record-frames-interval", type=float, default=0.35, help="Мин. интервал сохранения кадров арены (сек)")
     parser.add_argument(
         "--calibration",
         default=str(ROOT / "ai_bot" / "configs" / "tablet_calibration.json"),
@@ -309,6 +369,11 @@ def main() -> None:
         print(f"[ONLINE LEARN] Активно фоновое самообучение + походовая оценка ходов -> {online_learner.save_checkpoint.name} (боёв: {online_learner.battles_learned})")
 
     log_file = None
+    frame_recorder = (
+        _ArenaFrameRecorder(args.record_frames_dir, interval=args.record_frames_interval)
+        if args.record_frames
+        else None
+    )
     if args.record:
         log_dir = ROOT / "ai_bot" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -525,6 +590,8 @@ def main() -> None:
                 if battle_clock is not None:
                     battle_clock.reset()
                 print("[STATE] Обнаружен активный бой — трекеры сброшены.")
+            if frame_recorder is not None and in_battle and raw_battle:
+                frame_recorder.maybe_save(frame, cal, ts)
             was_in_battle = in_battle
             # В бою политика видит стабилизированную руку (голосование 2 из 3 + удержание + дедупликация), вне боя — сырую
             if in_battle:
@@ -1010,6 +1077,8 @@ def main() -> None:
             cv2.destroyAllWindows()
         if log_file is not None:
             log_file.close()
+        if frame_recorder is not None:
+            frame_recorder.close()
         if not restart_requested and not args.keep_adb:
             try:
                 subprocess.run(

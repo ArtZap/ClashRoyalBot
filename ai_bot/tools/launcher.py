@@ -65,6 +65,7 @@ DEFAULTS: dict = {
     "cooldown": 0.75,
     "play_mode": "tap",
     "record": True,
+    "record_frames": False,
     "auto_menu": False,
     "dry_run": False,
     "eco": True,
@@ -192,6 +193,8 @@ def build_command(cfg: dict) -> list[str]:
         cmd.extend(["--player-tag", tag])
     if cfg["record"]:
         cmd.append("--record")
+    if cfg.get("record_frames"):
+        cmd.append("--record-frames")
     if cfg["auto_menu"]:
         cmd.append("--auto-menu")
     if cfg["dry_run"]:
@@ -347,11 +350,12 @@ class BotLauncherWindow(Gtk.Window):
         sec2, grid2 = self._make_section("Режим и нагрузка")
         cols.pack_start(sec2, True, True, 0)
         self._add_switch(grid2, 0, "Запись логов (--record)", "record")
-        self._add_switch(grid2, 1, "Авто-награды/прокачка", "auto_menu")
-        self._add_switch(grid2, 2, "Без кликов (--dry-run)", "dry_run")
-        self._add_switch(grid2, 3, "ECO-режим со старта", "eco")
-        self._add_spin(grid2, 4, "Stream FPS:", "stream_fps", 5, 30, 1, digits=0)
-        self._add_spin(grid2, 5, "UI FPS:", "ui_fps", 5, 60, 5, digits=0)
+        self._add_switch(grid2, 1, "Запись кадров YOLO", "record_frames")
+        self._add_switch(grid2, 2, "Авто-награды/прокачка", "auto_menu")
+        self._add_switch(grid2, 3, "Без кликов (--dry-run)", "dry_run")
+        self._add_switch(grid2, 4, "ECO-режим со старта", "eco")
+        self._add_spin(grid2, 5, "Stream FPS:", "stream_fps", 5, 30, 1, digits=0)
+        self._add_spin(grid2, 6, "UI FPS:", "ui_fps", 5, 60, 5, digits=0)
 
         sec3, grid3 = self._make_section("Зрение и трекеры")
         cols.pack_start(sec3, True, True, 0)
