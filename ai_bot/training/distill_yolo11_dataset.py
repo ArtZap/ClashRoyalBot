@@ -114,7 +114,8 @@ def cmd_record(args: argparse.Namespace) -> None:
     from ai_bot.bridge.tablet import TabletBridge
 
     cal = TabletCalibration.load(args.calibration)
-    session_dir = Path(args.raw_dir) / time.strftime("rec_%Y%m%d_%H%M%S")
+    raw_dir0 = args.raw_dir[0] if isinstance(args.raw_dir, (list, tuple)) else args.raw_dir
+    session_dir = Path(raw_dir0) / time.strftime("rec_%Y%m%d_%H%M%S")
     session_dir.mkdir(parents=True, exist_ok=True)
     is_tall = (cal.physical_height / max(1, cal.physical_width)) > 1.85
     max_size = 1440 if is_tall else 1000
@@ -220,27 +221,32 @@ def cmd_label(args: argparse.Namespace) -> None:
         models_info.append((model, local_to_clean))
         print(f"[TEACHER] Загружен {Path(wp).name} ({len(local_to_clean)}/155 чистых классов)")
 
-    # Собираем все сессии (подпапки) для честного split без утечки соседних кадров в val
-    raw_root = Path(args.raw_dir)
-    sessions = sorted([p for p in raw_root.iterdir() if p.is_dir()])
-    if not sessions:
-        sessions = [raw_root]
+    # Собираем все сессии (подпапки) из одного или нескольких --raw-dir
+    raw_roots = args.raw_dir if isinstance(args.raw_dir, (list, tuple)) else [args.raw_dir]
+    sessions: list[Path] = []
+    for rr in raw_roots:
+        raw_root = Path(rr)
+        if not raw_root.exists():
+            raise FileNotFoundError(f"--raw-dir не найден: {raw_root}")
+        subs = sorted([p for p in raw_root.iterdir() if p.is_dir()])
+        sessions.extend(subs if subs else [raw_root])
 
     out_root = Path(args.out_dir)
     for sub in ("images/train", "images/val", "labels/train", "labels/val"):
         (out_root / sub).mkdir(parents=True, exist_ok=True)
 
-    # Последняя сессия (или 15% сессий) идёт в неприкосновенный holdout val
-    n_val_sess = max(1, int(round(len(sessions) * args.val_ratio))) if len(sessions) > 1 else 0
-    val_sessions = set(sessions[-n_val_sess:]) if n_val_sess > 0 else set()
-
-    stats = {"train": 0, "val": 0, "boxes": 0, "dropped_no_tower": 0, "small_kept_temporal": 0, "small_dropped_noise": 0}
+    stats = {"train": 0, "val": 0, "boxes": 0, "dropped_no_tower": 0, "dropped_gap": 0, "small_kept_temporal": 0, "small_dropped_noise": 0}
     _ARENA_TOWERS = {"king-tower", "queen-tower", "cannoneer-tower", "dagger-duchess-tower"}
     for sess in sessions:
         imgs = sorted(list(sess.glob("*.jpg")) + list(sess.glob("*.png")))
         if not imgs:
             continue
-        split = "val" if sess in val_sessions else "train"
+        # Честный хронологический split внутри каждой сессии с буфером 30 кадров (~10с) без утечки соседних кадров:
+        # так и живые бои (rec_live_*), и TV Royale равномерно попадают и в train, и в val.
+        n_imgs = len(imgs)
+        val_start = int(n_imgs * (1.0 - args.val_ratio))
+        gap_frames = min(30, max(0, n_imgs // 20))
+        train_end = max(0, val_start - gap_frames)
         # Проход 1: инференс учителя по всей сессии для темпоральной связности t±1
         sess_dets = []
         sess_hw = []
@@ -292,10 +298,10 @@ def cmd_label(args: argparse.Namespace) -> None:
                 stats["dropped_no_tower"] += 1
                 continue
 
-            # Если нет подпапок-сессий, делаем блочный val-split (последние 15% кадров)
-            eff_split = split
-            if len(sessions) == 1 and i >= int(len(imgs) * (1.0 - args.val_ratio)):
-                eff_split = "val"
+            if train_end <= i < val_start:
+                stats["dropped_gap"] += 1
+                continue
+            eff_split = "val" if i >= val_start else "train"
 
             stem = f"{sess.name}_{p.stem}"
             dst_img = out_root / "images" / eff_split / f"{stem}.jpg"
@@ -487,7 +493,16 @@ def _synth_worker(task: tuple[int, int, int, str, str, str, int, int, int]) -> d
             continue
         stem = f"synth_{split}_{idx:06d}"
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(str(img_dir / f"{stem}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        jpg_q = 92
+        # Реалистичная деградация под H.264/scrcpy (убирает sim-to-real разрыв между KataCR и POCO)
+        if split == "train" and random.random() < 0.70:
+            sh, sw = bgr.shape[:2]
+            scale_f = random.uniform(0.80, 0.94)
+            dw, dh = max(32, int(round(sw * scale_f))), max(32, int(round(sh * scale_f)))
+            bgr = cv2.resize(bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+            bgr = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            jpg_q = random.randint(45, 76)
+        cv2.imwrite(str(img_dir / f"{stem}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, jpg_q])
         (lbl_dir / f"{stem}.txt").write_text("\n".join(lines), encoding="utf-8")
         saved += 1
 
@@ -589,7 +604,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="YOLO11s @ 736x480 distillation pipeline (record / label / synth / eval)")
     ap.add_argument("--mode", choices=("record", "label", "synth", "eval"), required=True)
     ap.add_argument("--calibration", default=str(ROOT / "ai_bot/configs/poco_calibration.json"))
-    ap.add_argument("--raw-dir", default="/mnt/addmem/cr_data/cr_poco_raw")
+    ap.add_argument("--raw-dir", nargs="+", default=["/mnt/addmem/cr_data/cr_poco_raw"])
     ap.add_argument("--out-dir", default="/mnt/addmem/cr_data/cr_yolo11_dataset")
     ap.add_argument("--data-dir", default="/mnt/addmem/cr_data/cr_yolo11_dataset")
     ap.add_argument("--clean-yaml", default=str(ROOT / "ai_bot/configs/clash_clean.yaml"))
