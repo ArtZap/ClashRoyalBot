@@ -92,6 +92,14 @@ def is_in_battle(units, elixir: float, hand: list[str]) -> bool:
     return len(unique_cards) >= 3 and elixir >= 1.0
 
 
+def _parse_imgsz(raw: str) -> int | tuple[int, int]:
+    s = str(raw).strip().lower()
+    if "x" in s:
+        h_s, w_s = s.split("x", 1)
+        return (int(h_s), int(w_s))
+    return int(s)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Запуск ИИ-бота Clash Royale на планшете.")
     parser.add_argument("--dry-run", action="store_true", help="Только показывать решения, не кликать по планшету")
@@ -106,6 +114,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.7, help="neural: температура выбора КАРТЫ/WAIT")
     parser.add_argument("--tile-temp", type=float, default=0.30, help="neural: температура выбора КЛЕТКИ (0 = argmax, -1 = старый полный сэмплинг)")
     parser.add_argument("--wait-bias", type=float, default=0.0, help="neural v2: сдвиг логита WAIT при низкой температуре (>0 терпеливее, <0 активнее)")
+    parser.add_argument("--pure-neural", action="store_true", help="neural v8: отключить все внешние эвристические override/костыли (100% решений от нейросети)")
     parser.add_argument("--tank-guard-elixir", type=float, default=0.0, help="neural: не ставить Giant/Golem без саппорта при эликсире ниже X (0 = выключено; пробуйте 6.5)")
     parser.add_argument(
         "--online-learn",
@@ -114,7 +123,7 @@ def main() -> None:
         help="Фоновое дообучение после боёв. auto: только для neural/tactical (universal/rule веса не используют)",
     )
     parser.add_argument("--play-mode", choices=["tap", "drag"], default="tap")
-    parser.add_argument("--imgsz", type=int, default=640, help="Размер входа YOLO (640 точнее, 512 быстрее)")
+    parser.add_argument("--imgsz", type=_parse_imgsz, default=640, help="Размер входа YOLO: число (640, 736) или HxW (736x480)")
     parser.add_argument("--conf", type=float, default=0.38)
     parser.add_argument("--auto-menu", action="store_true", help="Авто-ОК после боя, сбор наград, прокачка 8 карт колоды и старт нового боя")
     parser.add_argument("--record", action="store_true", help="Писать лог состояний и действий в JSONL")
@@ -227,6 +236,7 @@ def main() -> None:
             tile_temperature=(None if args.tile_temp < 0 else args.tile_temp),
             tank_guard_elixir=args.tank_guard_elixir,
             wait_bias=args.wait_bias,
+            pure_neural=args.pure_neural,
         )
     elif args.policy == "universal":
         print(f"Активирована универсальная политика {UNIVERSAL_VERSION} (любая колода + OpponentTracker)")

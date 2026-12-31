@@ -110,13 +110,23 @@ def _ensure_katacr_on_path() -> None:
 
 
 def _letterbox(
-    img: np.ndarray, new_shape: int = 640, stride: int = 32
+    img: np.ndarray,
+    new_shape: int | tuple[int, int] = 640,
+    stride: int = 32,
+    auto: bool = True,
 ) -> tuple[np.ndarray, float, tuple[int, int]]:
-    """Масштабирование с сохранением пропорций и отступами (стандарт YOLOv8)."""
+    """Масштабирование с сохранением пропорций и отступами (квадрат auto или точный HxW под статический ONNX)."""
     h, w = img.shape[:2]
-    r = min(new_shape / h, new_shape / w)
+    if isinstance(new_shape, (tuple, list)):
+        th, tw = int(new_shape[0]), int(new_shape[1])
+        auto = False
+    else:
+        th = tw = int(new_shape)
+    r = min(th / h, tw / w)
     nw, nh = int(round(w * r)), int(round(h * r))
-    dw, dh = (new_shape - nw) % stride, (new_shape - nh) % stride
+    dw, dh = tw - nw, th - nh
+    if auto:
+        dw, dh = dw % stride, dh % stride
     dw /= 2
     dh /= 2
     if (w, h) != (nw, nh):
@@ -234,6 +244,75 @@ def _measure_unit_hp_bar(
     return float(np.clip(ratio, 0.05, 1.0))
 
 
+def _classify_bar_team(
+    frame: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+) -> str | None:
+    """Определяет принадлежность полоски HP (enemy/ally) по её цвету в HSV (для моделей без канала belong)."""
+    h, w = frame.shape[:2]
+    rx1, ry1 = max(0, x1), max(0, y1)
+    rx2, ry2 = min(w, x2), min(h, y2)
+    if rx2 - rx1 < 4 or ry2 - ry1 < 2:
+        return None
+    roi = frame[ry1:ry2, rx1:rx2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    valid = (s_ch >= 95) & (v_ch >= 95)
+    red_px = int((valid & ((h_ch <= 12) | (h_ch >= 162))).sum())
+    blue_px = int((valid & (h_ch >= 92) & (h_ch <= 132)).sum())
+    if red_px >= 3 and red_px > blue_px * 1.4:
+        return "enemy"
+    if blue_px >= 3 and blue_px > red_px * 1.4:
+        return "ally"
+    return None
+
+
+def _load_clean_names_yaml() -> dict[int, str]:
+    """Загружает чистую таблицу 155 классов из ai_bot/configs/clash_clean.yaml."""
+    import yaml
+
+    yaml_path = Path(__file__).resolve().parents[1] / "configs" / "clash_clean.yaml"
+    cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    return {int(k): str(v) for k, v in cfg["names"].items()}
+
+
+class _ONNXRunner:
+    """Быстрый инференс статического/динамического YOLO11 ONNX через onnxruntime (CUDA/CPU)."""
+
+    def __init__(self, onnx_path: Path, device: torch.device) -> None:
+        import onnxruntime as ort
+
+        avail = ort.get_available_providers()
+        if device.type == "cuda" and "CUDAExecutionProvider" in avail:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
+        self.active_provider = self.sess.get_providers()[0]
+        self.device = device
+        inp = self.sess.get_inputs()[0]
+        out = self.sess.get_outputs()[0]
+        self.input_name = inp.name
+        self.static_hw: tuple[int, int] | None = (
+            (int(inp.shape[2]), int(inp.shape[3]))
+            if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and isinstance(inp.shape[3], int)
+            else None
+        )
+        self.out_channels: int | None = (
+            int(out.shape[1]) if len(out.shape) == 3 and isinstance(out.shape[1], int) else None
+        )
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        arr = np.ascontiguousarray(tensor.detach().float().cpu().numpy())
+        out = self.sess.run(None, {self.input_name: arr})[0]
+        return torch.from_numpy(out).to(self.device)
+
+
 class _TRTRunner:
     """Лёгкая обёртка TensorRT .engine для фиксированной формы входа (авто-фолбэк на PyTorch при другой форме)."""
 
@@ -285,7 +364,7 @@ class ArenaDetector:
         weight_paths: list[str | Path],
         conf: float = 0.38,
         iou_threshold: float = 0.55,
-        imgsz: int = 896,
+        imgsz: int | tuple[int, int] = 896,
         device: str | None = None,
         half: bool = False,
         use_bytetrack: bool = True,
@@ -331,14 +410,37 @@ class ArenaDetector:
         if not existing:
             raise FileNotFoundError(f"Не найдены файлы весов детектора: {weight_paths}")
 
-        self.models: list[tuple[torch.nn.Module, torch.Tensor]] = []
+        self.models: list[tuple[object, torch.Tensor, bool]] = []
         for path in existing:
+            if path.suffix.lower() == ".onnx":
+                runner = _ONNXRunner(path, self.device)
+                names = _load_clean_names_yaml()
+                nc_clean = len(names)
+                has_belong = (runner.out_channels is not None and runner.out_channels == nc_clean + 5)
+                mapped_ids = []
+                for i in range(nc_clean):
+                    nm = str(names.get(i, "")).lower()
+                    if nm in _UI_DROP_BEFORE_NMS or nm.startswith("padding"):
+                        mapped_ids.append(-1)
+                    else:
+                        mapped_ids.append(self.unit2idx.get(names.get(i, ""), -1))
+                class_ids = torch.tensor(mapped_ids, dtype=torch.float32, device=self.device)
+                if runner.static_hw is not None:
+                    self.imgsz = runner.static_hw
+                print(f"[ONNX] Загружен {path.name} ({runner.active_provider}, shape={runner.static_hw}, nc={nc_clean}, belong={has_belong})")
+                self.models.append((runner, class_ids, has_belong))
+                continue
+
             ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
             model = (ckpt.get("ema") or ckpt["model"]).float().eval()
             model.fuse(verbose=False)
             if hasattr(model, "model") and len(model.model) > 0 and hasattr(model.model[-1], "export"):
                 model.model[-1].export = True
             names = dict(model.names)
+            has_belong = (
+                any(str(v).lower().startswith("padding") or "belong" in str(v).lower() for v in names.values())
+                or ("katacr" in type(model).__module__.lower())
+            )
             # Неизвестные/padding классы помечаем -1 (выбрасываются ДО NMS, не превращаясь в battle-healer/furnace/zappy)
             mapped_ids = []
             for i in range(model.model[-1].nc):
@@ -354,7 +456,8 @@ class ArenaDetector:
             )
             runner: object = model
             if self.device.type == "cuda":
-                eng_cands = sorted(path.parent.glob(f"{path.stem}_{self.imgsz}x*.engine"))
+                imgsz_tag = f"{self.imgsz[0]}x{self.imgsz[1]}" if isinstance(self.imgsz, (tuple, list)) else f"{self.imgsz}x*"
+                eng_cands = sorted(path.parent.glob(f"{path.stem}_{imgsz_tag}.engine"))
                 if eng_cands:
                     try:
                         # Держим fallback-модель на CPU, чтобы не дублировать ~350 МБ весов в 2 ГБ VRAM MX450
@@ -371,12 +474,12 @@ class ArenaDetector:
                         model.half()
             else:
                 model.to(self.device)
-            self.models.append((runner, class_ids))
+            self.models.append((runner, class_ids, has_belong))
 
         # Глобальные id классов каждой модели: при чередовании свежие классы текущей модели
         # вытесняют одноимённые из кэша соседней, а эксклюзивные классы соседней берутся из её прошлого кадра
         self._model_ids_t = [
-            torch.unique(ids[ids >= 0]).long() for _, ids in self.models
+            torch.unique(ids[ids >= 0]).long() for _, ids, _ in self.models
         ]
         if len(self.models) < 2:
             self.alternate = False
@@ -508,13 +611,17 @@ class ArenaDetector:
             run_indices = list(range(len(self.models)))
 
         for m_idx in run_indices:
-            model, class_ids = self.models[m_idx]
+            model, class_ids, has_belong = self.models[m_idx]
             out = model(tensor)
             pred = out[0] if isinstance(out, (tuple, list)) else out
-            # pred: (1, 4 + nc, N) -> (N, 4 + nc), где последний канал = belong (enemy > 0.5)
+            # pred: (1, 4 + nc, N) -> (N, 4 + nc); для KataCR последний канал = belong (enemy > 0.5)
             p = pred[0].float().transpose(0, 1)
             nc = p.shape[1] - 4
-            boxes_xywh, cls_scores, bel_scores = p.split((4, nc - 1, 1), dim=1)
+            if has_belong:
+                boxes_xywh, cls_scores, bel_scores = p.split((4, nc - 1, 1), dim=1)
+            else:
+                boxes_xywh, cls_scores = p.split((4, nc), dim=1)
+                bel_scores = None
             confs, cls_ids = cls_scores.max(dim=1, keepdim=True)
             selected = (confs.squeeze(1) > raw_conf_thr).nonzero(as_tuple=True)[0]
             if selected.numel() == 0:
@@ -525,7 +632,10 @@ class ArenaDetector:
             boxes_xyxy = _xywh2xyxy(boxes_xywh[selected])
             confs = confs[selected]
             cls_ids = cls_ids[selected]
-            bels = (bel_scores[selected] > 0.5).float()
+            if bel_scores is not None:
+                bels = (bel_scores[selected] > 0.5).float()
+            else:
+                bels = torch.full((selected.numel(), 1), -1.0, device=self.device)
 
             # Маппим локальный индекс класса модели в глобальный unit2idx
             global_ids = class_ids[cls_ids]
@@ -599,15 +709,20 @@ class ArenaDetector:
             if is_bar or is_tower:
                 if conf < self.conf:
                     continue
-                model_team = "enemy" if int(round(bel)) == 1 else "ally"
+                if bel < 0.0:
+                    model_team = _classify_bar_team(frame, fx1, fy1, fx2, fy2) if is_bar else ("enemy" if ty < 16.0 else "ally")
+                else:
+                    model_team = "enemy" if int(round(bel)) == 1 else "ally"
                 if lname in ("bar", "bar-level"):
+                    if model_team is None:
+                        continue
                     hp_r = _measure_unit_hp_bar(frame, fx1, fy1, fx2, fy2, model_team)
                     if hp_r is not None:
                         hp_bars.append((fx1, fy1, fx2, fy2, model_team, hp_r))
                     continue
                 if lname in DROP_NON_COMBAT_CLASSES:
                     continue
-                team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
+                team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team or ("enemy" if ty < 16.0 else "ally"))
                 units.append(
                     UnitEntity(
                         class_id=cls_id,
@@ -686,7 +801,10 @@ class ArenaDetector:
             if not (-0.1 <= tx <= 18.1 and -0.5 <= ty <= 32.5):
                 continue
 
-            model_team = "enemy" if int(round(bel)) == 1 else "ally"
+            if bel < 0.0:
+                model_team = "enemy" if ty < 15.5 else "ally"
+            else:
+                model_team = "enemy" if int(round(bel)) == 1 else "ally"
             # Жёсткий deck-whitelist: если юнита нет в нашей колоде (и не башня) — он физически НЕ может быть ally
             forced_enemy = (
                 self._own_deck_units is not None
