@@ -68,7 +68,7 @@ def _board_elixir_potential(can) -> float:
         else:
             enemy_val += unit_val
     elx_diff = float(can.ally_elixir) - float(can.opponent.elixir)
-    return 0.008 * (elx_diff + (ally_val - enemy_val))
+    return 0.012 * (elx_diff + (ally_val - enemy_val))
 
 
 # Культовые мета-колоды Clash Royale (в канонических слагах; фильтруются по доступным картам движка)
@@ -604,7 +604,7 @@ def _worker_loop(
         prev_phi = (
             0.22 * prev_ally_c - 0.20 * prev_enemy_c
             + 0.15 * prev_ally_hp - 0.18 * prev_enemy_hp
-            + 0.015 * (can_blue.ally_elixir - can_blue.opponent.elixir)
+            + _board_elixir_potential(can_blue)
         )
         prev_cb = can_blue
         obs_red = None
@@ -682,7 +682,7 @@ def _worker_loop(
                     cur_phi = (
                         0.22 * ally_c - 0.20 * enemy_c
                         + 0.15 * ally_hp - 0.18 * enemy_hp
-                        + 0.015 * (cb.ally_elixir - cb.opponent.elixir)
+                        + _board_elixir_potential(cb)
                     )
                     if reward_mode == "potential":
                         # Potential-Based Reward Shaping (RoyaleLearn): gamma * Phi(s') - Phi(s)
