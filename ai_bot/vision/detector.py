@@ -405,6 +405,7 @@ class ArenaDetector:
         use_bytetrack: bool = True,
         low_conf: float = 0.12,
         alternate: bool = False,
+        enable_opp_lock: bool = False,
     ) -> None:
         _ensure_katacr_on_path()
         from katacr.constants.label_list import idx2unit, unit2idx
@@ -427,7 +428,8 @@ class ArenaDetector:
         self._enemy_locked: set[int] = set()  # треки, уверенно подтверждённые как enemy (не перекрасятся в ally)
         self._own_deck_units: set[str] | None = None  # разрешённые имена союзных юнитов по нашей колоде
         self._deck_drift: bool = False  # True при обнаружении смены колоды до сбора полных 8 карт
-        self._opp_allowed_units: set[str] | None = None  # Dynamic 8-Card Opponent Lock (против галлюцинаций)
+        self._opp_allowed_units: set[str] | None = None  # Dynamic 8-Card Opponent Lock (выкл. по умолчанию)
+        self.enable_opp_lock: bool = bool(enable_opp_lock)
         self._soft_arena_penalized: set[str] = set()  # Soft Arena Mask: карты выше arena+1 требуют повышенный conf
         self._soft_arena_min_conf: float = 0.65
         self._ally_spawns: list[dict] = []  # активные траекторные коридоры наших розыгрышей
@@ -996,7 +998,8 @@ class ArenaDetector:
                 and (tid is None or tid not in self._enemy_locked)
             )
             if (
-                team == "enemy"
+                self.enable_opp_lock
+                and team == "enemy"
                 and not own_safe_half
                 and self._opp_allowed_units is not None
                 and not is_arena_tower(name)

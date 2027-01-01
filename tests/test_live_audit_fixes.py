@@ -237,3 +237,27 @@ def test_sanitize_action_pure_neural_does_not_flip_lane() -> None:
     assert out_pure.tile_x == 15.5 and out_pure.tile_y == 18.5
 
 
+def test_opponent_tracker_spawner_dedup_and_barrel_goblins() -> None:
+    from ai_bot.state.tracker import OpponentTracker
+
+    tr = OpponentTracker(confirm_frames=2, min_conf=0.55)
+    # 1. Гоблины, впервые появившиеся на нашей башне (y=25.0) — это Goblin Barrel, не отдельная карта goblins
+    g = [UnitEntity(class_id=1, name="goblins", team="enemy", x=3.5, y=25.0, hp_ratio=1.0, confidence=0.85)]
+    tr.update(1.0, g)
+    est = tr.update(1.3, g)
+    assert "goblins" not in est.seen_cards
+
+    # 2. Ретроактивная чистка: если skeletons попали в seen_cards, а через 1с подтвердилась witch -> skeletons удаляются
+    sk = [UnitEntity(class_id=2, name="skeletons", team="enemy", x=14.0, y=12.0, hp_ratio=1.0, confidence=0.85)]
+    tr.update(5.0, sk)
+    est = tr.update(5.3, sk)
+    assert "skeletons" in est.seen_cards
+
+    wt = [UnitEntity(class_id=3, name="witch", team="enemy", x=14.0, y=10.0, hp_ratio=1.0, confidence=0.90)]
+    tr.update(6.0, wt)
+    est = tr.update(6.3, wt)
+    assert "witch" in est.seen_cards
+    assert "skeletons" not in est.seen_cards
+
+
+

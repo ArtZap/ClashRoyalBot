@@ -288,7 +288,7 @@ def main() -> None:
         detector.set_arena_cap(args.arena)
         print(f"[ARENA MASK] Soft Arena Mask: arena={args.arena} (карты > arena+1 требуют conf>=0.65)")
     anomaly = AnomalyDumper(ROOT / "ai_bot" / "logs" / "anomalies") if args.dump_anomalies == "on" else None
-    tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
+    tracker = OpponentTracker(count_copies=args.opp_count_copies == "on", min_conf=0.55, confirm_frames=4)
     recent_tracker = RecentPlayTracker()
     vel_tracker = UnitVelocityTracker()
     tower_est = TowerEstimator(

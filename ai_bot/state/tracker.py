@@ -167,14 +167,20 @@ SPAWNER_TOKENS: dict[str, set[str]] = {
     "skeleton-king": {"skeleton", "skeletons"},
     "skeleton-barrel": {"skeleton", "skeletons"},
     "graveyard": {"skeleton", "skeletons"},
+    "wall-breakers": {"skeleton", "skeletons"},
     "night-witch": {"bats"},
-    "goblin-hut": {"spear-goblins"},
+    "goblin-barrel": {"goblin", "goblins"},
+    "goblin-gang": {"goblin", "goblins", "spear-goblins"},
+    "goblin-drill": {"goblin", "goblins"},
+    "goblin-hut": {"goblin", "goblins", "spear-goblins"},
     "goblin-giant": {"spear-goblins"},
     "goblin-cage": {"goblin-brawler", "goblins"},
     "barbarian-hut": {"barbarians", "elite-barbarians"},
     "battle-ram": {"barbarians", "elite-barbarians", "barbarian-barrel"},
     "barbarian-barrel": {"barbarians"},
     "furnace": {"fire-spirit"},
+    "elixir-golem": {"elixir-blob"},
+    "lava-hound": {"lava-pups"},
 }
 
 # Карты, которые враг физически может поставить на нашей половине поля (y >= 17)
@@ -212,6 +218,7 @@ class OpponentTracker:
         self._pending_hits: dict[str, int] = {}
         self._pending_miss: dict[str, int] = {}
         self._seen_order: list[str] = []
+        self._first_seen_ts: dict[str, float] = {}
         self._cycle: deque[str] = deque(maxlen=8)
         self._prev_unit_pos: list[tuple[str, str, float, float]] = []
         # Статичные фантомы декораций арены (например, новогодние подарки у бортика реки):
@@ -228,6 +235,7 @@ class OpponentTracker:
         self._pending_hits.clear()
         self._pending_miss.clear()
         self._seen_order.clear()
+        self._first_seen_ts.clear()
         self._cycle.clear()
         self._copies.clear()
         self._extra_hits.clear()
@@ -281,7 +289,7 @@ class OpponentTracker:
                 matched[3] = 0.8 * matched[3] + 0.2 * u.y
                 matched[5] = timestamp
                 matched[6] += 1
-                if matched[6] >= 10 and (timestamp - matched[4]) >= 12.0:
+                if matched[6] >= 8 and (timestamp - matched[4]) >= 6.0:
                     self._phantom_spots.append((u.team, cname, matched[2], matched[3]))
                     print(f"[PHANTOM] Заблокирована декорация арены: {u.team} {cname} @ ({matched[2]:.1f}, {matched[3]:.1f})")
                     continue
@@ -299,6 +307,17 @@ class OpponentTracker:
         self.elixir = max(0.0, self.elixir - cost)
         if card not in self._seen_order:
             self._seen_order.append(card)
+            self._first_seen_ts[card] = ts
+            # Ретроактивная чистка спавнеров: если подтвердился родитель (witch/goblin-barrel/tombstone...),
+            # убираем его дочерний токен, если он успел проскочить в _seen_order <= 4.5с до этого
+            if card in SPAWNER_TOKENS:
+                for tok in SPAWNER_TOKENS[card]:
+                    if tok in self._seen_order and tok != card:
+                        if ts - self._first_seen_ts.get(tok, -1e9) <= 4.5:
+                            self._seen_order.remove(tok)
+                            if tok in self._cycle:
+                                self._cycle.remove(tok)
+                            self._first_seen_ts.pop(tok, None)
         if card in self._cycle:
             self._cycle.remove(card)
         self._cycle.append(card)
@@ -402,6 +421,9 @@ class OpponentTracker:
             ):
                 continue
             if name in suppressed_tokens and name not in self._seen_order:
+                continue
+            # Гоблины, впервые появившиеся глубоко на нашей половине (y >= 20.5), почти всегда из Goblin Barrel/Drill
+            if name == "goblins" and name not in self._seen_order and u.y >= 20.5:
                 continue
             # Если юнит впервые замечен глубоко на нашей половине (y > 18.5):
             # пропускаем только сомнительные детекции (conf < 0.72 или идущие вверх как наш юнит),
