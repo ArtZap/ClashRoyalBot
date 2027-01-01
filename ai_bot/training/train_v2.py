@@ -39,6 +39,7 @@ from ai_bot.policy.encoder_v2 import (  # noqa: E402
     encode_action_v2,
     encode_state_v2,
     factored_to_flat_action_id,
+    flip_obs_v2_x,
     merge_sim_mask_v2,
 )
 from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2  # noqa: E402
@@ -750,12 +751,26 @@ def _factored_kl(
     pos_mask: torch.Tensor,
     card_act: torch.Tensor,
     pos_temperature: float = 1.0,
+    hand_feats: torch.Tensor | None = None,
+    spell_kl_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Возвращает (kl_total, kl_c_mean, kl_p_play_mean) в float32 без разбавления kl_p 95% WAIT-нулями."""
     log_pc = F.log_softmax(card_logits.float(), dim=-1)
     log_rc = F.log_softmax(ref_card_logits.float(), dim=-1)
     pc = log_pc.exp()
-    kl_c_mean = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc)).sum(dim=-1).clamp(min=0.0).mean()
+    kl_c_terms = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc))
+    is_spell_slot: torch.Tensor | None = None
+    if hand_feats is not None and spell_kl_scale < 0.999:
+        # Индекс 3 в card_features_v2 = is_spell (0/1)
+        is_spell_slot = hand_feats[:, :4, 3] > 0.5
+        c_weight = torch.ones_like(kl_c_terms)
+        c_weight[:, 1:5] = torch.where(
+            is_spell_slot,
+            torch.full_like(kl_c_terms[:, 1:5], float(spell_kl_scale)),
+            torch.ones_like(kl_c_terms[:, 1:5]),
+        )
+        kl_c_terms = kl_c_terms * c_weight
+    kl_c_mean = kl_c_terms.sum(dim=-1).clamp(min=0.0).mean()
 
     played = (card_act >= 1) & (card_act <= 4)
     if played.any():
@@ -768,10 +783,31 @@ def _factored_kl(
         log_pp = F.log_softmax(pl, dim=-1)
         log_rp = F.log_softmax(rpl, dim=-1)
         pp = log_pp.exp()
-        kl_p_mean = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0).mean()
+        kl_p_vec = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0)
+        if is_spell_slot is not None and spell_kl_scale < 0.999:
+            sp_played = is_spell_slot[idx, slots]
+            kl_p_vec = kl_p_vec * torch.where(
+                sp_played,
+                torch.full_like(kl_p_vec, float(spell_kl_scale)),
+                torch.ones_like(kl_p_vec),
+            )
+        kl_p_mean = kl_p_vec.mean()
     else:
         kl_p_mean = torch.zeros((), device=card_logits.device, dtype=torch.float32)
     return kl_c_mean + 0.5 * kl_p_mean, kl_c_mean, kl_p_mean
+
+
+def _flip_batch_obs_x(obs_batch: dict[str, np.ndarray], flip_mask: np.ndarray) -> dict[str, np.ndarray]:
+    """Отражает по X выбранные среды батча (flip_mask[i] == True) для строго on-policy симметризации PPO."""
+    out = {k: v.copy() for k, v in obs_batch.items()}
+    for i, do_flip in enumerate(flip_mask):
+        if not do_flip:
+            continue
+        single = {k: obs_batch[k][i] for k in obs_batch}
+        flipped = flip_obs_v2_x(single)
+        for k in out:
+            out[k][i] = flipped[k]
+    return out
 
 
 def run_ppo(
@@ -892,10 +928,13 @@ def run_ppo(
         buf_done = np.empty((T, N), dtype=np.float32)
         ep_outcomes: dict[str, list[int]] = {}
 
+        use_flip_aug = bool(getattr(args, "flip_aug", False))
+        flip_envs = (np.arange(N) % 2 == 1) if use_flip_aug else np.zeros(N, dtype=np.bool_)
         for t in range(T):
+            view_obs = _flip_batch_obs_x(cur_obs, flip_envs) if use_flip_aug else cur_obs
             for k in obs_keys:
-                buf_obs[k][t] = cur_obs[k]
-            obs_t = {k: torch.from_numpy(cur_obs[k]).to(device, non_blocking=True) for k in obs_keys}
+                buf_obs[k][t] = view_obs[k]
+            obs_t = {k: torch.from_numpy(view_obs[k]).to(device, non_blocking=True) for k in obs_keys}
             with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
                 c_t, p_t, lp_t, v_t = model.act(obs_t, deterministic=False, pos_temperature=args.pos_temp)
             c_np = c_t.cpu().numpy()
@@ -923,7 +962,12 @@ def run_ppo(
                     red_c[env_i] = rc_np[j]
                     red_p[env_i] = rp_np[j]
 
-            cur_obs, cur_red_list, rews, dones, infos = vec_env.step(c_np, p_np, red_c, red_p)
+            if use_flip_aug:
+                played_f = flip_envs & (c_np >= 1) & (c_np <= 4)
+                step_p = np.where(played_f, (p_np // ARENA_WIDTH_TILES) * ARENA_WIDTH_TILES + (ARENA_WIDTH_TILES - 1 - (p_np % ARENA_WIDTH_TILES)), p_np)
+            else:
+                step_p = p_np
+            cur_obs, cur_red_list, rews, dones, infos = vec_env.step(c_np, step_p, red_c, red_p)
             buf_rew[t] = rews
             buf_done[t] = dones.astype(np.float32)
             for info in infos:
@@ -931,7 +975,8 @@ def run_ppo(
                     okind = str(info.get("opp_kind", "other"))
                     ep_outcomes.setdefault(okind, []).append(int(info["outcome"]))
 
-        obs_t = {k: torch.from_numpy(cur_obs[k]).to(device, non_blocking=True) for k in obs_keys}
+        last_view = _flip_batch_obs_x(cur_obs, flip_envs) if use_flip_aug else cur_obs
+        obs_t = {k: torch.from_numpy(last_view[k]).to(device, non_blocking=True) for k in obs_keys}
         with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
             _, _, last_v = model.forward_dict(obs_t)
         next_val = last_v.float().cpu().numpy()
@@ -1134,6 +1179,8 @@ def run_ppo(
                             ref_c_all[idx_t].float(), ref_p_all[idx_t].float(),
                             obs_b["slot_mask"], obs_b["pos_mask"], c_b,
                             pos_temperature=args.pos_temp,
+                            hand_feats=obs_b["hand"],
+                            spell_kl_scale=float(getattr(args, "spell_kl_scale", 1.0)),
                         )
                     else:
                         kl = kl_c = kl_p = torch.zeros((), device=device, dtype=torch.float32)
@@ -1287,6 +1334,8 @@ def main() -> None:
     ap.add_argument("--kl-start", type=float, default=0.03)
     ap.add_argument("--kl-end", type=float, default=0.03)
     ap.add_argument("--kl-zero-step", type=int, default=1_500_000, help="К какому шагу KL-штраф к старту уходит в kl_end")
+    ap.add_argument("--spell-kl-scale", type=float, default=1.0, help="Множитель KL-якоря на слотах заклинаний (напр. 0.15, чтобы разморозить спеллы из v7_2)")
+    ap.add_argument("--flip-aug", action="store_true", help="On-policy X-зеркалирование половины сред в PPO (убирает перекос лево/право в весах)")
     ap.add_argument("--anchor-best", action="store_true", help="Обновлять KL-якорь (ref_model) при каждом новом рекорде WR")
     ap.add_argument("--opp-selfplay", type=float, default=0.50)
     ap.add_argument("--opp-universal", type=float, default=0.35)

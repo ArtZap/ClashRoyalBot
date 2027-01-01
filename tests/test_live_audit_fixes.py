@@ -186,3 +186,32 @@ def test_detector_ally_spawn_corridor_and_drift_helpers() -> None:
     assert sp["rx"] == 4.2
     assert sp["t_until"] >= 14.0
     assert "archer" in sp["expected"] and "archers" in sp["expected"]
+
+
+def test_train_v2_spell_kl_scale_and_flip_batch() -> None:
+    from ai_bot.training.train_v2 import _factored_kl, _flip_batch_obs_x
+
+    st = _make_asymmetric_state()
+    obs = encode_state_v2(st)
+    batch = {k: np.stack([v, v], axis=0) for k, v in obs.items()}
+    flip_mask = np.array([False, True], dtype=np.bool_)
+    flipped = _flip_batch_obs_x(batch, flip_mask)
+    np.testing.assert_allclose(flipped["spatial"][0], obs["spatial"])
+    np.testing.assert_allclose(flipped["spatial"][1], obs["spatial"][:, :, ::-1])
+
+    # Проверяем _factored_kl с spell_kl_scale=0.15 < 1.0
+    B = 2
+    c_logits = torch.tensor([[0.0, 2.0, 0.0, 0.0, 0.0, -1e9, -1e9, -1e9]] * B)
+    ref_c = torch.tensor([[0.0, -4.0, 0.0, 0.0, 0.0, -1e9, -1e9, -1e9]] * B)
+    p_logits = torch.zeros(B, 4, 576)
+    ref_p = torch.zeros(B, 4, 576)
+    slot_mask = torch.tensor([[True, True, True, True, True, False, False, False]] * B)
+    pos_mask = torch.ones(B, 4, 576, dtype=torch.bool)
+    card_act = torch.tensor([1, 1])
+    hand_feats = torch.zeros(B, 5, obs["hand"].shape[-1])
+    hand_feats[:, 0, 3] = 1.0  # слот 0 = заклинание
+
+    kl_full, _, _ = _factored_kl(c_logits, p_logits, ref_c, ref_p, slot_mask, pos_mask, card_act, hand_feats=hand_feats, spell_kl_scale=1.0)
+    kl_scaled, _, _ = _factored_kl(c_logits, p_logits, ref_c, ref_p, slot_mask, pos_mask, card_act, hand_feats=hand_feats, spell_kl_scale=0.15)
+    assert float(kl_scaled) < float(kl_full) * 0.4
+
