@@ -215,3 +215,25 @@ def test_train_v2_spell_kl_scale_and_flip_batch() -> None:
     kl_scaled, _, _ = _factored_kl(c_logits, p_logits, ref_c, ref_p, slot_mask, pos_mask, card_act, hand_feats=hand_feats, spell_kl_scale=0.15)
     assert float(kl_scaled) < float(kl_full) * 0.4
 
+
+def test_sanitize_action_pure_neural_does_not_flip_lane() -> None:
+    from ai_bot.policy.base import sanitize_action
+    from ai_bot.state.schema import Action
+
+    st = CanonicalState(
+        timestamp=10.0,
+        time_left_sec=120.0,
+        elixir_rate=1,
+        ally_elixir=5.0,
+        hand=["bomber", "archers", "knight", "hog-rider"],
+        towers=TowerState(),
+        units=[UnitEntity(class_id=1, name="skeletons", team="enemy", x=3.5, y=18.0, hp_ratio=1.0)],
+    )
+    act = Action(slot=0, tile_x=15.5, tile_y=18.5)
+    # Старый режим перекидывает bomber на левый фланг, pure_neural сохраняет выбор нейросети
+    out_legacy = sanitize_action(act, st, pure_neural=False)
+    out_pure = sanitize_action(act, st, pure_neural=True)
+    assert out_legacy.tile_x < 9.0
+    assert out_pure.tile_x == 15.5 and out_pure.tile_y == 18.5
+
+

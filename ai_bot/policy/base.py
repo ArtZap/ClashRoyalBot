@@ -78,14 +78,14 @@ def get_card_cost(card_name: str, default_cost: int = 4) -> int:
     return CARD_ELIXIR_COST.get(slug, CARD_ELIXIR_COST.get(card_name.lower(), default_cost))
 
 
-def sanitize_action(action: Action, state: CanonicalState) -> Action:
+def sanitize_action(action: Action, state: CanonicalState, pure_neural: bool = False) -> Action:
     """
     Action Masking + тактические страховки:
     1. Запрет ходить пустым/неизвестным слотом ('unknown' = слот в анимации прилёта карты).
     2. Запрет ходить без запаса эликсира (elixir >= cost + 0.15).
-    3. Spell Guard: запрет кидать атакующие заклинания в пустую клетку (без врагов и без добивания башни)
-       + лёгкое упреждение по движущимся врагам.
-    4. Запрет ставить юнитов в реку и зданий на бесполезную заднюю линию.
+    3. При pure_neural=True — только физическая легальность координат (границы арены, река/карман,
+       хитбокс Башни Короля), без перекидывания флангов и без вмешательства в спеллы/тактику нейросети.
+    4. При pure_neural=False — дополнительные тактические страховки (Spell Guard, Lane Defense Guard и т.д.).
     """
     if action.slot is None:
         return action
@@ -113,6 +113,8 @@ def sanitize_action(action: Action, state: CanonicalState) -> Action:
             ty = max(17.5, min(29.5, ty))
         else:
             ty = max(1.5, min(30.5, ty))
+        if pure_neural:
+            return Action(slot=action.slot, tile_x=round(tx, 2), tile_y=round(ty, 2))
         # Spell Guard для урон-заклинаний
         if info.has("spell_big") or info.has("spell_small"):
             enemies = [
@@ -161,6 +163,18 @@ def sanitize_action(action: Action, state: CanonicalState) -> Action:
                 tx = max(1.0, min(17.0, avg_x + avg_vx * t_hit))
                 ty = max(1.5, min(30.0, avg_y + avg_vy * t_hit))
     else:
+        if pure_neural:
+            # В режиме --pure-neural проверяем только физическую легальность зоны (река / карман / хитбокс Короля)
+            pocket_open = (
+                (tx < 9.0 and state.towers.enemy_left <= 0.0)
+                or (tx >= 9.0 and state.towers.enemy_right <= 0.0)
+            )
+            min_y = 11.5 if (pocket_open and info.kind != "building") else 17.5
+            ty = max(min_y, min(31.5, ty))
+            if 7.0 <= tx <= 11.0 and 27.5 <= ty <= 30.5:
+                ty = 31.2 if ty >= 29.0 else 27.0
+            return Action(slot=action.slot, tile_x=round(tx, 2), tile_y=round(ty, 2))
+
         # Обычные юниты и здания: исключаем реку (y < 17.5)
         enemies_combat = [
             u for u in state.units if u.team == "enemy" and is_unit_name(u.name)
