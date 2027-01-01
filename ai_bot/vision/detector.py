@@ -408,7 +408,7 @@ class ArenaDetector:
         self._soft_arena_penalized: set[str] = set()  # Soft Arena Mask: карты выше arena+1 требуют повышенный conf
         self._soft_arena_min_conf: float = 0.65
         self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
-        self._prev_ally_pos: list[tuple[str, float, float]] = []  # (name, x, y) для наследования ally при потере tid
+        self._prev_ally_pos: list[tuple[str, float, float, float]] = []  # (name, x, y, last_ts) для ReID ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
         self.alternate = bool(alternate)
         self._turn = 0
@@ -855,11 +855,16 @@ class ArenaDetector:
                                     self._enemy_locked.discard(tid)
                                     self._track_team_votes[tid] = -ALLY_LOCK_VOTE
                                     break
-                    # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни) — наследуем ally
+                    # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни после 1-3 кадров дыма) — наследуем ally
                     if is_new_track and tid not in self._ally_locked and self._prev_ally_pos:
-                        for p_nm, px, py in self._prev_ally_pos:
-                            if p_nm == name and ((tx - px) ** 2 + (ty - py) ** 2) ** 0.5 <= 3.0:
+                        for p_nm, px, py, pts in self._prev_ally_pos:
+                            if p_nm != name:
+                                continue
+                            if now is not None and (now - pts) > 2.0:
+                                continue
+                            if ((tx - px) ** 2 + (ty - py) ** 2) ** 0.5 <= 4.0:
                                 self._ally_locked.add(tid)
+                                self._enemy_locked.discard(tid)
                                 self._track_team_votes[tid] = -ALLY_LOCK_VOTE
                                 break
 
@@ -948,7 +953,21 @@ class ArenaDetector:
                     units[best_i].hp_ratio = round(hp_r, 3)
                     used_units.add(best_i)
 
-        self._prev_ally_pos = [
-            (u.name, u.x, u.y) for u in units if u.team == "ally" and not is_arena_tower(u.name)
+        cur_ts = float(now) if now is not None else 0.0
+        fresh_allies = [
+            (u.name, u.x, u.y, cur_ts) for u in units if u.team == "ally" and not is_arena_tower(u.name)
         ]
+        if now is not None:
+            kept_prev = [
+                (nm, px, py, pts)
+                for nm, px, py, pts in self._prev_ally_pos
+                if (cur_ts - pts) <= 2.0
+                and not any(
+                    fnm == nm and ((fx - px) ** 2 + (fy - py) ** 2) ** 0.5 <= 1.5
+                    for fnm, fx, fy, _ in fresh_allies
+                )
+            ]
+            self._prev_ally_pos = (kept_prev + fresh_allies)[-64:]
+        else:
+            self._prev_ally_pos = fresh_allies
         return units, raw_boxes
