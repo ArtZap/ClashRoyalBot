@@ -116,6 +116,28 @@ ALLY_SPAWN_WINDOW_SEC = (0.2, 1.8)
 ALLY_SPAWN_RADIUS = 2.6
 ALLY_LOCK_VOTE = 6
 
+# Число юнитов, порождаемых multi-unit картами (для траекторного коридора спавна при сплите/за башней)
+_MULTI_SPAWN_COUNTS: dict[str, int] = {
+    "archers": 2,
+    "skeletons": 3,
+    "wall-breakers": 2,
+    "guards": 3,
+    "goblins": 4,
+    "spear-goblins": 3,
+    "minions": 3,
+    "minion-horde": 6,
+    "bats": 5,
+    "barbarians": 5,
+    "royal-hogs": 4,
+    "skeleton-dragons": 2,
+    "zappies": 3,
+    "goblin-gang": 6,
+    "skeleton-army": 15,
+    "three-musketeers": 3,
+    "royal-recruits": 6,
+    "rascals": 3,
+}
+
 
 def _ensure_katacr_on_path() -> None:
     if str(KATACR_ROOT) not in sys.path:
@@ -404,10 +426,11 @@ class ArenaDetector:
         self._ally_locked: set[int] = set()  # треки, рождённые в точке нашего розыгрыша
         self._enemy_locked: set[int] = set()  # треки, уверенно подтверждённые как enemy (не перекрасятся в ally)
         self._own_deck_units: set[str] | None = None  # разрешённые имена союзных юнитов по нашей колоде
+        self._deck_drift: bool = False  # True при обнаружении смены колоды до сбора полных 8 карт
         self._opp_allowed_units: set[str] | None = None  # Dynamic 8-Card Opponent Lock (против галлюцинаций)
         self._soft_arena_penalized: set[str] = set()  # Soft Arena Mask: карты выше arena+1 требуют повышенный conf
         self._soft_arena_min_conf: float = 0.65
-        self._ally_spawns: list[tuple[float, float, float, float]] = []  # (x, y, t_from, t_until)
+        self._ally_spawns: list[dict] = []  # активные траекторные коридоры наших розыгрышей
         self._prev_ally_pos: list[tuple[str, float, float, float]] = []  # (name, x, y, last_ts) для ReID ally при потере tid
         # Чередование моделей ансамбля: на кадре гоняем одну, классы второй берём из её прошлого прогона
         self.alternate = bool(alternate)
@@ -528,6 +551,24 @@ class ArenaDetector:
             elif c.endswith("s") and len(c) > 3:
                 allowed.add(c[:-1])
         self._own_deck_units = allowed
+        self._deck_drift = False
+
+    def register_own_card(self, card: str) -> None:
+        """Реактивно добавляет подтверждённую карту руки в _own_deck_units (self-healing при смене колоды)."""
+        slug = canon(str(card))
+        if not slug or slug == "unknown":
+            return
+        if self._own_deck_units is None:
+            return
+        self._own_deck_units.add(slug)
+        if slug in _CARD_SPAWN_UNITS:
+            self._own_deck_units.update(_CARD_SPAWN_UNITS[slug])
+        elif slug.endswith("s") and len(slug) > 3:
+            self._own_deck_units.add(slug[:-1])
+
+    def set_deck_drift(self, active: bool) -> None:
+        """При дрифте колоды до открытия всех 8 карт ослабляет жёсткий forced_enemy, чтобы не красить свои новые карты во врагов."""
+        self._deck_drift = bool(active)
 
     def set_opponent_known_cards(self, cards: list[str] | set[str] | tuple[str, ...] | None) -> None:
         """Dynamic 8-Card Opponent Lock: когда известны все 8 карт врага, режем галлюцинации остальных ~130 классов."""
@@ -564,11 +605,43 @@ class ArenaDetector:
         tile_y: float,
         now: float,
         deploy_sec: float = 1.4,
+        card_name: str | None = None,
     ) -> None:
-        """Запоминает точку и временное окно нашего розыгрыша, чтобы закрепить рождённый там трек как ally."""
+        """Запоминает траекторный коридор нашего розыгрыша для закрепления рождённых треков как ally.
+
+        Для multi-unit карт (archers, skeletons, bats...) и спавна за башнями (y >= 24.5) окно
+        расширяется до 4.0с, а допуск становится анизотропным (R_x=4.2, R_y=3.2) с учётом движения вперёд.
+        """
+        slug = canon(card_name) if card_name else ""
+        max_k = _MULTI_SPAWN_COUNTS.get(slug, 1)
+        is_back_or_multi = max_k >= 2 or float(tile_y) >= 24.5
         t_from = now + ALLY_SPAWN_WINDOW_SEC[0]
-        t_until = now + max(ALLY_SPAWN_WINDOW_SEC[1], float(deploy_sec) + 0.9)
-        self._ally_spawns.append((float(tile_x), float(tile_y), t_from, t_until))
+        if is_back_or_multi:
+            t_until = now + max(4.0, float(deploy_sec) + 2.8)
+            rx, ry, speed = 4.2, 3.2, 1.6
+        else:
+            t_until = now + max(ALLY_SPAWN_WINDOW_SEC[1], float(deploy_sec) + 0.9)
+            rx, ry, speed = ALLY_SPAWN_RADIUS, ALLY_SPAWN_RADIUS, 1.2
+        expected: set[str] | None = None
+        if slug and slug != "unknown":
+            expected = {slug}
+            if slug in _CARD_SPAWN_UNITS:
+                expected.update(_CARD_SPAWN_UNITS[slug])
+            elif slug.endswith("s") and len(slug) > 3:
+                expected.add(slug[:-1])
+        self._ally_spawns.append({
+            "x": float(tile_x),
+            "y": float(tile_y),
+            "t_deploy": now + float(deploy_sec),
+            "t_from": t_from,
+            "t_until": t_until,
+            "rx": rx,
+            "ry": ry,
+            "speed": speed,
+            "max_k": max_k,
+            "expected": expected,
+            "matched": set(),
+        })
         if len(self._ally_spawns) > 16:
             self._ally_spawns = self._ally_spawns[-16:]
 
@@ -794,7 +867,7 @@ class ArenaDetector:
                     tracked_combat.append((int(round(fx1)), int(round(fy1)), int(round(fx2)), int(round(fy2)), conf, cls_id, bel, None))
 
         if now is not None and self._ally_spawns:
-            self._ally_spawns = [sp for sp in self._ally_spawns if sp[3] >= now]
+            self._ally_spawns = [sp for sp in self._ally_spawns if sp["t_until"] >= now]
 
         for fx1, fy1, fx2, fy2, conf, cls_id, bel, tid in tracked_combat:
             raw_name = self.idx2unit.get(cls_id, f"cls_{cls_id}")
@@ -831,9 +904,11 @@ class ArenaDetector:
                 model_team = "enemy" if ty < 15.5 else "ally"
             else:
                 model_team = "enemy" if int(round(bel)) == 1 else "ally"
-            # Жёсткий deck-whitelist: если юнита нет в нашей колоде (и не башня) — он физически НЕ может быть ally
+            # Жёсткий deck-whitelist: если юнита нет в нашей колоде (и не башня) — он физически НЕ может быть ally.
+            # При активном _deck_drift (смена колоды до сбора 8 карт) отключаем жёсткий перекрас, чтобы не красить свои новые карты во врагов.
             forced_enemy = (
                 self._own_deck_units is not None
+                and not self._deck_drift
                 and not is_arena_tower(name)
                 and name not in self._own_deck_units
             )
@@ -847,14 +922,24 @@ class ArenaDetector:
                 team = _verify_team_by_hp_badge(frame, fx1, fy1, fx2, fy2, name, ty, model_team)
                 if tid is not None:
                     is_new_track = tid not in self._track_team_votes
-                    if is_new_track and now is not None and self._ally_spawns:
-                        for sx, sy, t_from, t_until in self._ally_spawns:
-                            if t_from <= now <= t_until:
-                                if ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5 <= ALLY_SPAWN_RADIUS:
-                                    self._ally_locked.add(tid)
-                                    self._enemy_locked.discard(tid)
-                                    self._track_team_votes[tid] = -ALLY_LOCK_VOTE
-                                    break
+                    if (is_new_track or tid not in self._enemy_locked) and now is not None and self._ally_spawns:
+                        for sp in self._ally_spawns:
+                            if not (sp["t_from"] <= now <= sp["t_until"]):
+                                continue
+                            if tid in sp["matched"]:
+                                self._ally_locked.add(tid)
+                                break
+                            if len(sp["matched"]) >= sp["max_k"]:
+                                continue
+                            if sp["expected"] is not None and name not in sp["expected"]:
+                                continue
+                            y_hat = sp["y"] - sp["speed"] * max(0.0, now - sp["t_deploy"])
+                            if (abs(tx - sp["x"]) / sp["rx"] + abs(ty - y_hat) / sp["ry"]) <= 1.0:
+                                sp["matched"].add(tid)
+                                self._ally_locked.add(tid)
+                                self._enemy_locked.discard(tid)
+                                self._track_team_votes[tid] = -ALLY_LOCK_VOTE
+                                break
                     # Если ByteTrack пересоздал tid у нашего юнита (напр. Хог у чужой башни после 1-3 кадров дыма) — наследуем ally
                     if is_new_track and tid not in self._ally_locked and self._prev_ally_pos:
                         for p_nm, px, py, pts in self._prev_ally_pos:
@@ -901,9 +986,18 @@ class ArenaDetector:
             ):
                 continue
 
-            # Dynamic 8-Card Opponent Lock: если все 8 карт врага уже подтверждены, глушим галлюцинации остальных классов
+            # Dynamic 8-Card Opponent Lock: если все 8 карт врага уже подтверждены, глушим галлюцинации остальных классов.
+            # Исключение: юниты из нашей колоды на нашей половине (y >= 15.5) без жёсткой блокировки enemy
+            # (на 100% HP без бара, напр. ally archers после сплита за Королём, не должны уничтожаться штрафом *0.15).
+            own_safe_half = (
+                self._own_deck_units is not None
+                and name in self._own_deck_units
+                and ty >= 15.5
+                and (tid is None or tid not in self._enemy_locked)
+            )
             if (
                 team == "enemy"
+                and not own_safe_half
                 and self._opp_allowed_units is not None
                 and not is_arena_tower(name)
                 and name not in self._opp_allowed_units

@@ -121,14 +121,28 @@ def _measure_enemy_king_bar_fallback(frame: np.ndarray) -> float | None:
     return float(np.clip(rightmost / max(1, strip.shape[1]), 0.04, 1.0))
 
 
+_TOWER_CENTERS: dict[str, tuple[float, float]] = {
+    "ally_left": (3.5, 25.5),
+    "ally_right": (14.5, 25.5),
+    "enemy_left": (3.5, 6.0),
+    "enemy_right": (14.5, 6.0),
+}
+
+
 class TowerEstimator:
     """Устойчиво отслеживает HP всех 6 башен (медианный фильтр против перекрытий + быстрое обнуление руин)."""
 
-    def __init__(self, missing_frames_to_destroy: int = 16, missing_sec: float | None = None,
-                 monotonic: bool = False) -> None:
+    def __init__(
+        self,
+        missing_frames_to_destroy: int = 16,
+        missing_sec: float | None = None,
+        monotonic: bool = False,
+        protect_high_hp: bool = False,
+    ) -> None:
         self.missing_limit = missing_frames_to_destroy
         self.missing_sec = missing_sec  # None = старый счёт по кадрам
         self.monotonic = monotonic
+        self.protect_high_hp = bool(protect_high_hp)
         self.reset()
 
     def reset(self) -> None:
@@ -145,8 +159,17 @@ class TowerEstimator:
         self._missing_time = {k: 0.0 for k in self.hp}
         self._rise_confirm = {k: 0 for k in self.hp}
         self._drop_confirm: dict[str, int] = {}
+        self._soft_dead: dict[str, float | None] = {k: None for k in self.hp}
+        self._reappear_hist: dict[str, deque[bool]] = {k: deque(maxlen=8) for k in self.hp}
+        self._last_combat_near: dict[str, float] = {k: -1e9 for k in self.hp}
+        self._king_bar_seen: dict[str, bool] = {"ally": False, "enemy": False}
+        self._last_tap_ts: float = -1e9
         self._last_ts: float | None = None
         self._hist: dict[str, deque[float]] = {k: deque(maxlen=7) for k in self.hp}
+
+    def notify_tap(self, now: float) -> None:
+        """Фиксирует наш тап (в течение 2.2с над ally_left/ally_right может висеть баннер ошибки клика)."""
+        self._last_tap_ts = float(now)
 
     def _push_hp(self, key: str, fill: float | None) -> None:
         if fill is None:
@@ -184,13 +207,16 @@ class TowerEstimator:
         units: list[UnitEntity],
         raw_boxes: list[tuple[int, int, int, int, str, str, float]],
         now: float | None = None,
+        time_left_sec: float | None = None,
     ) -> TowerState:
         by_time = self.missing_sec is not None and now is not None
         # Разрыв между кадрами ограничен 5 с, чтобы пауза цикла не «сносила» башню
         dt = min(5.0, max(0.0, now - self._last_ts)) if by_time and self._last_ts is not None else 0.0
         self._last_ts = now
         seen_tower_body: set[str] = set()
+        seen_body_conf: dict[str, float] = {}
         seen_enemy_king_bar = False
+        near_unit_counts: dict[str, int] = {k: 0 for k in _TOWER_CENTERS}
 
         for u, box in zip(units, raw_boxes):
             name = u.name.lower()
@@ -201,11 +227,13 @@ class TowerEstimator:
                 # Если YOLO перепутал Короля в центре (x~9.0) с Принцессой — не засчитываем это как живую боковую башню!
                 key = f"{u.team}_king" if is_center_king_zone else f"{u.team}_{side}"
                 seen_tower_body.add(key)
+                seen_body_conf[key] = max(seen_body_conf.get(key, 0.0), float(getattr(u, "confidence", 1.0)))
                 self._ever_seen[key] = True
                 self._missing[key] = 0
             elif name == "king-tower":
                 key = f"{u.team}_king"
                 seen_tower_body.add(key)
+                seen_body_conf[key] = max(seen_body_conf.get(key, 0.0), float(getattr(u, "confidence", 1.0)))
                 self._ever_seen[key] = True
                 self._missing[key] = 0
             elif name in ("tower-bar", "dagger-duchess-tower-bar"):
@@ -215,30 +243,92 @@ class TowerEstimator:
                 self._missing[key] = 0
                 if key == "enemy_king":
                     seen_enemy_king_bar = True
+                if key.endswith("_king"):
+                    self._king_bar_seen[u.team] = True
                 self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team, is_duchess=(name == "dagger-duchess-tower-bar")))
             elif name == "king-tower-bar":
                 key = f"{u.team}_king"
                 seen_tower_body.add(key)
                 self._ever_seen[key] = True
                 self._missing[key] = 0
+                self._king_bar_seen[u.team] = True
                 if u.team == "enemy":
                     seen_enemy_king_bar = True
                 self._push_hp(key, _measure_bar_fill(frame, box[:4], u.team, is_duchess=(name == "dagger-duchess-tower-bar")))
+            elif name not in ("bar", "bar-level"):
+                # Учитываем боевые юниты рядом с принцессами (для окклюзий и флага недавнего боя)
+                for tk, (cx, cy) in _TOWER_CENTERS.items():
+                    dist = ((u.x - cx) ** 2 + (u.y - cy) ** 2) ** 0.5
+                    if dist <= 3.0:
+                        near_unit_counts[tk] += 1
+                    if now is not None and dist <= 4.5:
+                        tk_team = "ally" if tk.startswith("ally_") else "enemy"
+                        if u.team != tk_team:
+                            self._last_combat_near[tk] = now
+
+        # Воскрешение (Resurrection) для soft_dead башен: если тело принцессы снова уверенно видно >= 5 из 8 кадров
+        for key in ("ally_left", "ally_right", "enemy_left", "enemy_right"):
+            if self._soft_dead[key] is not None:
+                is_back = key in seen_tower_body and seen_body_conf.get(key, 0.0) >= 0.55
+                self._reappear_hist[key].append(is_back)
+                if sum(self._reappear_hist[key]) >= 5:
+                    self.hp[key] = float(self._soft_dead[key])
+                    self._soft_dead[key] = None
+                    self._reappear_hist[key].clear()
+                    self._missing[key] = 0
+                    self._missing_time[key] = 0.0
+            else:
+                self._reappear_hist[key].clear()
+
+        # Окна центральных UI-баннеров («60с», «30с», «10..0с / Овертайм»)
+        in_banner_window = False
+        if time_left_sec is not None:
+            tl = float(time_left_sec)
+            in_banner_window = (56.0 <= tl <= 62.0) or (26.0 <= tl <= 32.0) or (0.0 <= tl <= 11.0)
 
         # Башню принцессы считаем разрушенной, если на поле видны другие башни (>= 2),
-        # а этой принцессы нет >= 16 кадров (~3.2 сек) — работает даже если бот перезапустился посреди боя!
+        # а этой принцессы нет достаточно долго (с защитой живых башен от перекрытий UI/толпой)
         if len(seen_tower_body) >= 2:
             for key in ("ally_left", "ally_right", "enemy_left", "enemy_right"):
-                if key not in seen_tower_body:
-                    self._missing[key] += 1
-                    # первый кадр без башни время не накапливает
-                    if self._missing[key] > 1:
-                        self._missing_time[key] += dt
-                    gone = (self._missing_time[key] >= self.missing_sec if by_time
-                            else self._missing[key] >= self.missing_limit)
-                    if gone:
-                        self.hp[key] = 0.0
-                        self._hist[key].clear()
+                if key in seen_tower_body or self.hp[key] <= 0.0:
+                    continue
+                if self.protect_high_hp:
+                    # Заморозка таймера missing при известных окклюзиях
+                    tap_occluded = (
+                        key.startswith("ally_")
+                        and now is not None
+                        and (now - self._last_tap_ts) < 2.2
+                    )
+                    if in_banner_window or tap_occluded or near_unit_counts.get(key, 0) >= 2:
+                        continue
+
+                self._missing[key] += 1
+                if self._missing[key] > 1:
+                    self._missing_time[key] += dt
+
+                cur_hp = float(self.hp[key])
+                if self.protect_high_hp and by_time:
+                    team_side = "ally" if key.startswith("ally_") else "enemy"
+                    sibling = f"{team_side}_{'right' if key.endswith('_left') else 'left'}"
+                    king_evidence = self._king_bar_seen.get(team_side, False) and (sibling in seen_tower_body)
+                    recent_combat = (now - self._last_combat_near[key]) <= 5.0 if now is not None else False
+                    if cur_hp < 0.22:
+                        gone = self._missing_time[key] >= float(self.missing_sec)
+                    elif cur_hp < 0.35:
+                        gone = recent_combat and self._missing_time[key] >= max(7.0, float(self.missing_sec))
+                    else:
+                        # При HP >= 0.35 не обнуляем по одному таймауту без улики (активация Короля этой стороны)
+                        gone = king_evidence and self._missing_time[key] >= max(4.5, float(self.missing_sec))
+                else:
+                    gone = (
+                        self._missing_time[key] >= self.missing_sec
+                        if by_time
+                        else self._missing[key] >= self.missing_limit
+                    )
+                if gone:
+                    self._soft_dead[key] = cur_hp
+                    self.hp[key] = 0.0
+                    self._hist[key].clear()
 
         for key in seen_tower_body:
             self._missing_time[key] = 0.0

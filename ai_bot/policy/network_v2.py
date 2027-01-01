@@ -455,6 +455,68 @@ class UniversalClashNet(nn.Module):
             total_lp = torch.where(played, card_lp + pos_lp, card_lp)
         return card_act, pos_act, total_lp, value
 
+    @torch.no_grad()
+    def act_equivariant(
+        self,
+        obs: dict[str, torch.Tensor],
+        obs_flip: dict[str, torch.Tensor],
+        deterministic: bool = False,
+        temperature: float = 1.0,
+        pos_temperature: float = 1.0,
+        wait_bias: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """X-эквивариантный инференс за один проход батчом [obs, flip_x(obs)].
+
+        Усредняет card_logits, value и обратно-отражённые pos_logits, математически
+        устраняя асимметрию весов между левой и правой линиями.
+        """
+        batched = {k: torch.cat([obs[k], obs_flip[k]], dim=0) for k in obs}
+        card_logits_b, pos_logits_b, value_b = self.forward_dict(batched)
+        B = obs["spatial"].shape[0]
+        card_logits = 0.5 * (card_logits_b[:B].float() + card_logits_b[B:].float())
+        pos_orig = pos_logits_b[:B].float()
+        pos_unflip = (
+            pos_logits_b[B:]
+            .float()
+            .view(B, 4, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+            .flip(-1)
+            .reshape(B, 4, NUM_POSITIONS)
+        )
+        pos_logits = 0.5 * (pos_orig + pos_unflip)
+        value = 0.5 * (value_b[:B].float() + value_b[B:].float())
+
+        if wait_bias != 0.0:
+            card_logits = card_logits.clone()
+            card_logits[:, 0] = card_logits[:, 0] + float(wait_bias)
+
+        with torch.amp.autocast(device_type=card_logits.device.type, enabled=False):
+            if deterministic:
+                card_act = card_logits.argmax(dim=-1)
+                card_dist = Categorical(logits=card_logits)
+                card_lp = card_dist.log_prob(card_act)
+            else:
+                c_logits = card_logits / max(1e-3, temperature)
+                card_dist = Categorical(logits=c_logits)
+                card_act = card_dist.sample()
+                card_lp = card_dist.log_prob(card_act)
+
+            slot_idx = (card_act - 1).clamp(min=0, max=3)
+            sel_pos_logits = pos_logits[torch.arange(B, device=card_act.device), slot_idx]
+            if deterministic:
+                pos_act = sel_pos_logits.argmax(dim=-1)
+                pos_dist = Categorical(logits=sel_pos_logits)
+                pos_lp = pos_dist.log_prob(pos_act)
+            else:
+                p_logits = sel_pos_logits / max(1e-3, pos_temperature)
+                pos_dist = Categorical(logits=p_logits)
+                pos_act = pos_dist.sample()
+                pos_lp = pos_dist.log_prob(pos_act)
+
+            played = (card_act >= 1) & (card_act <= 4)
+            pos_act = torch.where(played, pos_act, torch.zeros_like(pos_act))
+            total_lp = torch.where(played, card_lp + pos_lp, card_lp)
+        return card_act, pos_act, total_lp, value
+
     def evaluate_actions(
         self,
         obs: dict[str, torch.Tensor],

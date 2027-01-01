@@ -32,6 +32,8 @@ class HandRecognizer:
         self._color_matrix: np.ndarray | None = None  # (N_cards, 3*D) нормированные BGR векторы
         self.last_evo_ready: list[bool] = [False, False, False, False]
         self.last_is_hero: list[bool] = [False, False, False, False]
+        self.last_slot_sat: list[float] = [0.0, 0.0, 0.0, 0.0]
+        self.last_raw_top: list[tuple[str, float]] = [("unknown", 0.0)] * 4
         if templates_dir is not None:
             self.load_templates(templates_dir)
 
@@ -222,11 +224,13 @@ class HandRecognizer:
         result: list[str] = []
         evo_flags: list[bool] = []
         hero_flags: list[bool] = []
+        raw_top: list[tuple[str, float]] = []
         slot_meta: list[tuple[float, np.ndarray, float]] = []  # (score, pool, min_score_eff)
         for row_i, crop in enumerate(crops):
             row = scores[row_i]
             u_idx = int(row.argmax())
             u_sc = float(row[u_idx])
+            u_base, _, _ = self._strip_variant(self._names[u_idx])
             idx, sc, pool = u_idx, u_sc, row
             if masked is not None and not mask[u_idx]:
                 r_row = masked[row_i]
@@ -247,6 +251,7 @@ class HandRecognizer:
 
             # Пустой тёмно-синий слот во время анимации прилёта карты имеет низкий контраст (std < 22)
             gray_std = float(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std())
+            raw_top.append((u_base, u_sc) if gray_std >= 22.0 else ("unknown", 0.0))
             if gray_std < 22.0:
                 picked = "unknown"
             elif sc < min_score_eff:
@@ -310,6 +315,8 @@ class HandRecognizer:
 
         self.last_evo_ready = evo_flags
         self.last_is_hero = hero_flags
+        self.last_slot_sat = list(sats)
+        self.last_raw_top = raw_top
         return result
 
     def recognize_next_card(

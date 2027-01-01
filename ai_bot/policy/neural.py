@@ -8,7 +8,7 @@ import torch
 
 from ai_bot.policy.base import NON_UNIT_CLASSES, Policy, get_card_cost, sanitize_action
 from ai_bot.policy.encoder import decode_action_id, encode_state
-from ai_bot.policy.encoder_v2 import decode_action_v2, encode_state_v2
+from ai_bot.policy.encoder_v2 import decode_action_v2, encode_state_v2, flip_obs_v2_x
 from ai_bot.policy.network import ClashActorCritic
 from ai_bot.policy.network_v2 import UniversalClashNet, build_model_v2
 from ai_bot.policy.guards import naked_tank_slots
@@ -31,6 +31,7 @@ class NeuralPolicy(Policy):
         tank_guard_elixir: float = 0.0,
         wait_bias: float = 0.0,
         pure_neural: bool = False,
+        equivariant: bool = True,
     ) -> None:
         self.device = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
         self.deterministic = deterministic
@@ -41,6 +42,7 @@ class NeuralPolicy(Policy):
         self.tank_guard_elixir = tank_guard_elixir  # 0 = выкл.; иначе не ставить «голый» Giant ниже этого эликсира
         self.wait_bias = float(wait_bias)  # калибровка логита WAIT для низкой температуры (>0 терпеливее, <0 активнее)
         self.pure_neural = bool(pure_neural)  # True = ноль внешних override/костылей (только маска легальности)
+        self.equivariant = bool(equivariant)  # True = X-симметризация [obs, flip_x(obs)] за 1 проход батчом B=2
 
         ckpt = torch.load(str(checkpoint_path), map_location=self.device, weights_only=False)
         self.arch = str(ckpt.get("arch", "v1"))
@@ -423,7 +425,9 @@ class NeuralPolicy(Policy):
         return None
 
     @torch.inference_mode()
-    def _select_action_v2(self, state: CanonicalState) -> Action:
+    def _select_action_v2(
+        self, state: CanonicalState, blocked_slots: set[int] | None = None
+    ) -> Action:
         # В режиме pure_neural (v8) отключаем все внешние override — 100% решений принимает сама нейросеть.
         if not self.pure_neural:
             if getattr(self.model, "use_history", False):
@@ -438,17 +442,33 @@ class NeuralPolicy(Policy):
                 return override
 
         obs_np = encode_state_v2(state)
+        if blocked_slots:
+            for bs in blocked_slots:
+                if 0 <= bs < 4:
+                    obs_np["slot_mask"][bs + 1] = False
         if state.ally_elixir >= 9.6 and obs_np["slot_mask"][1:].any():
             obs_np["slot_mask"][0] = False
         obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs_np.items()}
         pos_temp = self.tile_temperature if self.tile_temperature is not None else self.temperature
-        card_act, pos_act, _, value = self.model.act(
-            obs_t,
-            deterministic=self.deterministic,
-            temperature=max(0.1, self.temperature),
-            pos_temperature=max(0.05, pos_temp),
-            wait_bias=self.wait_bias,
-        )
+        if self.equivariant and hasattr(self.model, "act_equivariant"):
+            obs_flip_np = flip_obs_v2_x(obs_np)
+            obs_flip_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs_flip_np.items()}
+            card_act, pos_act, _, value = self.model.act_equivariant(
+                obs_t,
+                obs_flip_t,
+                deterministic=self.deterministic,
+                temperature=max(0.1, self.temperature),
+                pos_temperature=max(0.05, pos_temp),
+                wait_bias=self.wait_bias,
+            )
+        else:
+            card_act, pos_act, _, value = self.model.act(
+                obs_t,
+                deterministic=self.deterministic,
+                temperature=max(0.1, self.temperature),
+                pos_temperature=max(0.05, pos_temp),
+                wait_bias=self.wait_bias,
+            )
         c_id = int(card_act.item())
         p_id = int(pos_act.item())
         self.last_value = float(value.item())
@@ -525,9 +545,11 @@ class NeuralPolicy(Policy):
         return final_action
 
     @torch.inference_mode()
-    def select_action(self, state: CanonicalState) -> Action:
+    def select_action(
+        self, state: CanonicalState, blocked_slots: set[int] | None = None
+    ) -> Action:
         if self.arch == "v2":
-            return self._select_action_v2(state)
+            return self._select_action_v2(state, blocked_slots=blocked_slots)
         spatial, global_vec, mask = encode_state(state)
         # Не даём эликсиру сгорать на 10: при >= 9.0 принудительно запрещаем WAIT, если есть доступная карта
         if state.ally_elixir >= 9.0 and mask[1:].any():

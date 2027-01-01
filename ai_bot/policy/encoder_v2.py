@@ -534,3 +534,42 @@ def factored_to_flat_action_id(card_act: int, pos_act: int) -> int:
     if card_act >= 5:
         return 1 + 4 * NUM_POSITIONS + (int(card_act) - 5)
     return 1 + (int(card_act) - 1) * NUM_POSITIONS + int(pos_act)
+
+
+def flip_obs_v2_x(obs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Точное горизонтальное отражение (лево <-> право) наблюдения v2.
+
+    Инволюция: flip_obs_v2_x(flip_obs_v2_x(obs)) == obs.
+    Используется для X-эквивариантного инференса (убирает врождённый перекос по линии).
+    """
+    out = dict(obs)
+    out["spatial"] = np.ascontiguousarray(obs["spatial"][:, :, ::-1])
+    out["pos_mask"] = np.ascontiguousarray(obs["pos_mask"][:, :, ::-1])
+
+    gv = obs["global_vec"].copy()
+    gv[8], gv[9] = gv[9], gv[8]      # ally_left <-> ally_right
+    gv[11], gv[12] = gv[12], gv[11]  # enemy_left <-> enemy_right
+    out["global_vec"] = gv
+
+    ent = obs["entities"].copy()
+    emask = obs["entity_mask"]
+    if emask.any():
+        ent[emask, 0] = 1.0 - ent[emask, 0]  # x -> 1 - x
+        ent[emask, 2] = -ent[emask, 2]       # vx -> -vx
+    # Переставляем пары боковых башен в TOWER_LAYOUT (1<->2 ally, 4<->5 enemy)
+    ecids = obs["entity_card_ids"].copy()
+    em = emask.copy()
+    for a, b in ((1, 2), (4, 5)):
+        ent[[a, b]] = ent[[b, a]]
+        ecids[[a, b]] = ecids[[b, a]]
+        em[[a, b]] = em[[b, a]]
+    out["entities"] = ent
+    out["entity_card_ids"] = ecids
+    out["entity_mask"] = em
+
+    rp = obs["recent_plays"].copy()
+    rpm = obs["recent_play_mask"]
+    if rpm.any():
+        rp[rpm, CARD_FEAT_DIM + 1] = 1.0 - rp[rpm, CARD_FEAT_DIM + 1]
+    out["recent_plays"] = rp
+    return out

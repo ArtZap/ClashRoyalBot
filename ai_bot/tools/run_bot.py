@@ -38,7 +38,7 @@ from ai_bot.vision.abilities import ABILITY_COST, detect_abilities  # noqa: E402
 from ai_bot.vision.detector import ArenaDetector  # noqa: E402
 from ai_bot.vision.elixir import read_ally_elixir  # noqa: E402
 from ai_bot.vision.hand import HandRecognizer  # noqa: E402
-from ai_bot.vision.hand_filter import HandStabilizer  # noqa: E402
+from ai_bot.vision.hand_filter import HandStabilizer, LiveDeckTracker  # noqa: E402
 from ai_bot.policy.base import SPELL_CARDS, get_card_cost  # noqa: E402
 from ai_bot.state.card_db import canon  # noqa: E402
 from ai_bot.state.deck_sync import LiveDeckDetector, load_collection, read_deck_from_frame, sync_collection_on_startup  # noqa: E402
@@ -281,6 +281,7 @@ def main() -> None:
     if deck_allowed:
         print(f"[DECK PRIOR] колода из collection.json: {', '.join(deck_allowed)}")
     hand_stab = HandStabilizer()
+    drift_tracker = LiveDeckTracker(base_deck=deck_allowed)
     own_cycle = OwnCycleTracker(deck=deck_allowed, normalize=_slug)
     detector.set_own_deck(deck_allowed)
     if args.arena is not None:
@@ -290,7 +291,11 @@ def main() -> None:
     tracker = OpponentTracker(count_copies=args.opp_count_copies == "on")
     recent_tracker = RecentPlayTracker()
     vel_tracker = UnitVelocityTracker()
-    tower_est = TowerEstimator(missing_sec=args.tower_missing_sec or None, monotonic=args.tower_monotonic == "on")
+    tower_est = TowerEstimator(
+        missing_sec=args.tower_missing_sec or None,
+        monotonic=args.tower_monotonic == "on",
+        protect_high_hp=True,
+    )
     elixir_filter = ElixirFilter() if args.elixir_filter == "on" else None
     if args.policy == "neural":
         print(f"Загрузка нейросети: {args.checkpoint}")
@@ -436,6 +441,7 @@ def main() -> None:
                     deck, unlocked = sync_collection_on_startup(collection_path, default_tag=sync_tag, timeout_sec=8.0)
                     if len(deck) == 8:
                         live_deck.set_deck(deck, unlocked)
+                        drift_tracker.set_base_deck(deck)
                         own_cycle.set_deck(deck)
                         detector.set_own_deck(deck)
                         hand_stab.reset()
@@ -449,6 +455,7 @@ def main() -> None:
                     deck, msg = read_deck_from_frame(snap_frame, tdir, collection_path)
                     if len(deck) == 8:
                         live_deck.set_deck(deck)
+                        drift_tracker.set_base_deck(deck)
                         own_cycle.set_deck(deck)
                         detector.set_own_deck(deck)
                         hand_stab.reset()
@@ -529,7 +536,10 @@ def main() -> None:
             # во время активного боя рука (2+ карты) или эликсир >= 0.4 железно защищают от ложного выхода в OK!
             elixir = read_ally_elixir(frame, cal)
             frame_verdict = None
-            cur_allowed = live_deck.allowed if args.deck_prior == "on" else None
+            if args.deck_prior == "on":
+                cur_allowed = drift_tracker.effective_allowed() if drift_tracker.drift else live_deck.allowed
+            else:
+                cur_allowed = None
             raw_hand = hand_rec.recognize(frame, cal, allowed=cur_allowed, ally_elixir=elixir)
             hand_alive = was_in_battle and (
                 len({c for c in raw_hand if c != "unknown"}) >= 2 or elixir >= 0.4
@@ -582,6 +592,9 @@ def main() -> None:
                 hand_stab.reset()
                 own_cycle.reset()
                 live_deck.reset_battle()
+                drift_tracker.reset_battle()
+                if drift_tracker.base_deck and args.deck_prior == "on":
+                    detector.set_own_deck(list(drift_tracker.base_deck))
                 if verifier is not None:
                     verifier.pending = None
                 if anomaly is not None:
@@ -601,6 +614,20 @@ def main() -> None:
             else:
                 hand = raw_hand
             if in_battle:
+                was_drift = drift_tracker.drift
+                drift_active, newly_cards = drift_tracker.observe(hand_rec.last_raw_top)
+                if drift_active and not was_drift:
+                    print(f"[DECK DRIFT] Обнаружена новая карта вне collection.json ({newly_cards}) -> снимаю устаревший deck_prior")
+                    own_cycle.set_deck(None)
+                if drift_active:
+                    detector.set_deck_drift(len(drift_tracker.live_cards) < 8)
+                    for nc in newly_cards:
+                        detector.register_own_card(nc)
+                    if len(drift_tracker.live_cards) == 8 and newly_cards:
+                        new8 = sorted(drift_tracker.live_cards)
+                        print(f"[DECK DRIFT] Собрана новая колода (8/8): {', '.join(new8)}")
+                        own_cycle.set_deck(new8)
+                        detector.set_own_deck(new8)
                 was_mismatch = live_deck._mismatch_detected
                 updated_deck = live_deck.observe(hand)
                 if live_deck._mismatch_detected and not was_mismatch:
@@ -616,13 +643,6 @@ def main() -> None:
             else:
                 next_card = None
 
-            # Читаем HP башен ДО фильтра фантомов и velocity-призраков, пока units и raw_boxes строго 1-к-1!
-            towers = tower_est.update(frame, units, raw_boxes, now=time.perf_counter()) if in_battle else TowerState()
-
-            if in_battle:
-                units = tracker.filter_static_phantoms(ts, units)
-                vel_tracker.update(ts, units)
-
             elapsed_battle = (ts - battle_start_ts) if in_battle else 0.0
             overtime = elapsed_battle >= 180.0
             time_left_sec = max(0.0, (300.0 - elapsed_battle) if overtime else (180.0 - elapsed_battle))
@@ -636,6 +656,17 @@ def main() -> None:
             if clock is not None:
                 time_left_sec, overtime, elapsed_battle = clock
                 elixir_rate = elixir_rate_for(elapsed_battle)
+
+            # Читаем HP башен ДО фильтра фантомов и velocity-призраков, пока units и raw_boxes строго 1-к-1!
+            towers = (
+                tower_est.update(frame, units, raw_boxes, now=time.perf_counter(), time_left_sec=time_left_sec)
+                if in_battle
+                else TowerState()
+            )
+
+            if in_battle:
+                units = tracker.filter_static_phantoms(ts, units)
+                vel_tracker.update(ts, units)
 
             # Добавляем ещё не появившихся (в анимации деплоя) своих юнитов в состояние,
             # чтобы нейросеть знала о задержке появления и не дублировала постановку
@@ -742,7 +773,26 @@ def main() -> None:
                 if deck_mem.current_hash and deck_mem.current_hash != online_learner.deck_hash:
                     online_learner.switch_deck(deck_mem.current_hash)
                 decision_start = time.perf_counter()
-                action = policy.select_action(state)
+                # SlotActionFSM Pre-Tap Gate: не даём кликать в слот во время анимации добора, КД карты,
+                # по серой иконке (сервер ещё не дал эликсир) или при недостаточном запасе эликсира на латенси.
+                blocked_slots: set[int] = set()
+                slot_sats = getattr(hand_rec, "last_slot_sat", None)
+                for s_idx in range(min(4, len(state.hand))):
+                    s_card = state.hand[s_idx]
+                    s_sat = slot_sats[s_idx] if (slot_sats is not None and s_idx < len(slot_sats)) else None
+                    if not hand_stab.is_slot_ready(s_idx, now, sat=s_sat, min_sat=36.0):
+                        blocked_slots.add(s_idx)
+                        continue
+                    s_cost = float(get_card_cost(s_card, default_cost=4))
+                    elx_margin = 0.0 if state.ally_elixir >= 9.6 else (0.35 if s_cost <= 2.0 else 0.25)
+                    if state.ally_elixir < s_cost + elx_margin:
+                        blocked_slots.add(s_idx)
+                if isinstance(policy, NeuralPolicy):
+                    action = policy.select_action(state, blocked_slots=blocked_slots)
+                else:
+                    action = policy.select_action(state)
+                    if action.slot is not None and action.slot in blocked_slots:
+                        action = Action(slot=None)
                 decision_end = time.perf_counter()
                 decision_ms = round((decision_end - decision_start) * 1000.0, 1)
                 frame_to_decision_ms = round((decision_end - ts) * 1000.0, 1)
@@ -786,6 +836,7 @@ def main() -> None:
                         )
                         hand_stab.notify_played(action.slot, time.perf_counter(), next_card=next_card)
                         tap_ts = time.perf_counter()
+                        tower_est.notify_tap(tap_ts)
                         if verifier is not None:
                             verifier.register(
                                 PendingPlay(
@@ -805,7 +856,9 @@ def main() -> None:
                         card_slug = canon(card_name)
                         if card_slug not in SPELL_CARDS:
                             # Закрепляем рождённый в этой точке трек как ally (защита от самострела)
-                            detector.register_ally_spawn(action.tile_x, action.tile_y, ts, deploy_sec=deploy_sec)
+                            detector.register_ally_spawn(
+                                action.tile_x, action.tile_y, ts, deploy_sec=deploy_sec, card_name=card_slug
+                            )
                             pending_plays.append(
                                 (
                                     time.perf_counter() + deploy_sec,

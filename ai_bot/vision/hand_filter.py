@@ -15,13 +15,22 @@ UNKNOWN = "unknown"
 
 class HandStabilizer:
     def __init__(
-        self, slots: int = 4, window: int = 3, min_votes: int = 2, hold_sec: float = 4.0, block_sec: float = 2.5
+        self,
+        slots: int = 4,
+        window: int = 3,
+        min_votes: int = 2,
+        hold_sec: float = 4.0,
+        block_sec: float = 2.5,
+        refill_min_sec: float = 1.65,
+        card_cooldown_sec: float = 3.5,
     ) -> None:
         self.slots = slots
         self.window = window
         self.min_votes = min_votes
         self.hold_sec = hold_sec
         self.block_sec = block_sec
+        self.refill_min_sec = float(refill_min_sec)
+        self.card_cooldown_sec = float(card_cooldown_sec)
         self.reset()
 
     def reset(self) -> None:
@@ -32,6 +41,8 @@ class HandStabilizer:
         self._last_confirm_ts: list[float] = [-1e9] * self.slots
         self._blocked: list[str | None] = [None] * self.slots
         self._blocked_ts: list[float] = [0.0] * self.slots
+        self._refill_until: list[float] = [0.0] * self.slots
+        self._card_cd_until: dict[str, float] = {}
         self._pending_next: list[str | None] = [None] * self.slots
         self._last_ts: float | None = None
 
@@ -50,6 +61,7 @@ class HandStabilizer:
         old = self._stable[slot]
         self._blocked[slot] = old if old != UNKNOWN else self._blocked[slot]
         self._blocked_ts[slot] = ts
+        self._refill_until[slot] = ts + self.refill_min_sec
         self._pending_next[slot] = (
             next_card if (next_card and next_card != UNKNOWN and next_card != old) else None
         )
@@ -60,9 +72,14 @@ class HandStabilizer:
         self._last_confirm_ts[slot] = -1e9
 
     def confirm_played(self, slot: int, ts: float) -> None:
-        """Розыгрыш подтверждён списанием эликсира: можно безопасно подставить next_card вместо unknown."""
+        """Розыгрыш подтверждён списанием эликсира: вешаем кулдаун на карту и не подставляем next до конца анимации."""
         if not (0 <= slot < self.slots):
             return
+        old = self._blocked[slot]
+        if old and old != UNKNOWN:
+            self._card_cd_until[old] = ts + self.card_cooldown_sec
+        if ts < self._refill_until[slot]:
+            return  # слот ещё пустой/в анимации добора — не разрешаем клик в него
         nxt = self._pending_next[slot]
         self._pending_next[slot] = None
         if not nxt or nxt == UNKNOWN:
@@ -75,7 +92,23 @@ class HandStabilizer:
         """Розыгрыш не прошёл (карта осталась в слоте) — снова принимаем её."""
         if 0 <= slot < self.slots:
             self._blocked[slot] = None
+            self._refill_until[slot] = 0.0
             self._pending_next[slot] = None
+
+    def is_slot_ready(self, slot: int, ts: float, sat: float | None = None, min_sat: float = 36.0) -> bool:
+        """Проверяет, готов ли слот к безопасному тапу (закончена анимация добора, нет КД карты, иконка не серая)."""
+        if not (0 <= slot < self.slots):
+            return False
+        if ts < self._refill_until[slot]:
+            return False
+        card = self._stable[slot]
+        if card == UNKNOWN:
+            return False
+        if ts < self._card_cd_until.get(card, 0.0):
+            return False
+        if sat is not None and sat < min_sat:
+            return False
+        return True
 
     def update(
         self,
@@ -144,3 +177,72 @@ class HandStabilizer:
                 self._stable_hero[i] = False
 
         return list(self._stable)
+
+
+class LiveDeckTracker:
+    """Self-healing трекер колоды: обнаруживает смену карт в игре без ручного ресинка API.
+
+    Отслеживает безусловные (до deck_prior) совпадения `raw_top` из HandRecognizer.
+    Если карта вне стартовой колоды `base_deck` уверенно подтверждается (conf >= min_conf,
+    >= min_hits кадров), включает `drift = True`, снимает устаревший `deck_prior` и реактивно
+    собирает новую 8-карточную колоду, синхронизируя её с детектором (`_own_deck_units`).
+    """
+
+    def __init__(
+        self,
+        base_deck: list[str] | set[str] | None = None,
+        min_conf: float = 0.78,
+        min_hits: int = 5,
+    ) -> None:
+        self.min_conf = float(min_conf)
+        self.min_hits = int(min_hits)
+        self.base_deck: set[str] = {
+            c.lower().strip().replace(" ", "-").replace(".", "")
+            for c in (base_deck or ())
+            if c and str(c).lower() != UNKNOWN
+        }
+        self.live_cards: set[str] = set()
+        self.raw_hits: Counter[str] = Counter()
+        self.drift: bool = False
+
+    def set_base_deck(self, cards: list[str] | set[str] | None) -> None:
+        self.base_deck = {
+            c.lower().strip().replace(" ", "-").replace(".", "")
+            for c in (cards or ())
+            if c and str(c).lower() != UNKNOWN
+        }
+        self.live_cards.clear()
+        self.raw_hits.clear()
+        self.drift = False
+
+    def reset_battle(self) -> None:
+        """Между боями: если в прошлом бою собрали полную новую 8-карточную колоду, закрепляем её как base_deck."""
+        if self.drift and len(self.live_cards) == 8:
+            self.base_deck = set(self.live_cards)
+            self.drift = False
+        self.live_cards.clear()
+        self.raw_hits.clear()
+
+    def observe(self, raw_top: list[tuple[str, float]]) -> tuple[bool, list[str]]:
+        """Возвращает (drift_active, newly_confirmed_cards)."""
+        newly: list[str] = []
+        for card, conf in raw_top:
+            if not card or card == UNKNOWN or conf < self.min_conf:
+                continue
+            slug = card.lower().strip().replace(" ", "-").replace(".", "")
+            self.raw_hits[slug] += 1
+            if self.raw_hits[slug] >= self.min_hits and slug not in self.live_cards:
+                if len(self.live_cards) < 8:
+                    self.live_cards.add(slug)
+                    newly.append(slug)
+                if self.base_deck and slug not in self.base_deck:
+                    self.drift = True
+        return self.drift, newly
+
+    def effective_allowed(self) -> set[str] | None:
+        """Возвращает актуальный deck_prior для HandRecognizer (None во время дрифта до сбора 8 карт)."""
+        if not self.drift:
+            return set(self.base_deck) if self.base_deck else None
+        if len(self.live_cards) >= 8:
+            return set(self.live_cards)
+        return None
