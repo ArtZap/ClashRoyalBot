@@ -58,10 +58,12 @@ DEFAULTS: dict = {
     "usb_vpn": True,
     "laptop_cool": False,
     "policy": "neural",
-    "checkpoint": str(MODELS_DIR / "policy_v7_2_best.pt") if (MODELS_DIR / "policy_v7_2_best.pt").exists() else str(_DEFAULT_CKPT),
+    "checkpoint": str(MODELS_DIR / "policy_v8_ft_best.pt") if (MODELS_DIR / "policy_v8_ft_best.pt").exists() else (str(MODELS_DIR / "policy_v7_2_best.pt") if (MODELS_DIR / "policy_v7_2_best.pt").exists() else str(_DEFAULT_CKPT)),
+    "detector": "yolo11s_v4" if (MODELS_DIR / "yolo11s_736x480_best.pt").exists() else "2x_yolov8l",
+    "pure_neural": True,
     "temperature": 0.55,
     "tile_temp": 0.15,
-    "wait_bias": 0.25,
+    "wait_bias": 0.0,
     "cooldown": 0.75,
     "play_mode": "tap",
     "record": True,
@@ -164,6 +166,15 @@ def _save_preset(cfg: dict) -> None:
 
 def build_command(cfg: dict) -> list[str]:
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+    det_choice = str(cfg.get("detector") or "2x_yolov8l")
+    yolo11_pt = MODELS_DIR / "yolo11s_736x480_best.pt"
+    if det_choice == "yolo11s_v4" and yolo11_pt.exists():
+        imgsz_val = "736x480"
+        extra_det = ["--weights", str(yolo11_pt), "--conf", "0.30"]
+    else:
+        imgsz_val = str(int(cfg["imgsz"]))
+        extra_det = []
+
     cmd = [
         py,
         str(RUN_BOT_PY),
@@ -184,8 +195,11 @@ def build_command(cfg: dict) -> list[str]:
         "--verify-plays", "on" if cfg["verify_plays"] else "off",
         "--stream-fps", str(int(cfg["stream_fps"])),
         "--ui-fps", str(int(cfg["ui_fps"])),
-        "--imgsz", str(int(cfg["imgsz"])),
+        "--imgsz", imgsz_val,
+        *extra_det,
     ]
+    if cfg.get("pure_neural"):
+        cmd.append("--pure-neural")
     tag = str(cfg.get("player_tag") or "").strip()
     if tag:
         if not tag.startswith("#"):
@@ -354,19 +368,21 @@ class BotLauncherWindow(Gtk.Window):
         self._add_switch(grid2, 2, "Авто-награды/прокачка", "auto_menu")
         self._add_switch(grid2, 3, "Без кликов (--dry-run)", "dry_run")
         self._add_switch(grid2, 4, "ECO-режим со старта", "eco")
-        self._add_spin(grid2, 5, "Stream FPS:", "stream_fps", 5, 30, 1, digits=0)
-        self._add_spin(grid2, 6, "UI FPS:", "ui_fps", 5, 60, 5, digits=0)
+        self._add_switch(grid2, 5, "Чистая нейросеть (v8)", "pure_neural")
+        self._add_spin(grid2, 6, "Stream FPS:", "stream_fps", 5, 30, 1, digits=0)
+        self._add_spin(grid2, 7, "UI FPS:", "ui_fps", 5, 60, 5, digits=0)
 
         sec3, grid3 = self._make_section("Зрение и трекеры")
         cols.pack_start(sec3, True, True, 0)
-        self._add_switch(grid3, 0, "Читать таймер боя", "read_timer")
-        self._add_switch(grid3, 1, "Фильтр эликсира", "elixir_filter")
-        self._add_switch(grid3, 2, "Монотонность башен", "tower_monotonic")
-        self._add_switch(grid3, 3, "Авто-синк профиля", "sync_profile")
-        self._add_switch(grid3, 4, "Deck prior (8 карт)", "deck_prior")
-        self._add_switch(grid3, 5, "Проверка тапов (verify)", "verify_plays")
-        self._add_spin(grid3, 6, "Tower missing (сек):", "tower_missing_sec", 0.0, 10.0, 0.5, digits=1)
-        self._add_combo(grid3, 7, "YOLO imgsz:", "imgsz", ["896", "736", "640", "512", "480"])
+        self._add_combo(grid3, 0, "Детектор:", "detector", ["yolo11s_v4", "2x_yolov8l"])
+        self._add_switch(grid3, 1, "Читать таймер боя", "read_timer")
+        self._add_switch(grid3, 2, "Фильтр эликсира", "elixir_filter")
+        self._add_switch(grid3, 3, "Монотонность башен", "tower_monotonic")
+        self._add_switch(grid3, 4, "Авто-синк профиля", "sync_profile")
+        self._add_switch(grid3, 5, "Deck prior (8 карт)", "deck_prior")
+        self._add_switch(grid3, 6, "Проверка тапов (verify)", "verify_plays")
+        self._add_spin(grid3, 7, "Tower missing (сек):", "tower_missing_sec", 0.0, 10.0, 0.5, digits=1)
+        self._add_combo(grid3, 8, "YOLO imgsz:", "imgsz", ["896", "736", "640", "512", "480"])
 
         # Предпросмотр команды
         self._preview_lbl = Gtk.Label(xalign=0.0)

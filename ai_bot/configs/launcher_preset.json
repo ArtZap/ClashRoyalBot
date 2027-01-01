@@ -2,14 +2,18 @@
   "player_tag": "#22YPUC800V",
   "calibration": "/mnt/addmem/ClashRoyale/ai_bot/configs/poco_calibration.json",
   "usb_vpn": true,
+  "laptop_cool": true,
   "policy": "neural",
-  "checkpoint": "/mnt/addmem/ClashRoyale/ai_bot/models/policy_v7_2_best.pt",
+  "checkpoint": "/mnt/addmem/ClashRoyale/ai_bot/models/policy_v8_ft_best.pt",
+  "detector": "yolo11s_v4",
+  "pure_neural": true,
   "temperature": 0.55,
   "tile_temp": 0.15,
-  "wait_bias": 0.25,
+  "wait_bias": 0.0,
   "cooldown": 0.75,
   "play_mode": "tap",
   "record": true,
+  "record_frames": false,
   "auto_menu": false,
   "dry_run": false,
   "eco": true,
@@ -22,5 +26,5 @@
   "verify_plays": true,
   "stream_fps": 8,
   "ui_fps": 8,
-  "imgsz": 640
+  "imgsz": 736
 }
