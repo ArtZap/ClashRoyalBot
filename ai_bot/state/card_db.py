@@ -33,7 +33,7 @@ ALIASES: dict[str, str] = {
     "ice-spirits": "ice-spirit",
     "snowball": "giant-snowball",
     "elite-archer": "magic-archer",
-    "dart-barrell": "dart-goblin",
+    "dart-barrell": "flying-machine",
     "blowdart-goblin": "dart-goblin",
     "axe-man": "executioner",
     "assassin": "bandit",
@@ -63,18 +63,63 @@ ALIASES: dict[str, str] = {
     "guard": "guards",
     "skeleton-dragon": "skeleton-dragons",
     "goblin-brawler": "goblins",
-    "zappy": "zappies",
+    "zappy": "mini-sparkys",
+    "zappies": "mini-sparkys",
+    "mini-zap-machine": "mini-sparkys",
     "phoenix-big": "phoenix",
     "phoenix-small": "phoenix",
     "phoenix-egg": "phoenix",
+    "phoenix-no-respawn": "phoenix",
     "hog": "royal-hogs",
     "royal-hog": "royal-hogs",
+    "voodoo-hog": "royal-hogs",
     "rascal-boy": "rascals",
     "rascal-girl": "rascals",
     "elite-barbarian": "elite-barbarians",
+    "angry-barbarian": "barbarians",
+    "barb-log-barbarian-hero": "barbarians",
+    "rage-barbarian-evo-ghost": "lumberjack",
     "lava-pup": "minions",
+    "lava-pups": "minions",
     "golemite": "knight",
     "dart-goblin": "dart-goblin",
+    # RoyaleSim unit_type -> канонический slug реального юнита (для спавнеров, бочек, героев и эволюций)
+    "barrel-goblin": "goblins",
+    "bush-goblin": "goblins",
+    "goblin-curse-goblin": "goblins",
+    "goblin-stab": "goblins",
+    "spear-goblin-giant": "spear-goblins",
+    "graveyard-rework-skeleton": "skeletons",
+    "skeleton-king-skeleton": "skeletons",
+    "skeleton-trooper": "skeletons",
+    "skeleton-container-new": "skeletons",
+    "skeleton-army-ev1-soldier": "skeletons",
+    "skeleton-army-ev1-spectral": "skeletons",
+    "skeleton-army-ev1-general": "skeletons",
+    "skeleton-warrior": "guards",
+    "skeleton-warrior-spooky-chess": "guards",
+    "recruit": "royal-recruits",
+    "recruit-chess": "royal-recruits",
+    "delivery-recruit": "royal-recruits",
+    "wallbreaker": "wall-breakers",
+    "wallbreaker-mini": "wall-breakers",
+    "ram": "battle-ram",
+    "broken-cannon": "cannon",
+    "musketeer-turret": "cannon",
+    "furnace-rework": "furnace",
+    "goblin-drill-dig": "goblin-drill",
+    "goblin-demolisher-kamikaze-form": "goblin-demolisher",
+    "goblin-cage-ev1-goblin-brawler": "goblins",
+    "goblin-cage-ev1-tempname": "goblin-cage",
+    "goblin-hero": "goblins",
+    "goblin-hero-flag-building": "goblin-hut",
+    "three-musketeer": "three-musketeers",
+    "champion-guard": "knight",
+    "goblinstein-doctor": "goblinstein",
+    "electro-dragon-ev1": "electro-dragon",
+    "elixir-golem1": "elixir-golem",
+    "elixir-golem2": "elixir-golem",
+    "elixir-golem4": "elixir-golem",
 }
 # Не-юниты из детектора (башни, полоски, UI)
 NON_UNIT_TOKENS = ("tower", "bar", "bar-level", "clock", "emote", "text", "elixir", "selected", "dirt", "symbol", "skill", "shock", "axe", "bomb", "goblin-ball")
@@ -103,9 +148,18 @@ SPELL_DAMAGE_OVERRIDES: dict[str, tuple[float, float]] = {
     "lightning": (413.0, 3.5),
     "poison": (290.0, 3.5),
     "earthquake": (130.0, 3.5),
+    "royal-delivery": (185.0, 3.0),
+    "tornado": (70.0, 5.5),
+    "vines": (120.0, 2.5),
 }
-SPELL_TOWER_PCT_OVERRIDES: dict[str, float] = {"lightning": 30.0, "poison": 25.0, "earthquake": 35.0}
-TROOP_DPS_OVERRIDES: dict[str, float] = {"princess": 70.0, "inferno-dragon": 150.0, "skeleton-barrel": 65.0}
+SPELL_TOWER_PCT_OVERRIDES: dict[str, float] = {"lightning": 30.0, "poison": 25.0, "earthquake": 35.0, "tornado": 35.0}
+TROOP_DPS_OVERRIDES: dict[str, float] = {
+    "princess": 70.0,
+    "inferno-dragon": 150.0,
+    "skeleton-barrel": 65.0,
+    "firecracker": 90.0,
+    "suspicious-bush": 65.0,
+}
 # Рампящийся урон: по базовой статистике DPS занижен, но это лучшие танкорезы
 RAMP_TANK_KILLERS: set[str] = {"inferno-tower", "inferno-dragon"}
 
@@ -115,7 +169,12 @@ def canon(name: str) -> str:
     s = name.strip()
     s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", s).lower()
     s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
-    s = re.sub(r"-evolution$|^evo-|-evo$", "", s)
+    s = re.sub(r"-evolution$|^evo-|-evo$|-ev1(?:-[0-9]+)?$", "", s)
+    if s in ALIASES:
+        return ALIASES[s]
+    s_hero = re.sub(r"-hero(?:-(?:mount|walking|siege|air|monster-active|monster-passive))?$", "", s)
+    if s_hero != s:
+        return ALIASES.get(s_hero, s_hero)
     return ALIASES.get(s, s)
 
 

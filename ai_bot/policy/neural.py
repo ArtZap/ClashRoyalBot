@@ -426,7 +426,7 @@ class NeuralPolicy(Policy):
 
     @torch.inference_mode()
     def _select_action_v2(
-        self, state: CanonicalState, blocked_slots: set[int] | None = None
+        self, state: CanonicalState, blocked_slots: set[int] | None = None, extra_wait_bias: float = 0.0
     ) -> Action:
         # В режиме pure_neural (v8) отключаем все внешние override — 100% решений принимает сама нейросеть.
         if not self.pure_neural:
@@ -450,6 +450,7 @@ class NeuralPolicy(Policy):
             obs_np["slot_mask"][0] = False
         obs_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs_np.items()}
         pos_temp = self.tile_temperature if self.tile_temperature is not None else self.temperature
+        eff_wait_bias = self.wait_bias + float(extra_wait_bias)
         if self.equivariant and hasattr(self.model, "act_equivariant"):
             obs_flip_np = flip_obs_v2_x(obs_np)
             obs_flip_t = {k: torch.from_numpy(v).unsqueeze(0).to(self.device) for k, v in obs_flip_np.items()}
@@ -459,7 +460,7 @@ class NeuralPolicy(Policy):
                 deterministic=self.deterministic,
                 temperature=max(0.1, self.temperature),
                 pos_temperature=max(0.05, pos_temp),
-                wait_bias=self.wait_bias,
+                wait_bias=eff_wait_bias,
             )
         else:
             card_act, pos_act, _, value = self.model.act(
@@ -467,7 +468,7 @@ class NeuralPolicy(Policy):
                 deterministic=self.deterministic,
                 temperature=max(0.1, self.temperature),
                 pos_temperature=max(0.05, pos_temp),
-                wait_bias=self.wait_bias,
+                wait_bias=eff_wait_bias,
             )
         c_id = int(card_act.item())
         p_id = int(pos_act.item())
@@ -546,10 +547,10 @@ class NeuralPolicy(Policy):
 
     @torch.inference_mode()
     def select_action(
-        self, state: CanonicalState, blocked_slots: set[int] | None = None
+        self, state: CanonicalState, blocked_slots: set[int] | None = None, extra_wait_bias: float = 0.0
     ) -> Action:
         if self.arch == "v2":
-            return self._select_action_v2(state, blocked_slots=blocked_slots)
+            return self._select_action_v2(state, blocked_slots=blocked_slots, extra_wait_bias=extra_wait_bias)
         spatial, global_vec, mask = encode_state(state)
         # Не даём эликсиру сгорать на 10: при >= 9.0 принудительно запрещаем WAIT, если есть доступная карта
         if state.ally_elixir >= 9.0 and mask[1:].any():

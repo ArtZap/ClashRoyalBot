@@ -513,9 +513,23 @@ def main() -> None:
         was_in_battle = False
         battle_start_ts = 0.0
         last_seen_battle_ts = 0.0
+        last_decision_ts = 0.0
+        wifi_lag_until = 0.0
         end_confirm_streak = 0
         pending_plays: list[tuple[float, UnitEntity]] = []  # (expires_at, virtual_unit)
         known_hero_cards: set[str] = set()
+
+        def _has_wifi_lag_icon(img: np.ndarray) -> bool:
+            fh, fw = img.shape[:2]
+            roi = img[int(fh * 0.47) : int(fh * 0.55), int(fw * 0.43) : int(fw * 0.57)]
+            if roi.size == 0:
+                return False
+            b = roi[:, :, 0].astype(np.int16)
+            g = roi[:, :, 1].astype(np.int16)
+            r = roi[:, :, 2].astype(np.int16)
+            red_ratio = float(np.mean((r > 155) & (r - g > 55) & (r - b > 55)))
+            return red_ratio >= 0.085
+
         while not stop_event.is_set():
             with shared_lock:
                 is_paused_now = shared["paused"]
@@ -525,8 +539,11 @@ def main() -> None:
                 time.sleep(0.35)
                 continue
 
-            # Ждём свежий кадр по Condition (без +33..100 мс задержки протухшего буфера)
-            got = bridge.wait_frame(last_frame_ts, timeout=0.15, copy=False)
+            # Берём свежий кадр (не старше ~45 мс после sleep), с фолбэком на любой новый при низком stream_fps
+            fresh_min_ts = max(last_frame_ts, time.perf_counter() - 0.045)
+            got = bridge.wait_frame(fresh_min_ts, timeout=0.14, copy=False)
+            if got is None:
+                got = bridge.wait_frame(last_frame_ts, timeout=0.08, copy=False)
             if got is None:
                 continue
             frame, ts = got
@@ -545,18 +562,23 @@ def main() -> None:
                 len({c for c in raw_hand if c != "unknown"}) >= 2 or elixir >= 0.4
             )
 
-            # Если мы явно в лобби, на экране OK или в модалке ивента — не тратим GPU на 2xYOLO
-            raw_end_or_lobby = (menu_auto is not None) and (not hand_alive) and (
-                menu_auto.is_post_battle_ok(frame)
-                or menu_auto.is_lobby(frame)
-                or menu_auto.is_event_modal(frame)
+            # Кнопку OK пост-матча проверяем ВСЕГДА (даже при ложном hand_alive на полупрозрачном фоне),
+            # а лобби/модалки — только когда рука не живая; плюс жёсткий таймаут боя 315 с при пустом эликсире.
+            post_ok_hit = (menu_auto is not None) and menu_auto.is_post_battle_ok(frame)
+            raw_end_or_lobby = post_ok_hit or (
+                (menu_auto is not None)
+                and (not hand_alive)
+                and (menu_auto.is_lobby(frame) or menu_auto.is_event_modal(frame))
             )
             if raw_end_or_lobby:
                 end_confirm_streak += 1
             else:
                 end_confirm_streak = 0
-            # Из активного боя выходим только после 2 подряд подтверждённых кадров OK/лобби (без случайных сбросов!)
-            is_end_or_lobby = raw_end_or_lobby and (not was_in_battle or end_confirm_streak >= 2)
+            req_streak = 3 if (post_ok_hit and hand_alive) else 2
+            hard_timeout_end = was_in_battle and (ts - battle_start_ts) > 315.0 and elixir < 0.2
+            is_end_or_lobby = hard_timeout_end or (
+                raw_end_or_lobby and (not was_in_battle or end_confirm_streak >= req_streak)
+            )
 
             if is_end_or_lobby:
                 units, raw_boxes = [], []
@@ -788,7 +810,20 @@ def main() -> None:
                     if state.ally_elixir < s_cost + elx_margin:
                         blocked_slots.add(s_idx)
                 if isinstance(policy, NeuralPolicy):
-                    action = policy.select_action(state, blocked_slots=blocked_slots)
+                    # Decision Cadence Compensation: в RoyaleSim политика училась на 2.0 Гц (0.50 с/шаг).
+                    # При опросе на 4..8 Гц добавляем точный сдвиг T*ln(0.5/dt) к WAIT (кроме срочной обороны и elx>=9.2),
+                    # чтобы стохастический сэмплинг не сливал эликсир на 1-3 эл. цикл до открытия 4+ эл. карт.
+                    dt_dec = (ts - last_decision_ts) if last_decision_ts > 0.0 else 0.50
+                    last_decision_ts = ts
+                    urgent_def = any(
+                        u.team == "enemy" and u.y >= 20.0 and u.name.lower() not in {"queen-tower", "king-tower", "tower-bar", "king-tower-bar"}
+                        for u in state.units
+                    )
+                    if (not policy.deterministic) and dt_dec < 0.48 and state.ally_elixir < 9.2 and not urgent_def:
+                        cadence_wb = float(max(0.1, policy.temperature)) * float(np.log(0.50 / max(0.08, dt_dec)))
+                    else:
+                        cadence_wb = 0.0
+                    action = policy.select_action(state, blocked_slots=blocked_slots, extra_wait_bias=cadence_wb)
                 else:
                     action = policy.select_action(state)
                     if action.slot is not None and action.slot in blocked_slots:
@@ -796,6 +831,10 @@ def main() -> None:
                 decision_end = time.perf_counter()
                 decision_ms = round((decision_end - decision_start) * 1000.0, 1)
                 frame_to_decision_ms = round((decision_end - ts) * 1000.0, 1)
+                if _has_wifi_lag_icon(frame):
+                    wifi_lag_until = now + 0.65
+                if now < wifi_lag_until:
+                    action = Action(slot=None)
                 if action.slot is not None and now - last_action_ts < cooldown_for(
                         getattr(policy, "last_role", "general"), attack_cd, defense_cd):
                     action = Action(slot=None)
@@ -808,12 +847,15 @@ def main() -> None:
                         if 0 <= ab_idx < len(state.abilities)
                         else f"ability_{ab_idx}"
                     )
+                    ab_cost = float(state.abilities[ab_idx][1]) if 0 <= ab_idx < len(state.abilities) else 1.0
                     mm, ss = divmod(int(elapsed_battle), 60)
                     tag = "DRY" if is_dry else "ACT"
                     entry = f"[{mm:02d}:{ss:02d}] ABILITY[{ab_idx}] ({ab_card})"
                     print(f"[{tag}] {entry} | elx={elixir:.1f} | opp~={opp.elixir:.1f}")
                     if not is_dry:
                         bridge.activate_ability_async(ab_idx)
+                        if elixir_filter is not None and ab_cost > 0.0:
+                            elixir_filter.expect_play(ab_cost, time.perf_counter())
                     last_action_ts = time.perf_counter()
                     with shared_lock:
                         shared["history"].append(entry)

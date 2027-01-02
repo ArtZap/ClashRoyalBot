@@ -137,10 +137,10 @@ UNIT_TO_CARD: dict[str, str] = {
     "wall-breaker": "wall-breakers",
     "royal-hog": "royal-hogs",
     "goblin-brawler": "goblin-cage",
-    "rascal-boy": "knight",
-    "rascal-girl": "archers",
-    "recruits": "barbarians",
-    "royal-recruit": "barbarians",
+    "rascal-boy": "rascals",
+    "rascal-girl": "rascals",
+    "recruits": "royal-recruits",
+    "royal-recruit": "royal-recruits",
     "ice-golemite": "ice-golem",
     "golemite": "golem",
     "lava-pup": "lava-hound",
@@ -158,7 +158,10 @@ INSTANT_SPELLS: set[str] = {
     "barbarian-barrel",
 }
 # Длинные/эффектные заклинания, которые YOLO часто путает с вспышками и разрушением зданий
-LONG_SPELLS: set[str] = {"rocket", "tornado", "lightning", "poison", "freeze", "rage", "graveyard"}
+LONG_SPELLS: set[str] = {
+    "rocket", "tornado", "lightning", "poison", "freeze", "rage", "graveyard",
+    "earthquake", "void", "vines", "goblin-curse",
+}
 
 # Спавнеры и карты с предсмертным спавном -> юниты, которых они порождают бесплатно
 SPAWNER_TOKENS: dict[str, set[str]] = {

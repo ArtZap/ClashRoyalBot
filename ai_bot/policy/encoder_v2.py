@@ -310,12 +310,12 @@ def encode_state_v2(
         affordable = 1.0 if state.ally_elixir + 0.1 >= cost else 0.0
         deficit = float(np.clip((cost - state.ally_elixir) / 10.0, -1.0, 1.0))
 
-        # Отношение урона заклинания по башне (CardDB base_dmg * tower_pct% / 1000 ≈ доля HP башни на 11 ур.)
+        # Отношение урона заклинания по башне (CardDB 1 ур.: Принцесса = 1400 HP)
         # к min живому HP башни врага: >= 1.0 означает гарантированное добивание башни этим спеллом.
         info = db.get(slug)
         spell_lethal = 0.0
         if info is not None and info.kind == "spell" and info.spell_damage > 0.0 and info.tower_pct > 0.0:
-            tower_dmg_ratio = (float(info.spell_damage) * (float(info.tower_pct) / 100.0)) / 1000.0
+            tower_dmg_ratio = (float(info.spell_damage) * (float(info.tower_pct) / 100.0)) / 1400.0
             spell_lethal = float(np.clip(tower_dmg_ratio / max(0.02, float(min_enemy_tower_hp)), 0.0, 2.0))
 
         hand[i, :CARD_FEAT_DIM] = cfeat

@@ -260,4 +260,57 @@ def test_opponent_tracker_spawner_dedup_and_barrel_goblins() -> None:
     assert "skeletons" not in est.seen_cards
 
 
+def test_card_db_aliases_and_fixed_stats() -> None:
+    from ai_bot.state.card_db import canon, load_db
+
+    db = load_db()
+    assert len(db) == 133  # без сдвига card_vocab_id
+    assert canon("DartBarrell") == "flying-machine"
+    assert canon("Zappies") == "mini-sparkys" and "mini-sparkys" in db
+    assert db["firecracker"].dps_unit > 50.0 and db["firecracker"].splash is True
+    assert db["royal-delivery"].spell_damage > 100.0
+    assert canon("Graveyard_rework_Skeleton") == "skeletons"
+    assert canon("BarrelGoblin") == "goblins"
+    assert canon("LavaPups") == "minions"
+
+
+def test_sim_witch_spawns_skeletons_not_witches() -> None:
+    import royalegym
+    from ai_bot.policy.encoder_v2 import factored_to_flat_action_id
+    from ai_bot.state.card_db import canon
+    from ai_bot.training.selfplay import (
+        battle_state_to_canonical_for_team,
+        canonical_action_to_sim,
+        get_engine_unit_types,
+    )
+    from ai_bot.training.vec_env_v2 import _board_elixir_potential
+
+    eng = royalegym.RustEngine()
+    ut = get_engine_unit_types(eng)
+    id_to_name = {c.card_id: c.name for c in eng.cards()}
+    slug_to_id = {canon(c.name): c.card_id for c in eng.cards()}
+    deck = [slug_to_id[s] for s in ("witch", "skeletons", "knight", "archers", "cannon", "fireball", "zap", "giant")]
+
+    class _Mut:
+        def build(self, rng, cards):
+            return royalegym.MatchSetup(decks=[deck, deck], shuffle=False, elixir_milli=[9000, 9000], start_tick=100)
+
+    par = royalegym.ClashParallelEnv(engine=eng, state_mutator=_Mut())
+    try:
+        par.reset(seed=1)
+        aid = canonical_action_to_sim(factored_to_flat_action_id(1, 28 * 18 + 5))
+        par.step({"blue": aid, "red": 0})
+        for _ in range(8):
+            par.step({"blue": 0, "red": 0})
+        can = battle_state_to_canonical_for_team(eng.state(), id_to_name, team=0, unit_types=ut)
+        names = [u.name for u in can.units]
+        assert names.count("witch") == 1
+        assert names.count("skeletons") >= 3
+        # Потенциал не должен взрываться как 5 Ведьм (0.25+)
+        assert abs(_board_elixir_potential(can)) < 0.08
+    finally:
+        par.close()
+
+
+
 

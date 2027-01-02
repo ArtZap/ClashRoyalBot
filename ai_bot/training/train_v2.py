@@ -759,13 +759,13 @@ def _factored_kl(
     log_rc = F.log_softmax(ref_card_logits.float(), dim=-1)
     pc = log_pc.exp()
     kl_c_terms = torch.where(slot_mask, pc * (log_pc - log_rc), torch.zeros_like(pc))
-    is_spell_slot: torch.Tensor | None = None
+    is_free_slot: torch.Tensor | None = None
     if hand_feats is not None and spell_kl_scale < 0.999:
-        # Индекс 3 в card_features_v2 = is_spell (0/1)
-        is_spell_slot = hand_feats[:, :4, 3] > 0.5
+        # Индексы 2 и 3 в card_features_v2 = is_building, is_spell (отпускаем KL-якорь со старых задавленных спеллов/зданий)
+        is_free_slot = (hand_feats[:, :4, 3] > 0.5) | (hand_feats[:, :4, 2] > 0.5)
         c_weight = torch.ones_like(kl_c_terms)
         c_weight[:, 1:5] = torch.where(
-            is_spell_slot,
+            is_free_slot,
             torch.full_like(kl_c_terms[:, 1:5], float(spell_kl_scale)),
             torch.ones_like(kl_c_terms[:, 1:5]),
         )
@@ -784,8 +784,8 @@ def _factored_kl(
         log_rp = F.log_softmax(rpl, dim=-1)
         pp = log_pp.exp()
         kl_p_vec = torch.where(pm, pp * (log_pp - log_rp), torch.zeros_like(pp)).sum(dim=-1).clamp(min=0.0)
-        if is_spell_slot is not None and spell_kl_scale < 0.999:
-            sp_played = is_spell_slot[idx, slots]
+        if is_free_slot is not None and spell_kl_scale < 0.999:
+            sp_played = is_free_slot[idx, slots]
             kl_p_vec = kl_p_vec * torch.where(
                 sp_played,
                 torch.full_like(kl_p_vec, float(spell_kl_scale)),
@@ -806,7 +806,11 @@ def _flip_batch_obs_x(obs_batch: dict[str, np.ndarray], flip_mask: np.ndarray) -
         single = {k: obs_batch[k][i] for k in obs_batch}
         flipped = flip_obs_v2_x(single)
         for k in out:
-            out[k][i] = flipped[k]
+            if k == "aux_bc_p" and "aux_bc_c" in out and int(out["aux_bc_c"][i]) > 0:
+                p_val = int(obs_batch["aux_bc_p"][i])
+                out["aux_bc_p"][i] = (p_val // ARENA_WIDTH_TILES) * ARENA_WIDTH_TILES + (ARENA_WIDTH_TILES - 1 - (p_val % ARENA_WIDTH_TILES))
+            elif k in flipped:
+                out[k][i] = flipped[k]
     return out
 
 
@@ -1189,7 +1193,29 @@ def run_ppo(
                     if args.card_ent_coef > 1e-6:
                         card_ent_bonus = args.card_ent_coef * torch.distributions.Categorical(logits=c_logits.float()).entropy().mean()
 
-                    loss = policy_loss + 0.5 * value_loss + kl_beta * kl - args.ent_coef * ent.mean() - card_ent_bonus
+                    # Auxiliary Spell/Building BC: реанимирует логиты и прицеливание спеллов/зданий с затуханием до 0
+                    aux_bc_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    aux_bc_base = float(getattr(args, "aux_spell_bc_coef", 0.0))
+                    aux_bc_steps = max(1, int(getattr(args, "aux_spell_bc_steps", 300_000)))
+                    if aux_bc_base > 1e-6 and steps < aux_bc_steps and "aux_bc_c" in obs_b:
+                        cur_aux_bc = aux_bc_base * (1.0 - steps / aux_bc_steps)
+                        bc_c_b = obs_b["aux_bc_c"].long()
+                        bc_valid = (bc_c_b >= 1) & (bc_c_b <= 4)
+                        if bc_valid.any():
+                            b_idx = bc_valid.nonzero(as_tuple=False).squeeze(-1)
+                            bc_c_sel = bc_c_b[b_idx]
+                            bc_p_sel = obs_b["aux_bc_p"][b_idx].long()
+                            bc_slots = bc_c_sel - 1
+                            bc_c_loss = F.cross_entropy(c_logits[b_idx].float(), bc_c_sel)
+                            bc_p_loss = _soft_spatial_loss(
+                                p_logits[b_idx, bc_slots].float(),
+                                bc_p_sel,
+                                obs_b["pos_mask"][b_idx, bc_slots].reshape(-1, NUM_POSITIONS),
+                                sigma=0.75,
+                            )
+                            aux_bc_loss = cur_aux_bc * (bc_c_loss + 0.5 * bc_p_loss)
+
+                    loss = policy_loss + 0.5 * value_loss + kl_beta * kl + aux_bc_loss - args.ent_coef * ent.mean() - card_ent_bonus
 
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
@@ -1354,6 +1380,8 @@ def main() -> None:
     ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
     ap.add_argument("--reward-mode", choices=["balanced", "win", "potential"], default="balanced", help="balanced, win или potential (Potential-Based Reward Shaping из RoyaleLearn)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
+    ap.add_argument("--aux-spell-bc-coef", type=float, default=0.0, help="Коэффициент auxiliary BC на явных спеллах/зданиях (линейно затухает до 0)")
+    ap.add_argument("--aux-spell-bc-steps", type=int, default=300_000, help="Шаг, на котором --aux-spell-bc-coef затухает до 0 (далее 100%% чистый RL)")
     ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
     ap.add_argument("--league-seed-checkpoint", type=str, default=None, help="Один или несколько чекпоинтов через запятую (ckpt1.pt,ckpt2.pt), добавляемых в PFSP-лигу со старта")
     ap.add_argument("--exploiter-target", type=Path, default=None, help="Режим AlphaStar Main Exploiter: 100%% selfplay против фиксированного Main Agent для поиска его слабостей")

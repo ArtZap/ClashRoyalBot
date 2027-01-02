@@ -32,6 +32,8 @@ from ai_bot.training.selfplay import (
     battle_state_to_canonical_for_team,
     build_deck_curriculum,
     canonical_action_to_sim,
+    get_engine_unit_types,
+    is_dummy_sim_entity,
 )
 
 
@@ -45,6 +47,148 @@ def _tower_hp_sum(towers) -> tuple[float, float, int, int]:
     if towers.ally_king <= 0.0:
         enemy_c = 3
     return ally_hp, enemy_hp, ally_c, enemy_c
+
+
+_LETHAL_SPELLS: dict[str, float] = {
+    "rocket": 0.28,
+    "lightning": 0.20,
+    "fireball": 0.14,
+    "poison": 0.14,
+    "arrows": 0.07,
+    "zap": 0.05,
+    "giant-snowball": 0.05,
+    "the-log": 0.05,
+    "earthquake": 0.06,
+}
+_BIG_AOE_SPELLS: dict[str, float] = {"fireball": 2.6, "poison": 3.3, "rocket": 2.0}
+_SMALL_AOE_SPELLS: dict[str, float] = {"arrows": 3.6, "zap": 2.5, "giant-snowball": 2.5, "the-log": 2.4}
+_SWARM_SLUGS: frozenset[str] = frozenset({
+    "skeletons", "goblins", "spear-goblins", "bats", "minions", "minion-horde",
+    "wall-breakers", "fire-spirit", "ice-spirit", "electro-spirit", "dart-goblin", "princess", "firecracker",
+})
+_DEF_BUILDINGS: frozenset[str] = frozenset({"cannon", "tesla", "bomb-tower", "inferno-tower", "tombstone", "goblin-cage"})
+_BUILDING_RUSHERS: frozenset[str] = frozenset({
+    "hog-rider", "royal-hogs", "balloon", "giant", "royal-giant", "golem",
+    "elixir-golem", "battle-ram", "ram-rider", "wall-breakers", "goblin-giant", "electro-giant", "lava-hound",
+})
+
+
+def _detect_tactical_bc_target(can, slot_mask: np.ndarray, pos_mask: np.ndarray) -> tuple[int, int]:
+    """Быстрый (<0.1 мс) детектор однозначно выгодного спелла или защитного здания для auxiliary BC.
+    Возвращает (card_act 1..4, pos_act 0..575) или (-1, 0), если явной цели нет.
+    """
+    from ai_bot.policy.base import get_card_cost
+    from ai_bot.state.card_db import canon as _c, load_db
+
+    def _valid_tile(slot_i: int, tx: float, ty: float) -> int | None:
+        ix = int(np.clip(int(tx), 0, ARENA_WIDTH_TILES - 1))
+        iy = int(np.clip(int(ty), 0, ARENA_HEIGHT_TILES - 1))
+        if pos_mask[slot_i, iy, ix]:
+            return iy * ARENA_WIDTH_TILES + ix
+        # Поиск ближайшего разрешённого тайла в радиусе 1
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                ny, nx = iy + dy, ix + dx
+                if 0 <= ny < ARENA_HEIGHT_TILES and 0 <= nx < ARENA_WIDTH_TILES and pos_mask[slot_i, ny, nx]:
+                    return ny * ARENA_WIDTH_TILES + nx
+        return None
+
+    hand = can.hand[:4]
+    tw = can.towers
+    enemy_towers = [(3.5, 6.0, tw.enemy_left), (14.5, 6.0, tw.enemy_right)]
+    if tw.enemy_left <= 0.0 or tw.enemy_right <= 0.0:
+        enemy_towers.append((9.0, 3.0, tw.enemy_king))
+
+    # 1. Добивание башни заклинанием
+    for si, cname in enumerate(hand):
+        if not slot_mask[si + 1]:
+            continue
+        sl = _c(cname)
+        thr = _LETHAL_SPELLS.get(sl)
+        if thr is None:
+            continue
+        best_t = min((t for t in enemy_towers if 0.01 < t[2] <= thr), key=lambda t: t[2], default=None)
+        if best_t is not None:
+            pid = _valid_tile(si, best_t[0], best_t[1])
+            if pid is not None:
+                return si + 1, pid
+
+    enemies = [u for u in can.units if u.team == "enemy"]
+    if not enemies:
+        return -1, 0
+
+    db = load_db()
+    # 2. Выгодный большой спелл по скоплению (>= cost + 1.5 эл. или юнит + башня)
+    for si, cname in enumerate(hand):
+        if not slot_mask[si + 1]:
+            continue
+        sl = _c(cname)
+        rad = _BIG_AOE_SPELLS.get(sl)
+        if rad is None:
+            continue
+        cost = float(get_card_cost(sl, default_cost=4))
+        best_val = 0.0
+        best_pt: tuple[float, float] | None = None
+        for u in enemies:
+            cl = [e for e in enemies if ((e.x - u.x) ** 2 + (e.y - u.y) ** 2) <= rad * rad]
+            val = 0.0
+            for e in cl:
+                info = db.get(_c(e.name))
+                ec = float(info.cost) if info is not None else float(get_card_cost(e.name, default_cost=3))
+                cnt = max(1, int(info.count)) if info is not None else 1
+                val += (ec / cnt) * max(0.25, float(e.hp_ratio))
+            cx = sum(e.x for e in cl) / len(cl)
+            cy = sum(e.y for e in cl) / len(cl)
+            hit_tw = any(hp > 0.02 and ((tx - cx) ** 2 + (ty - cy) ** 2) <= (rad + 1.0) ** 2 for tx, ty, hp in enemy_towers)
+            if hit_tw:
+                val += 2.2
+            if val >= cost + 1.6 and val > best_val:
+                best_val = val
+                best_pt = (cx, cy)
+        if best_pt is not None:
+            pid = _valid_tile(si, best_pt[0], best_pt[1])
+            if pid is not None:
+                return si + 1, pid
+
+    # 3. Выгодный малый спелл по рою (>= 3 мелких юнитов в радиусе)
+    for si, cname in enumerate(hand):
+        if not slot_mask[si + 1]:
+            continue
+        sl = _c(cname)
+        rad = _SMALL_AOE_SPELLS.get(sl)
+        if rad is None:
+            continue
+        for u in enemies:
+            if _c(u.name) not in _SWARM_SLUGS:
+                continue
+            if sl == "the-log":
+                uinfo = db.get(_c(u.name))
+                if uinfo is not None and uinfo.flying:
+                    continue
+            cl = [e for e in enemies if _c(e.name) in _SWARM_SLUGS and ((e.x - u.x) ** 2 + (e.y - u.y) ** 2) <= rad * rad]
+            if len(cl) >= 3:
+                cx = sum(e.x for e in cl) / len(cl)
+                cy = sum(e.y for e in cl) / len(cl)
+                if sl == "the-log":
+                    cy = min(29.5, cy + 2.0)
+                pid = _valid_tile(si, cx, cy)
+                if pid is not None:
+                    return si + 1, pid
+
+    # 4. Защитное здание в центр против здания-таргетера на подходе
+    rushers = [u for u in enemies if _c(u.name) in _BUILDING_RUSHERS and u.y >= 13.5]
+    if rushers:
+        has_ally_bld = any(u.team == "ally" and _c(u.name) in _DEF_BUILDINGS and u.y >= 17.0 for u in can.units)
+        if not has_ally_bld:
+            lead = max(rushers, key=lambda u: u.y)
+            bx = 9.5 if lead.x < 9.0 else 8.5
+            by = 21.5 if lead.y <= 21.0 else 22.5
+            for si, cname in enumerate(hand):
+                if slot_mask[si + 1] and _c(cname) in _DEF_BUILDINGS:
+                    pid = _valid_tile(si, bx, by)
+                    if pid is not None:
+                        return si + 1, pid
+    return -1, 0
 
 
 def _board_elixir_potential(can) -> float:
@@ -88,12 +232,22 @@ META_DECK_SLUGS: tuple[tuple[str, ...], ...] = (
     ("balloon", "lumberjack", "bowler", "inferno-dragon", "baby-dragon", "freeze", "tornado", "barbarian-barrel"),
     ("mega-knight", "wall-breakers", "miner", "archer-queen", "bats", "goblin-gang", "arrows", "zap"),
     ("goblin-giant", "sparky", "dark-prince", "mini-pekka", "mega-minion", "electro-wizard", "rage", "zap"),
-    # Дополнительные cycle-колоды (усиливаем самый сложный архетип — микро-кайтинг и дешёвый цикл)
+    # Дополнительные cycle / bait / split / control колоды топ-ладдера
     ("miner", "poison", "knight", "tesla", "wall-breakers", "skeletons", "ice-spirit", "the-log"),
     ("hog-rider", "firecracker", "mighty-miner", "cannon", "earthquake", "skeletons", "ice-spirit", "the-log"),
     ("goblin-barrel", "dart-goblin", "knight", "goblin-gang", "cannon", "ice-spirit", "fireball", "the-log"),
     ("balloon", "miner", "musketeer", "bomb-tower", "ice-golem", "skeletons", "barbarian-barrel", "giant-snowball"),
     ("mortar", "hog-rider", "knight", "archers", "skeletons", "ice-spirit", "fireball", "the-log"),
+    ("royal-recruits", "royal-hogs", "flying-machine", "zappies", "goblin-cage", "barbarian-barrel", "fireball", "electro-spirit"),
+    ("electro-giant", "bowler", "inferno-dragon", "baby-dragon", "golden-knight", "cannon", "tornado", "lightning"),
+    ("goblin-drill", "poison", "valkyrie", "tesla", "bomber", "skeletons", "ice-spirit", "the-log"),
+    ("hog-rider", "knight", "archers", "baby-dragon", "cannon", "guards", "bomber", "ice-spirit"),
+    ("hog-rider", "knight", "archers", "baby-dragon", "cannon", "ice-spirit", "fireball", "the-log"),
+    ("ram-rider", "pekka", "bandit", "royal-ghost", "electro-wizard", "magic-archer", "fireball", "zap"),
+    ("giant", "graveyard", "night-witch", "bowler", "bats", "minions", "arrows", "giant-snowball"),
+    ("three-musketeers", "elixir-collector", "battle-ram", "royal-ghost", "bandit", "ice-golem", "heal-spirit", "barbarian-barrel"),
+    ("elixir-golem", "battle-healer", "electro-dragon", "night-witch", "skeleton-king", "tornado", "rage", "arrows"),
+    ("x-bow", "ice-wizard", "rocket", "tornado", "tesla", "knight", "skeletons", "the-log"),
 )
 
 
@@ -297,10 +451,11 @@ class SimVelocityTracker:
     def reset(self) -> None:
         self._prev.clear()
 
-    def apply(self, st, can, team: int) -> None:
+    def apply(self, st, can, team: int, unit_types: list[str] | None = None) -> None:
         ts = float(can.timestamp)
-        # Живые не-башенные сущности в st.entities идут ровно в том же порядке, что и can.units
-        raw_entities = [e for e in st.entities if e.kind not in (2, 3) and e.hp > 0]
+        ut_list = unit_types if unit_types is not None else get_engine_unit_types()
+        # Живые боевые сущности в st.entities идут ровно в том же порядке, что и can.units
+        raw_entities = [e for e in st.entities if not is_dummy_sim_entity(e, ut_list)]
         cur: dict[int, tuple[float, float, float]] = {}
         for e, u in zip(raw_entities, can.units):
             uid = int(getattr(e, "uid", -1))
@@ -474,6 +629,7 @@ def _worker_loop(
     base_mutator = _build_balanced_mutator(engine, deck_mode, any_decks, twink_prob)
     red_override_mut = _RedDeckOverrideMutator(base_mutator)
     cards = engine.cards() if callable(engine.cards) else engine.cards
+    unit_types = get_engine_unit_types(engine)
     id_to_name = {c.card_id: c.name for c in cards}
     champ_cids = {c.card_id for c in cards if getattr(c, "champion", False)}
     if enable_forms or level_spread > 0:
@@ -548,11 +704,12 @@ def _worker_loop(
             team=team,
             rng=rng if dr else None,
             domain_randomization=dr,
+            unit_types=unit_types,
         )
         known_h, seen_c = opp_trackers[team].update(list(st.players[1 - team].hand[:4]), id_to_name)
         can.opponent.known_hand = known_h
         can.opponent.seen_cards = seen_c
-        vel_trackers[team].apply(st, can, team)
+        vel_trackers[team].apply(st, can, team, unit_types=unit_types)
         can.recent_plays = hist_trackers[team].snapshot(float(getattr(st, "tick", 0)) / 20.0)
         # Sim-to-Real CV Domain Randomization (только на входе в энкодер, не искажая расчёт наград)
         if dr and team == 0:
@@ -578,8 +735,11 @@ def _worker_loop(
         obs["pos_mask"] = pm
         if team == 0:
             # Asymmetric Centralized Critic: привилегированное состояние соперника (только для обучения, 0 ms в лайве)
-            opp_can = battle_state_to_canonical_for_team(st, id_to_name, team=1, domain_randomization=False)
+            opp_can = battle_state_to_canonical_for_team(st, id_to_name, team=1, domain_randomization=False, unit_types=unit_types)
             obs["priv_state"] = encode_privileged_state_v2(can, opp_can)
+            bc_c, bc_p = _detect_tactical_bc_target(can, sm, pm)
+            obs["aux_bc_c"] = np.int64(bc_c)
+            obs["aux_bc_p"] = np.int64(bc_p)
         return obs, can
 
     def _reset_ep() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
@@ -688,17 +848,18 @@ def _worker_loop(
                         # Potential-Based Reward Shaping (RoyaleLearn): gamma * Phi(s') - Phi(s)
                         rew_f = (0.0 if done_f else 0.997 * cur_phi) - prev_phi
                         win_bonus, leak_pen = 1.5, 0.006
-                        # Универсальный налог на пустой лоу-эликсир спам (лечит цикловую ловушку на ЛЮБОЙ колоде)
-                        if 1 <= b_act <= 2304 and prev_cb is not None and prev_cb.ally_elixir < 4.5:
+                        # Мягкий налог на спам в ПОЛНОСТЬЮ пустое поле на низком эликсире (не мешает X-Bow/Mortar/предиктам!)
+                        if 1 <= b_act <= 2304 and prev_cb is not None and prev_cb.ally_elixir < 4.0:
                             p_slot = (b_act - 1) // 576
                             p_card = prev_cb.hand[p_slot] if p_slot < len(prev_cb.hand) else ""
                             if p_card not in _WINCON_SLUGS:
-                                has_threat = any(
-                                    u.team == "enemy" and u.y >= 15.5
+                                has_any_combat = any(
+                                    (u.team == "enemy" and u.y >= 11.0)
+                                    or (u.team == "ally" and u.name in ("x-bow", "mortar"))
                                     for u in prev_cb.units
                                 )
-                                if not has_threat:
-                                    rew_f -= 0.015 * (4.5 - float(prev_cb.ally_elixir))
+                                if not has_any_combat:
+                                    rew_f -= 0.010 * (4.0 - float(prev_cb.ally_elixir))
                     elif reward_mode == "win":
                         rew_f = 0.05 * (dmg_dealt - dmg_taken) + 0.05 * (dc_ally - dc_enemy)
                         win_bonus, leak_pen = 1.0, 0.001

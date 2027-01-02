@@ -14,6 +14,7 @@ import torch
 
 from ai_bot.policy.encoder import NUM_ACTIONS, encode_action_id, encode_state
 from ai_bot.policy.network import ClashActorCritic
+from ai_bot.state.card_db import canon
 from ai_bot.training.deck_gen import sample_decks
 from ai_bot.state.schema import (
     ARENA_HEIGHT_TILES,
@@ -110,10 +111,7 @@ def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 
                 deck[rnd.randrange(8)] = rnd.choice(cand_up if cand_up and rnd.random() < 0.6 else cand)
             decks.append(tuple(deck))
     # Колоды из ВСЕХ карт симулятора (без служебных вариантов): общее понимание любой будущей карты
-    all_cards = sorted(
-        v for v in valid_names
-        if not v.startswith("Super") and "_" not in v and v not in {"GlobalClone", "PrinceBuff", "GiantBuffer", "WarmSpell", "MergeMaiden"}
-    )
+    all_cards = _engine_card_names(valid_names)
     all_spells = [c for c in all_cards if c in SPELL_NAMES]
     all_troops = [c for c in all_cards if c not in SPELL_NAMES]
     for _ in range(n_all):
@@ -122,11 +120,75 @@ def _collection_decks(valid_names: set[str], n_random: int = 24, n_swaps: int = 
     return (current if len(current) == 8 else None), decks
 
 
+_EXCLUDED_ENGINE_CARDS: frozenset[str] = frozenset({
+    "GlobalClone",
+    "PrinceBuff",
+    "WarmSpell",
+    "MergeMaiden",
+    "Heal",
+    "BarbarianLauncher",
+    "GoblinPartyHut",
+    "GoblinPartyRocket",
+    "GoblinRocketSilo",
+    "TriWizards",
+})
+
+# Служебные/небоевые unit_type в RoyaleSim (бомбы после смерти, невидимые дамми и т.п.)
+_DUMMY_UNIT_SUBSTRS: tuple[str, ...] = (
+    "bomb",
+    "dummy",
+    "pancake",
+    "icecube",
+)
+
+_CACHED_UNIT_TYPES: list[str] | None = None
+
+
+def get_engine_unit_types(engine=None) -> list[str]:
+    """Возвращает кэшированный список unit_types RoyaleSim (242 имени)."""
+    global _CACHED_UNIT_TYPES
+    if engine is not None and hasattr(engine, "unit_types"):
+        ut = engine.unit_types() if callable(engine.unit_types) else engine.unit_types
+        if ut:
+            _CACHED_UNIT_TYPES = list(ut)
+            return _CACHED_UNIT_TYPES
+    if _CACHED_UNIT_TYPES is None:
+        try:
+            eng = royalegym.RustEngine()
+            ut = eng.unit_types() if callable(eng.unit_types) else eng.unit_types
+            _CACHED_UNIT_TYPES = list(ut) if ut else []
+        except Exception:
+            _CACHED_UNIT_TYPES = []
+    return _CACHED_UNIT_TYPES
+
+
+def is_dummy_sim_entity(e, unit_types: list[str]) -> bool:
+    """True для служебных сущностей (бомбы/дамми), которые не являются живыми боевыми юнитами."""
+    if e.kind in (2, 3) or e.hp <= 0:
+        return True
+    ut_idx = int(getattr(e, "unit_type", -1))
+    if 0 <= ut_idx < len(unit_types):
+        low = unit_types[ut_idx].lower()
+        if any(tok in low for tok in _DUMMY_UNIT_SUBSTRS):
+            return True
+    return False
+
+
+def resolve_sim_entity_name(e, id_to_name: dict[int, str], unit_types: list[str]) -> str:
+    """Резолвит имя юнита из e.unit_type (а не родительского e.card_id!), чтобы скелеты Ведьмы/Кладбища/Бочек были скелетами."""
+    ut_idx = int(getattr(e, "unit_type", -1))
+    if 0 <= ut_idx < len(unit_types):
+        ut_name = unit_types[ut_idx]
+        if ut_name:
+            return canon(ut_name)
+    return canon(id_to_name.get(e.card_id, "knight"))
+
+
 def _engine_card_names(valid_names: set[str]) -> list[str]:
-    """Карты движка, пригодные для колод (без служебных/суперверсий)."""
+    """Карты движка, пригодные для колод (без служебных/ивентовых/суперверсий)."""
     return sorted(
         v for v in valid_names
-        if not v.startswith("Super") and "_" not in v and v not in {"GlobalClone", "PrinceBuff", "GiantBuffer", "WarmSpell", "MergeMaiden"}
+        if not v.startswith("Super") and "_" not in v and v not in _EXCLUDED_ENGINE_CARDS
     )
 
 
@@ -197,6 +259,7 @@ def battle_state_to_canonical_for_team(
     team: int,
     rng: np.random.Generator | None = None,
     domain_randomization: bool = False,
+    unit_types: list[str] | None = None,
 ) -> CanonicalState:
     """
     Переводит BattleState из RoyaleSim в CanonicalState от лица указанной команды (team=0 blue, team=1 red).
@@ -218,11 +281,12 @@ def battle_state_to_canonical_for_team(
         enemy_right=_ratio(p_enemy.tower_hp[1], p_enemy.tower_max_hp[1]),
     )
 
+    ut_list = unit_types if unit_types is not None else get_engine_unit_types()
     units: list[UnitEntity] = []
     for e in st.entities:
-        if e.kind in (2, 3) or e.hp <= 0:
+        if is_dummy_sim_entity(e, ut_list):
             continue
-        cname = id_to_name.get(e.card_id, "knight")
+        cname = resolve_sim_entity_name(e, id_to_name, ut_list)
         if team == 0:
             tx = float(e.x) / SUBTILE_PER_TILE
             ty = float(ARENA_HEIGHT_TILES) - float(e.y) / SUBTILE_PER_TILE

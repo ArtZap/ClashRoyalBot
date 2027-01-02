@@ -293,13 +293,20 @@ class TowerEstimator:
                 if key in seen_tower_body or self.hp[key] <= 0.0:
                     continue
                 if self.protect_high_hp:
-                    # Заморозка таймера missing при известных окклюзиях
+                    # Заморозка таймера missing при кратковременных окклюзиях:
+                    # - не замораживаем tap_occluded, если башня уже давно пропала (self._missing[key] >= 6);
+                    # - не замораживаем near_unit_counts, если башня была просажена (<0.55) и шёл бой (рой снёс башню!).
                     tap_occluded = (
                         key.startswith("ally_")
                         and now is not None
                         and (now - self._last_tap_ts) < 2.2
+                        and self._missing[key] < 6
                     )
-                    if in_banner_window or tap_occluded or near_unit_counts.get(key, 0) >= 2:
+                    crowd_occluded = (
+                        near_unit_counts.get(key, 0) >= 2
+                        and float(self.hp[key]) >= 0.55
+                    )
+                    if in_banner_window or tap_occluded or crowd_occluded:
                         continue
 
                 self._missing[key] += 1
@@ -310,15 +317,20 @@ class TowerEstimator:
                 if self.protect_high_hp and by_time:
                     team_side = "ally" if key.startswith("ally_") else "enemy"
                     sibling = f"{team_side}_{'right' if key.endswith('_left') else 'left'}"
-                    king_evidence = self._king_bar_seen.get(team_side, False) and (sibling in seen_tower_body)
-                    recent_combat = (now - self._last_combat_near[key]) <= 5.0 if now is not None else False
+                    king_damaged = float(self.hp.get(f"{team_side}_king", 1.0)) < 0.99
+                    king_evidence = (self._king_bar_seen.get(team_side, False) or king_damaged) and (sibling in seen_tower_body)
+                    recent_combat = (now - self._last_combat_near[key]) <= 6.0 if now is not None else False
                     if cur_hp < 0.22:
                         gone = self._missing_time[key] >= float(self.missing_sec)
                     elif cur_hp < 0.35:
-                        gone = recent_combat and self._missing_time[key] >= max(7.0, float(self.missing_sec))
+                        gone = recent_combat and self._missing_time[key] >= max(5.0, float(self.missing_sec))
                     else:
-                        # При HP >= 0.35 не обнуляем по одному таймауту без улики (активация Короля этой стороны)
-                        gone = king_evidence and self._missing_time[key] >= max(4.5, float(self.missing_sec))
+                        # При HP >= 0.35: либо есть урон/бар Короля (у нераненого активированного Короля бара в CR нет!),
+                        # либо башня исчезла сразу после активного боя рядом при живом соседе (resurrection вернёт за 1с при ошибке).
+                        gone = (
+                            (king_evidence and self._missing_time[key] >= max(3.0, float(self.missing_sec) * 0.75))
+                            or (recent_combat and (sibling in seen_tower_body) and self._missing_time[key] >= max(5.5, float(self.missing_sec) + 1.5))
+                        )
                 else:
                     gone = (
                         self._missing_time[key] >= self.missing_sec
