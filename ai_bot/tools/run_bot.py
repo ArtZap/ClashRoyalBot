@@ -241,8 +241,18 @@ def main() -> None:
                         help="Читать часы боя с экрана (кадр 600x1000), иначе считать от первого кадра")
     parser.add_argument("--keep-adb", action="store_true",
                         help="Не выключать adb сервер и gnirehtet при остановке бота")
+    parser.add_argument("--tactical-search", action="store_true",
+                        help="Включить быстрый 1-step RustEngine Lookahead-поиск в критических тактических разменах")
     args = parser.parse_args()
     battle_clock = BattleClock() if args.read_timer == "on" else None
+    tactical_search = None
+    if args.tactical_search and args.policy == "neural":
+        try:
+            from ai_bot.policy.tactical_search import TacticalLookahead
+            tactical_search = TacticalLookahead(rollout_steps=6, top_k=4)
+            print("[SEARCH] TacticalLookahead (RustEngine 1-step rollout) активирован.")
+        except Exception as exc:
+            print(f"[SEARCH] Не удалось инициализировать TacticalLookahead: {exc}")
 
     cal = TabletCalibration.load(args.calibration)
     if args.weights:
@@ -823,7 +833,15 @@ def main() -> None:
                         cadence_wb = float(max(0.1, policy.temperature)) * float(np.log(0.50 / max(0.08, dt_dec)))
                     else:
                         cadence_wb = 0.0
-                    action = policy.select_action(state, blocked_slots=blocked_slots, extra_wait_bias=cadence_wb)
+                    search_act = None
+                    if tactical_search is not None and tactical_search.should_search(state):
+                        search_act = tactical_search.select_action(
+                            state, policy.model, policy.device, blocked_slots=blocked_slots
+                        )
+                    if search_act is not None:
+                        action = search_act
+                    else:
+                        action = policy.select_action(state, blocked_slots=blocked_slots, extra_wait_bias=cadence_wb)
                 else:
                     action = policy.select_action(state)
                     if action.slot is not None and action.slot in blocked_slots:
