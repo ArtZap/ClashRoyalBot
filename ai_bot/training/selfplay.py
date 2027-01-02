@@ -310,6 +310,40 @@ def battle_state_to_canonical_for_team(
             )
         )
 
+    # Пробрасываем активные заклинания и летящие бочки (st.spells), чтобы сим совпадал с YOLO11s вживую
+    for sp in getattr(st, "spells", ()) or ():
+        sp_cid = int(getattr(sp, "card_id", -1))
+        sp_name = canon(id_to_name.get(sp_cid, ""))
+        if not sp_name or sp_name == "unknown":
+            continue
+        if team == 0:
+            sx = float(sp.x) / SUBTILE_PER_TILE
+            sy = float(ARENA_HEIGHT_TILES) - float(sp.y) / SUBTILE_PER_TILE
+            ax = float(getattr(sp, "aim_x", sp.x)) / SUBTILE_PER_TILE
+            ay = float(ARENA_HEIGHT_TILES) - float(getattr(sp, "aim_y", sp.y)) / SUBTILE_PER_TILE
+        else:
+            sx = float(ARENA_WIDTH_TILES) - float(sp.x) / SUBTILE_PER_TILE
+            sy = float(sp.y) / SUBTILE_PER_TILE
+            ax = float(ARENA_WIDTH_TILES) - float(getattr(sp, "aim_x", sp.x)) / SUBTILE_PER_TILE
+            ay = float(getattr(sp, "aim_y", sp.y)) / SUBTILE_PER_TILE
+        dx, dy = ax - sx, ay - sy
+        dist = (dx * dx + dy * dy) ** 0.5
+        vx = float(np.clip(dx / max(0.5, dist) * 6.0, -8.0, 8.0)) if dist > 0.25 else 0.0
+        vy = float(np.clip(dy / max(0.5, dist) * 6.0, -8.0, 8.0)) if dist > 0.25 else 0.0
+        units.append(
+            UnitEntity(
+                class_id=sp_cid,
+                name=sp_name,
+                team="ally" if int(getattr(sp, "team", 0)) == team else "enemy",
+                x=float(np.clip(sx, 0.0, ARENA_WIDTH_TILES - 1e-3)),
+                y=float(np.clip(sy, 0.0, ARENA_HEIGHT_TILES - 1e-3)),
+                vx=vx,
+                vy=vy,
+                hp_ratio=1.0,
+                level=int(getattr(sp, "level", 11) or 11),
+            )
+        )
+
     hand_cids = list(p_ally.hand[:4])
     hand_names = [id_to_name.get(cid, "unknown") for cid in hand_cids]
     next_cid = p_ally.next_card

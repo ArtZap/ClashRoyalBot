@@ -123,6 +123,30 @@ class TestNetworkV2(unittest.TestCase):
             act = pol.select_action(_sample_state())
             self.assertIsInstance(act, Action)
 
+    def test_v9_spatial_zero_init_warmstart_and_grads(self) -> None:
+        obs = encode_state_v2(_sample_state())
+        obs_t = {k: torch.from_numpy(v).unsqueeze(0) for k, v in obs.items()}
+        m_v2 = UniversalClashNet(d_model=64, n_heads=4, n_layers=2, spatial_channels=48, use_v9_spatial=False).eval()
+        m_v9 = UniversalClashNet(d_model=64, n_heads=4, n_layers=2, spatial_channels=48, use_v9_spatial=True).eval()
+        m_v9.load_state_dict(m_v2.state_dict())
+
+        with torch.no_grad():
+            c2, p2, v2 = m_v2.forward_dict(obs_t)
+            c9, p9, v9 = m_v9.forward_dict(obs_t)
+        torch.testing.assert_close(c2, c9, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(p2, p9, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(v2, v9, atol=1e-5, rtol=1e-5)
+
+        # Проверяем протекание градиентов через Entity Scatter-Back и Pos-to-Slot Feedback
+        m_v9.train()
+        c9, p9, v9 = m_v9.forward_dict(obs_t)
+        loss = c9.sum() + p9.sum() + v9.sum()
+        loss.backward()
+        self.assertIsNotNone(m_v9.ent_scatter_proj[-1].weight.grad)
+        self.assertIsNotNone(m_v9.pos_to_slot_head[-1].weight.grad)
+        self.assertIsNotNone(m_v9.pos_to_wait_head.weight.grad)
+        self.assertGreater(float(m_v9.pos_to_slot_head[-1].weight.grad.abs().sum()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

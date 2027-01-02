@@ -204,6 +204,8 @@ def _board_elixir_potential(can) -> float:
         if not slug or slug in NON_UNIT_CLASSES:
             continue
         info = db.get(slug)
+        if info is not None and info.kind == "spell":
+            continue
         cost = float(info.cost) if info is not None else float(get_card_cost(slug, default_cost=3))
         cnt = max(1, int(info.count)) if info is not None else 1
         unit_val = (cost / cnt) * max(0.0, min(1.0, float(u.hp_ratio)))

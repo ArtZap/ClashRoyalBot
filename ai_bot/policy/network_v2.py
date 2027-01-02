@@ -75,6 +75,7 @@ class UniversalClashNet(nn.Module):
         spatial_channels: int = 96,
         id_dropout: float = 0.15,
         use_history: bool = False,
+        use_v9_spatial: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -83,6 +84,7 @@ class UniversalClashNet(nn.Module):
         self.spatial_channels = spatial_channels
         self.id_dropout = id_dropout
         self.use_history = bool(use_history)
+        self.use_v9_spatial = bool(use_v9_spatial)
 
         # Общий эмбеддинг ID карт (с dropout при обучении для опоры на числовые статы)
         self.card_id_emb = nn.Embedding(CARD_VOCAB_SIZE, d_model, padding_idx=0)
@@ -244,6 +246,32 @@ class UniversalClashNet(nn.Module):
         nn.init.zeros_(self.priv_critic_proj[-1].weight)
         nn.init.zeros_(self.priv_critic_proj[-1].bias)
 
+        # v9: Двусторонняя связь Entity -> Spatial (Scatter-Back) + Pos-to-Slot Feedback (zero-init для бесшовного warm-start!)
+        if self.use_v9_spatial:
+            self.ent_scatter_proj = nn.Sequential(
+                nn.Linear(d_model, c),
+                nn.SiLU(),
+                nn.Linear(c, c),
+            )
+            nn.init.zeros_(self.ent_scatter_proj[-1].weight)
+            nn.init.zeros_(self.ent_scatter_proj[-1].bias)
+
+            self.pos_to_slot_head = nn.Sequential(
+                nn.Linear(3, 32),
+                nn.SiLU(),
+                nn.Linear(32, 1),
+            )
+            nn.init.zeros_(self.pos_to_slot_head[-1].weight)
+            nn.init.zeros_(self.pos_to_slot_head[-1].bias)
+
+            self.pos_to_wait_head = nn.Linear(4, 1)
+            nn.init.zeros_(self.pos_to_wait_head.weight)
+            nn.init.zeros_(self.pos_to_wait_head.bias)
+        else:
+            self.ent_scatter_proj = None
+            self.pos_to_slot_head = None
+            self.pos_to_wait_head = None
+
     def _embed_card_ids(self, card_ids: torch.Tensor) -> torch.Tensor:
         emb = self.card_id_emb(card_ids.clamp(0, CARD_VOCAB_SIZE - 1))
         if self.training and self.id_dropout > 0.0:
@@ -341,31 +369,33 @@ class UniversalClashNet(nn.Module):
         sp_feat = self.up2_merge[2](sp_feat)
         sp_feat = self.up2_merge[3](sp_feat, g_out)  # (B, c, 32, 18)
 
+        # v9 Entity Scatter-Back: возвращаем обогащённые токены сущностей (с vx, vy, range, evo, контекстом руки)
+        # прямо в их клетки (iy, ix) на сетке 32x18 для точного упреждения спеллов и кайта.
+        if self.use_v9_spatial and self.ent_scatter_proj is not None:
+            ent_sc = self.ent_scatter_proj(ent_out) * em_f  # (B, M, c)
+            ex = (entities[:, :, 0] * ARENA_WIDTH_TILES).long().clamp(0, ARENA_WIDTH_TILES - 1)
+            ey = (entities[:, :, 1] * ARENA_HEIGHT_TILES).long().clamp(0, ARENA_HEIGHT_TILES - 1)
+            flat_idx = (ey * ARENA_WIDTH_TILES + ex).unsqueeze(1).expand(-1, self.spatial_channels, -1)  # (B, c, M)
+            grid_buf = torch.zeros(
+                (B, self.spatial_channels, NUM_POSITIONS),
+                dtype=sp_feat.dtype,
+                device=sp_feat.device,
+            )
+            grid_buf.scatter_add_(2, flat_idx, ent_sc.transpose(1, 2).to(dtype=sp_feat.dtype))
+            sp_feat = sp_feat + grid_buf.reshape(B, self.spatial_channels, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
+
         # Пространственное резюме (mean + max pooling)
         sp_avg = sp_feat.mean(dim=(2, 3))
         sp_max = sp_feat.amax(dim=(2, 3))
         sp_pool = self.sp_pool_proj(torch.cat([sp_avg, sp_max], dim=1))  # (B, d)
 
-        # 3. Голова выбора действия: [WAIT, slot0..3, ability0..2] (8 логитов)
-        g_sp = torch.cat([g_out, sp_pool], dim=-1)
-        wait_logit = self.wait_head(g_sp)  # (B, 1)
-        sp_pool_exp = sp_pool.unsqueeze(1).expand(-1, 4, -1)
-        slot_logits = self.slot_score_head(torch.cat([hand_out, sp_pool_exp], dim=-1)).squeeze(-1)  # (B, 4)
-        ability_logits = self.ability_head(g_sp)  # (B, 3)
-        card_logits = torch.cat([wait_logit, slot_logits, ability_logits], dim=1)  # (B, 8)
-
-        if slot_mask is not None:
-            card_logits = card_logits.masked_fill(~slot_mask.bool(), -1e4)
-
-        # 4. Card-Conditioned голова позиций: (B, 4, 32, 18)
+        # 3. Card-Conditioned голова позиций: (B, 4, 32, 18) — считаем ДО головы карт для v9 Pos-to-Slot Feedback!
         q_all = self.slot_to_query(hand_out)  # (B, 4, c + 1)
         q_w = q_all[:, :, :-1]  # (B, 4, c)
         q_b = q_all[:, :, -1:]  # (B, 4, 1)
-        # Скалярное произведение каждого слота с картой арены
         coarse_map = torch.einsum("bsc,bchw->bshw", q_w, sp_feat) / (self.spatial_channels ** 0.5)
         coarse_map = coarse_map + q_b.unsqueeze(-1)  # (B, 4, 32, 18)
 
-        # Уточняющая 2D-свёртка (общая для всех 4 слотов)
         sp_ctx = self.pos_ctx_proj(sp_feat)
         sp_exp = sp_ctx.unsqueeze(1).expand(-1, 4, -1, -1, -1).reshape(B * 4, 16, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
         cm_flat = coarse_map.reshape(B * 4, 1, ARENA_HEIGHT_TILES, ARENA_WIDTH_TILES)
@@ -374,10 +404,35 @@ class UniversalClashNet(nn.Module):
 
         if pos_mask is not None:
             pm = pos_mask.bool().reshape(B, 4, NUM_POSITIONS)
-            # Если у слота вообще нет разрешённых клеток, оставляем нули, чтобы softmax не дал NaN
             any_valid = pm.any(dim=-1, keepdim=True)
             safe_pm = torch.where(any_valid, pm, torch.ones_like(pm))
             pos_logits = pos_logits.masked_fill(~safe_pm, -1e4)
+        else:
+            safe_pm = torch.ones((B, 4, NUM_POSITIONS), dtype=torch.bool, device=device)
+
+        # 4. Голова выбора действия: [WAIT, slot0..3, ability0..2] (8 логитов)
+        g_sp = torch.cat([g_out, sp_pool], dim=-1)
+        wait_logit = self.wait_head(g_sp)  # (B, 1)
+        sp_pool_exp = sp_pool.unsqueeze(1).expand(-1, 4, -1)
+        slot_logits = self.slot_score_head(torch.cat([hand_out, sp_pool_exp], dim=-1)).squeeze(-1)  # (B, 4)
+
+        if self.use_v9_spatial and self.pos_to_slot_head is not None and self.pos_to_wait_head is not None:
+            # Сводка качества лучших клеток для каждого из 4 слотов руки
+            pl_f = pos_logits.float()
+            n_val = safe_pm.float().sum(dim=-1).clamp(min=1.0)
+            p_max = pl_f.amax(dim=-1)  # (B, 4)
+            p_lse = torch.logsumexp(pl_f, dim=-1) - torch.log(n_val)  # (B, 4)
+            p_mean = (pl_f.masked_fill(~safe_pm, 0.0).sum(dim=-1)) / n_val  # (B, 4)
+            p_sharp = (p_max - p_mean).clamp(-20.0, 20.0)
+            p_stats = torch.stack([p_max.clamp(-20.0, 20.0), p_lse.clamp(-20.0, 20.0), p_sharp], dim=-1).to(dtype=slot_logits.dtype)
+            slot_logits = slot_logits + self.pos_to_slot_head(p_stats).squeeze(-1)
+            wait_logit = wait_logit + self.pos_to_wait_head(p_max.clamp(-20.0, 20.0).to(dtype=wait_logit.dtype))
+
+        ability_logits = self.ability_head(g_sp)  # (B, 3)
+        card_logits = torch.cat([wait_logit, slot_logits, ability_logits], dim=1)  # (B, 8)
+
+        if slot_mask is not None:
+            card_logits = card_logits.masked_fill(~slot_mask.bool(), -1e4)
 
         # 5. Value Head (+ Asymmetric Critic residual если передан priv_state в обучении)
         val_in = torch.cat([g_out, ent_pool, sp_pool], dim=-1)
@@ -585,6 +640,9 @@ class UniversalClashNet(nn.Module):
                 or key.startswith("opp_card_proj.")
                 or key.startswith("priv_critic_proj.")
                 or key.startswith("history_proj.")
+                or key.startswith("ent_scatter_proj.")
+                or key.startswith("pos_to_slot_head.")
+                or key.startswith("pos_to_wait_head.")
             ) and key not in sd:
                 sd[key] = cur[key].to(dtype=ref_dtype)
         return super().load_state_dict(sd, strict=strict, **kwargs)
@@ -598,6 +656,7 @@ class UniversalClashNet(nn.Module):
             "spatial_channels": self.spatial_channels,
             "id_dropout": self.id_dropout,
             "use_history": self.use_history,
+            "use_v9_spatial": self.use_v9_spatial,
         }
 
 
@@ -610,4 +669,5 @@ def build_model_v2(cfg: dict | None = None) -> UniversalClashNet:
         spatial_channels=int(cfg.get("spatial_channels", 96)),
         id_dropout=float(cfg.get("id_dropout", 0.15)),
         use_history=bool(cfg.get("use_history", False)),
+        use_v9_spatial=bool(cfg.get("use_v9_spatial", False)),
     )

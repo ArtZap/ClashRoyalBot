@@ -1380,6 +1380,7 @@ def main() -> None:
     ap.add_argument("--level-spread", type=int, default=0, help="Разброс уровней карт и башен ±N вокруг 12 (для игры на любой арене)")
     ap.add_argument("--reward-mode", choices=["balanced", "win", "potential"], default="balanced", help="balanced, win или potential (Potential-Based Reward Shaping из RoyaleLearn)")
     ap.add_argument("--boost-ability-bias", type=float, default=0.0, help="Стартовый bias для ability_head (например 1.5), чтобы сеть начала пробовать способности")
+    ap.add_argument("--use-v9-spatial", action="store_true", help="Апгрейд архитектуры в UniversalClashNet v9 (Entity Scatter-Back + Pos-to-Slot Feedback, бесшовный warm-start)")
     ap.add_argument("--aux-spell-bc-coef", type=float, default=0.0, help="Коэффициент auxiliary BC на явных спеллах/зданиях (линейно затухает до 0)")
     ap.add_argument("--aux-spell-bc-steps", type=int, default=300_000, help="Шаг, на котором --aux-spell-bc-coef затухает до 0 (далее 100%% чистый RL)")
     ap.add_argument("--dr-strong", action="store_true", help="Усиленный Sim-to-Real DR (pos_noise=0.35, unit_drop=0.08 — ближе к реальному YOLO на планшете)")
@@ -1401,9 +1402,12 @@ def main() -> None:
         if not args.init_checkpoint.exists():
             raise FileNotFoundError(f"--init-checkpoint не найден: {args.init_checkpoint}")
         ckpt = torch.load(str(args.init_checkpoint), map_location=device, weights_only=False)
-        model = build_model_v2(ckpt.get("model_config") or ckpt).to(device)
+        init_cfg = dict(ckpt.get("model_config") or ckpt)
+        if getattr(args, "use_v9_spatial", False):
+            init_cfg["use_v9_spatial"] = True
+        model = build_model_v2(init_cfg).to(device)
         model.load_state_dict(ckpt["model_state_dict"])
-        print(f"[INIT] Загружен v2 чекпоинт {args.init_checkpoint} ({sum(p.numel() for p in model.parameters()):,} params)")
+        print(f"[INIT] Загружен v2{'+v9' if model.use_v9_spatial else ''} чекпоинт {args.init_checkpoint} ({sum(p.numel() for p in model.parameters()):,} params)")
     else:
         model = UniversalClashNet(
             d_model=args.d_model,
@@ -1411,6 +1415,7 @@ def main() -> None:
             n_layers=args.n_layers,
             spatial_channels=args.spatial_channels,
             use_history=args.use_history,
+            use_v9_spatial=bool(getattr(args, "use_v9_spatial", False)),
         ).to(device)
         print(
             f"[INIT] Создана UniversalClashNet {'v7 (history)' if args.use_history else 'v2'} "
